@@ -1307,6 +1307,12 @@
       "session": "ses_f14d95dccffe20Pr2g66zdFpE6",
       "status": "in-progress"
     },
+    "TUI013": {
+      "completedNote": "Static architecture/dependency review complete; no product edits/builds/tests. Evidence and external patch in TUI013-RAW-MODE-PROPOSAL-REVIEW.md and TUI013-RAW-MODE-DEPENDENCY-PROPOSAL.patch; cached rustix API verified.",
+      "scratchpad": "worklog/TUI013.md",
+      "session": "ses_f13c05e8effeGDqfnkRbIhH6xI",
+      "status": "completed"
+    },
     "WEB-004": {
       "completedNote": "GREEN 5/5 control_plane_exposure (T01-T05) via CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 cargo test -p opencode-rk-server --test control_plane_exposure; zero test edits, zero impl edits (pre-complete); evidence worklog/WEB-004.md",
       "scratchpad": "worklog/WEB-004.md",

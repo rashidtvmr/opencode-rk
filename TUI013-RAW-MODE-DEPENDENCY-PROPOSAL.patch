@@ -1,0 +1,10 @@
+diff --git a/crates/opentui-bridge/Cargo.toml b/crates/opentui-bridge/Cargo.toml
+--- a/crates/opentui-bridge/Cargo.toml
++++ b/crates/opentui-bridge/Cargo.toml
+@@ -12,5 +12,9 @@
+ [features]
+ default = []
+ native = []
+
++[dependencies]
++rustix = { workspace = true, features = ["termios"] }
