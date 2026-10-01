@@ -4,9 +4,14 @@
 mod ci_output;
 
 use ci_output::CiExitCode;
-use std::io::{BufRead, BufReader};
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -17,6 +22,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 struct TestHome {
     dir: std::path::PathBuf,
+    fixture: RefCell<Option<FixtureResources>>,
 }
 
 impl TestHome {
@@ -25,7 +31,10 @@ impl TestHome {
         let dir =
             std::env::temp_dir().join(format!("opencode-rk-ci-ext-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        Self { dir }
+        Self {
+            dir,
+            fixture: RefCell::new(None),
+        }
     }
     fn path(&self) -> &std::path::Path {
         &self.dir
@@ -34,74 +43,244 @@ impl TestHome {
 
 impl Drop for TestHome {
     fn drop(&mut self) {
+        // The daemon and provider are deliberately owned by the disposable home,
+        // not detached from the test.  This also makes cleanup happen after the
+        // CI child has been reaped (the tests retain the home until then).
+        let _ = self.fixture.get_mut().take();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-struct ChildGuard {
-    child: Child,
+const FIXTURE_DEADLINE: Duration = Duration::from_secs(20);
+const FIXTURE_MODEL: &str = "openai/gpt-5.6";
+const MAX_FIXTURE_BYTES: usize = 256 * 1024;
+
+struct FixtureResources {
+    stopping: Arc<AtomicBool>,
+    provider: Option<JoinHandle<()>>,
+    daemon: Option<Child>,
 }
 
-impl Drop for ChildGuard {
+impl Drop for FixtureResources {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct StdoutReader {
-    lines: Vec<String>,
-}
-
-impl StdoutReader {
-    fn read_until_match(pattern: &str, timeout: Duration) -> Vec<String> {
-        // This reads from stdin (already piped parent-side) — not used directly;
-        // real matching happens in wait_for.
-        Vec::new()
+        self.stopping.store(true, Ordering::Release);
+        if let Some(mut daemon) = self.daemon.take() {
+            let _ = daemon.kill();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match daemon.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Ok(None) => panic!("fixture daemon did not stop before cleanup deadline"),
+                    Err(error) => panic!("fixture daemon cleanup wait failed: {error}"),
+                }
+            }
+        }
+        if let Some(provider) = self.provider.take() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !provider.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(provider.is_finished(), "provider fixture did not stop before deadline");
+            assert!(provider.join().is_ok(), "provider fixture panicked");
+        }
     }
 }
 
 fn wait_for(child: &mut Child, pattern: &str, timeout: Duration) -> Vec<String> {
-    let start = Instant::now();
-    let reader = BufReader::new(child.stdout.take().unwrap());
-    let mut collected = Vec::new();
-    for line in reader.lines() {
-        let line = line.unwrap();
-        collected.push(line.clone());
-        if line.contains(pattern) {
-            return collected;
+    let (lines_tx, lines_rx): (SyncSender<String>, Receiver<String>) = mpsc::sync_channel(64);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let reader = thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            if lines_tx.send(line.expect("read CI stdout")).is_err() {
+                break;
+            }
         }
-        if start.elapsed() > timeout {
+    });
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut buf = [0_u8; 4096];
+        let mut retained = 0usize;
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => retained = retained.saturating_add(n).min(MAX_FIXTURE_BYTES),
+                Err(_) => break,
+            }
+        }
+        retained
+    });
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let mut found = false;
+    loop {
+        while let Ok(line) = lines_rx.try_recv() {
+            found |= line.contains(pattern);
+            collected.push(line);
+        }
+        if child.try_wait().expect("poll CI child").is_some() {
             break;
         }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let kill_deadline = Instant::now() + Duration::from_secs(2);
+            while child.try_wait().expect("poll killed CI child").is_none() {
+                assert!(Instant::now() < kill_deadline, "CI child did not stop before deadline");
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(found, "timed out waiting for {pattern:?}; stdout: {collected:?}");
+            break;
+        }
+        if let Ok(line) = lines_rx.recv_timeout(Duration::from_millis(20)) {
+            found |= line.contains(pattern);
+            collected.push(line);
+        }
     }
+    while let Ok(line) = lines_rx.try_recv() {
+        collected.push(line);
+    }
+    assert!(reader.join().is_ok(), "CI stdout reader panicked");
+    assert!(stderr_reader.join().is_ok(), "CI stderr reader panicked");
+    assert!(found, "expected {pattern:?} in bounded CI output: {collected:?}");
     collected
 }
 
 fn spawn_openai_fixture(home: &TestHome, extra_args: Vec<String>) -> Child {
-    let addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
-    };
-    // Write a minimal OpenAI-compatible fixture config.
-    let config = format!(
-        r#"{{
-            "daemon": {{
-                "address": "{}"
-            }},
-            "providers": {{
-                "openai": {{
-                    "base_url": "http://{}:{}",
-                    "api_key": "sk-fake"
-                }}
-            }}
-        }}"#,
-        addr,
-        addr.ip(),
-        addr.port()
-    );
-    std::fs::write(home.path().join("config.json"), config).unwrap();
+    let provider_listener = TcpListener::bind("127.0.0.1:0").expect("bind provider fixture");
+    let provider_addr = provider_listener.local_addr().expect("provider address");
+    provider_listener
+        .set_nonblocking(true)
+        .expect("provider nonblocking");
+    let stopping = Arc::new(AtomicBool::new(false));
+    let provider_stop = Arc::clone(&stopping);
+    let provider = thread::spawn(move || {
+        let deadline = Instant::now() + FIXTURE_DEADLINE;
+        let mut models_requests = 0usize;
+        let mut response_requests = 0usize;
+        while !provider_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+            let (mut stream, _) = match provider_listener.accept() {
+                Ok(pair) => pair,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(error) => panic!("provider accept failed: {error}"),
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(1))).expect("provider read timeout");
+            stream.set_write_timeout(Some(Duration::from_secs(1))).expect("provider write timeout");
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut buf).expect("provider request read");
+                if read == 0 {
+                    break;
+                }
+                assert!(request.len() <= MAX_FIXTURE_BYTES.saturating_sub(read), "provider request exceeded bound");
+                request.extend_from_slice(&buf[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let headers_end = request.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+                    let headers = String::from_utf8_lossy(&request[..headers_end]);
+                    let length = headers.lines().find_map(|line| {
+                        line.to_ascii_lowercase().strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    }).unwrap_or(0);
+                    if request.len() >= headers_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let request_text = String::from_utf8_lossy(&request);
+            let request_line = request_text.lines().next().unwrap_or("");
+            let (method, path) = request_line.split_once(' ').unwrap_or(("", ""));
+            let header_end = request.windows(4).position(|window| window == b"\r\n\r\n").expect("provider headers");
+            let headers = request_text[..header_end].to_ascii_lowercase();
+            assert!(headers.contains("authorization: bearer fixture-key"), "provider bearer mismatch");
+            let body = &request[header_end + 4..];
+            let json: serde_json::Value = serde_json::from_slice(body).expect("provider JSON body");
+            let (content_type, response_body) = if method == "GET" && path == "/v1/models" {
+                models_requests += 1;
+                assert_eq!(models_requests, 1, "provider /models request count");
+                ("application/json", serde_json::json!({
+                    "object": "list",
+                    "data": [{"id": "gpt-5.6", "object": "model", "owned_by": "openai"}]
+                }).to_string())
+            } else if method == "POST" && path == "/v1/responses" {
+                response_requests += 1;
+                assert_eq!(response_requests, 1, "provider /responses request count");
+                assert_eq!(json.get("model").and_then(|value| value.as_str()), Some("gpt-5.6"));
+                assert!(json.to_string().contains("Say hello"), "provider prompt mismatch");
+                let events = [
+                    format!("event: response.output_text.delta\ndata: {}\n\n", serde_json::json!({"type":"response.output_text.delta","delta":"fixture hello"})),
+                    format!("event: response.completed\ndata: {}\n\n", serde_json::json!({"type":"response.completed","response":{"id":"fixture-response","status":"completed"}})),
+                ].concat();
+                ("text/event-stream", events)
+            } else {
+                panic!("unexpected provider route: {method} {path}");
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("provider response write");
+        }
+        assert_eq!(models_requests, 1, "provider did not receive /models");
+        assert_eq!(response_requests, 1, "provider did not receive /responses");
+    });
 
+    home.fixture.borrow_mut().replace(FixtureResources { stopping, provider: Some(provider), daemon: None });
+    let models_file = home.path().join("models.json");
+    std::fs::write(&models_file, r#"{"openai":{"name":"OpenAI","models":{"gpt-5.6":{"name":"GPT-5.6","tool_call":true,"reasoning":true,"limit":{"context":200000}}}}}"#).expect("write models fixture");
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_opencode-rk"));
+    daemon.args(["serve", "--listen", "127.0.0.1:0", "--models-file"])
+        .arg(&models_file)
+        .env_clear()
+        .env("OPENCODE_RK_HOME", home.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("xdg-config"))
+        .env("XDG_DATA_HOME", home.path().join("xdg-data"))
+        .env("XDG_CACHE_HOME", home.path().join("xdg-cache"))
+        .env("OPENAI_BASE_URL", format!("http://{}:{}/v1", provider_addr.ip(), provider_addr.port()))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .stdout(Stdio::null()).stderr(Stdio::null()).stdin(Stdio::null());
+    let daemon = daemon.spawn().expect("failed to spawn fixture daemon");
+    home.fixture.borrow_mut().as_mut().unwrap().daemon = Some(daemon);
+    let daemon_id = home.fixture.borrow().as_ref().unwrap().daemon.as_ref().unwrap().id();
+    let descriptor_path = home.path().join("runtime/backend.json");
+    let deadline = Instant::now() + FIXTURE_DEADLINE;
+    let (origin, token) = loop {
+        if let Ok(bytes) = std::fs::read(&descriptor_path) {
+            assert!(bytes.len() <= 8 * 1024, "daemon descriptor exceeded bound");
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let pid = value.get("pid").and_then(|v| v.as_u64());
+                let origin = value.get("http_origin").and_then(|v| v.as_str());
+                let token = value.get("auth_token").and_then(|v| v.as_str());
+                if pid == Some(u64::from(daemon_id)) && origin.is_some()
+                    && token.is_some_and(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && origin.is_some_and(|value| value.strip_prefix("http://127.0.0.1:").is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0)))
+                    && home.fixture.borrow().as_ref().unwrap().daemon.as_ref().unwrap().try_wait().expect("poll fixture daemon").is_none()
+                {
+                    let origin = origin.unwrap().to_owned();
+                    let token = token.unwrap().to_owned();
+                    let host = origin.strip_prefix("http://").expect("loopback origin");
+                    let mut stream = TcpStream::connect(host).expect("connect authenticated daemon");
+                    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+                    let wire = format!("GET /api/models?provider=openai&limit=500 HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {token}\r\nconnection: close\r\n\r\n");
+                    stream.write_all(wire.as_bytes()).expect("daemon readiness write");
+                    let mut response = Vec::new();
+                    stream.read_to_end(&mut response).expect("daemon readiness read");
+                    assert!(response.len() <= MAX_FIXTURE_BYTES, "daemon readiness response exceeded bound");
+                    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"), "daemon readiness failed");
+                    break (origin, token);
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "fixture daemon descriptor readiness timeout");
+        thread::sleep(Duration::from_millis(20));
+    };
     let mut args = vec!["run".to_string(), "--ci".to_string()];
     args.extend(extra_args);
 
@@ -109,7 +288,13 @@ fn spawn_openai_fixture(home: &TestHome, extra_args: Vec<String>) -> Child {
     cmd.args(&args)
         .env_clear()
         .env("OPENCODE_RK_HOME", home.path())
-        .env("OPENCODE_RK_DAEMON_ADDR", addr.to_string())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("xdg-config"))
+        .env("XDG_DATA_HOME", home.path().join("xdg-data"))
+        .env("XDG_CACHE_HOME", home.path().join("xdg-cache"))
+        .env("OPENCODE_RK_DAEMON_ADDR", origin.strip_prefix("http://").unwrap_or(&origin))
+        .env("OPENCODE_RK_DAEMON_TOKEN", token)
+        .env("OPENCODE_RK_CI_MODEL", FIXTURE_MODEL)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
