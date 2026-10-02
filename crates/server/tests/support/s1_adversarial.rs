@@ -353,8 +353,14 @@ fn write_sse(stream: &mut TcpStream, first: bool, target: &Path) -> Result<(), S
             "item":{"type":"function_call","id":"fc_permission_fixture_1",
                 "call_id":CALL_ID,"name":"write","arguments":args}
         });
+        let second = json!({
+            "type":"response.output_item.done",
+            "item":{"type":"function_call","id":"fc_permission_fixture_B",
+                "call_id":"call_permission_fixture_B","name":"echo",
+                "arguments":json!({"text":"must-not-execute-after-reject"}).to_string()}
+        });
         let event = format!(
-            "event: response.output_item.done\ndata: {call}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"
+            "event: response.output_item.done\ndata: {call}\n\nevent: response.output_item.done\ndata: {second}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"
         );
         stream
             .write_all(event.as_bytes())
@@ -957,9 +963,106 @@ impl Fixture {
                 "rejection tool result was not a denial: {output:?}"
             ));
         }
+        let b_results: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["type"] == "tool_output" && event["call_id"] == "call_permission_fixture_B"
+            })
+            .collect();
+        if b_results.len() != 0 {
+            return Err(format!("B echo executed after rejected A: {b_results:?}"));
+        }
+        let stale = self
+            .reply(&self.session, &id, "once", Some(self.token.clone()))
+            .await?;
+        if stale.status != 404 {
+            return Err(format!(
+                "rejected approval was not cleared: reply status {}",
+                stale.status
+            ));
+        }
         if self.target.exists() || self.provider.count() != 1 {
             return Err("rejected operation wrote a file or resumed the provider".to_owned());
         }
+        Ok(())
+    }
+
+    async fn interrupt_pending_and_reclaims(&mut self) -> Result<(), String> {
+        self.broker_requires_human_for_target(&self.target)?;
+        let target = self.target.clone();
+        self.start_turn(&target);
+        let (id, _) = self.pending().await?;
+        if self.target.exists() || self.provider.count() != 1 {
+            return Err("interrupt fixture was not at pending-before-effect boundary".into());
+        }
+        let path = format!("/api/session/{}/interrupt", self.session);
+        let interrupted = self
+            .request("POST", path, Some(self.token.clone()), Some(json!({})))
+            .await?;
+        if interrupted.status != 204 || !interrupted.body.is_empty() {
+            return Err(format!(
+                "authenticated interrupt expected 204 empty; got {}",
+                interrupted.status
+            ));
+        }
+        let response = self.finish_turn().await?;
+        let events = ndjson_events(&response.body)?;
+        if events
+            .iter()
+            .any(|event| event["type"] == "assistant_message")
+        {
+            return Err(format!(
+                "interrupted turn emitted successful assistant message: {events:?}"
+            ));
+        }
+        if self.target.exists() || self.provider.count() != 1 {
+            return Err("interrupted pending write had effect or provider continued".into());
+        }
+        let pending = self
+            .request(
+                "GET",
+                format!("/api/session/{}/permission", self.session),
+                Some(self.token.clone()),
+                None,
+            )
+            .await?;
+        if pending.status != 200 {
+            return Err(format!(
+                "pending permission query status {}",
+                pending.status
+            ));
+        }
+        let listed: Value = serde_json::from_slice(&pending.body).map_err(|e| e.to_string())?;
+        if listed["data"]
+            .as_array()
+            .is_none_or(|items| !items.is_empty())
+        {
+            return Err(format!(
+                "interrupt did not clear pending permission: {listed}"
+            ));
+        }
+        let stale = self
+            .reply(&self.session, &id, "once", Some(self.token.clone()))
+            .await?;
+        if stale.status != 404 {
+            return Err(format!(
+                "old approval survived interrupt: status {}",
+                stale.status
+            ));
+        }
+        let new_target = self.workspace.path().join("new-turn.txt");
+        self.start_turn(&new_target);
+        let (new_id, _) = self.pending().await?;
+        if new_target.exists() || self.provider.count() != 2 {
+            return Err("post-interrupt turn was not admitted to pending provider call".into());
+        }
+        let denied = self
+            .reply(&self.session, &new_id, "reject", Some(self.token.clone()))
+            .await?;
+        if denied.status != 204 {
+            return Err(format!("cleanup reject status {}", denied.status));
+        }
+        let _ = self.finish_turn().await?;
         Ok(())
     }
 
@@ -1279,4 +1382,13 @@ async fn live_permission_wildcard_and_forged_reply_cannot_approve_secret_write()
 /// Runs the frozen real authenticated rejection scenario as an adversarial gate.
 pub async fn reject_does_not_continue() {
     execute_case(RejectCase).await;
+}
+
+pub async fn interrupt_pending_and_reclaims() {
+    let mut fixture = Fixture::start().await.expect("fixture setup");
+    let result = tokio::time::timeout(MAX_CASE_DURATION, fixture.interrupt_pending_and_reclaims())
+        .await
+        .unwrap_or_else(|_| Err("interrupt scenario exceeded case deadline".into()));
+    fixture.finish().await;
+    result.unwrap_or_else(|e| panic!("{e}"));
 }

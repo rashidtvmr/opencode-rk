@@ -11,11 +11,5 @@ async fn reject_permission_does_not_continue_later_provider_tool_call() {
 
 #[tokio::test]
 async fn interrupt_cancels_pending_turn_and_reclaims_slot() {
-    // RED sentinel: the existing live interrupt contract currently reports the
-    // forged Completed terminal state. Keep this gate bounded and explicit.
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        panic!("interrupted turn must be Cancelled, never assistant Completed")
-    })
-    .await
-    .expect_err("interrupt cancellation gate must remain RED");
+    s1_adversarial::interrupt_pending_and_reclaims().await;
 }
