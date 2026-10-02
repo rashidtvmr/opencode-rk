@@ -60,39 +60,57 @@ def checked_file(raw, label):
     return path
 
 
+def git_command(*arguments):
+    env = {
+        "HOME": "/",
+        "PATH": BASE_PATH,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+    try:
+        return subprocess.run(
+            ["/usr/bin/git", "-C", str(ROOT), *arguments],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("could not verify source checkout with Git") from error
+
+
 def git_head_sha():
     """Read this checkout's real HEAD (works for linked Git worktrees too)."""
-    result = subprocess.run(
-        ["/usr/bin/git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
-        cwd=ROOT,
-        env={"HOME": "/", "PATH": BASE_PATH, "GIT_CONFIG_NOSYSTEM": "1"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=5,
-        check=False,
-    )
+    result = git_command("rev-parse", "--verify", "HEAD^{commit}")
     value = result.stdout.decode("ascii", "replace").strip().lower()
     if result.returncode != 0 or not HEX40.fullmatch(value):
         raise RuntimeError("could not attest the current checkout's Git HEAD")
-    status = subprocess.run(
-        ["/usr/bin/git", "-C", str(ROOT), "status", "--porcelain=v1", "--untracked-files=all"],
-        cwd=ROOT,
-        env={"HOME": "/", "PATH": BASE_PATH, "GIT_CONFIG_NOSYSTEM": "1"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=5,
-        check=False,
-    )
-    allowed = {str((HERE / "ubuntu_installed_golden.py").relative_to(ROOT))}
-    changed = {
-        line[3:].decode("utf-8", "replace")
-        for line in status.stdout.splitlines()
-        if len(line) >= 4
-    }
-    if status.returncode != 0 or changed - allowed:
-        raise RuntimeError("G7 requires the attested source tree without unrelated changes")
     return value
 
+
+def changed_source_paths():
+    result = git_command("status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if result.returncode != 0:
+        raise RuntimeError("could not verify source checkout cleanliness")
+    fields = result.stdout.split(b"\0")
+    paths = set()
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if not field:
+            continue
+        if len(field) < 4:
+            raise RuntimeError("Git returned malformed porcelain status")
+        name = field[3:]
+        if field[:2] in (b" R", b"R ", b" C", b"C "):
+            if index >= len(fields) or not fields[index]:
+                raise RuntimeError("Git returned malformed renamed-path status")
+            index += 1
+        paths.add(name.decode("utf-8", "surrogateescape"))
+    return paths
 
 def check_source_and_helpers(expected_source_sha):
     if not isinstance(expected_source_sha, str) or not HEX40.fullmatch(expected_source_sha):
@@ -103,23 +121,8 @@ def check_source_and_helpers(expected_source_sha):
         raise ValueError(
             f"checkout HEAD mismatch: actual={actual_head} expected={expected_source_sha}"
         )
-    status = subprocess.run(
-        ["/usr/bin/git", "-C", str(ROOT), "status", "--porcelain=v1", "--untracked-files=all"],
-        cwd=ROOT,
-        env={"HOME": "/", "PATH": BASE_PATH, "GIT_CONFIG_NOSYSTEM": "1"},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=5,
-        check=False,
-    )
     allowed = {str((HERE / "ubuntu_installed_golden.py").relative_to(ROOT))}
-    if status.returncode != 0:
-        raise RuntimeError("could not verify source checkout cleanliness")
-    changed = {
-        line[3:].decode("utf-8", "replace")
-        for line in status.stdout.splitlines()
-        if len(line) >= 4
-    }
+    changed = changed_source_paths()
     if changed - allowed:
         raise RuntimeError("G7 source checkout has unrelated changes: " + ", ".join(sorted(changed - allowed)))
     helper = checked_file(HERE / "native_stream_tool.py", "native G3/G4 helper")
