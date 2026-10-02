@@ -538,9 +538,17 @@ def main() -> int:
             fixture_result = read_json_bounded(artifacts / "fixture-result.json")
             outcome = classify(node_exit, fixture_exit, timed_out, fixture_result,
                                artifacts / "browser.stderr.log")
+            semantic_red = outcome in (
+                "actual_browser_driver_semantic_permission_ui_red",
+                "actual_browser_driver_semantic_backend_pending_red",
+            )
             receipt = {
                 "gate": "G6 actual-browser journey runner",
-                "status": "FROZEN_EXECUTABLE_TEST_RUNNER_PREP_ONLY_NOT_RED",
+                "status": (
+                    "FROZEN_G6_OBSERVED_RED"
+                    if semantic_red
+                    else "FROZEN_EXECUTABLE_TEST_RUNNER_PREP_ONLY_NOT_RED"
+                ),
                 "classification": outcome,
                 "runner_invocation": [sys.executable, str(pathlib.Path(__file__).resolve()), *sys.argv[1:]],
                 "commands": commands,
@@ -574,7 +582,11 @@ def main() -> int:
                 "fixture_metadata": str(metadata_path) if metadata_path and metadata_path.exists() else None,
                 "fixture_result": fixture_result,
                 "observations": [
-                    "No browser, daemon, or product journey was run by packaging verification unless commands were supplied and this runner was explicitly invoked.",
+                    (
+                        "The frozen actual browser driver reported a semantic G6 RED; see preserved driver stderr and fixture/provider evidence."
+                        if semantic_red
+                        else "No browser semantic RED is asserted by this receipt."
+                    ),
                     "A nonzero/unclassified driver result and all harness failures are not product semantic RED.",
                     "G6 product acceptance requires a fresh train binary and an independent run on the exact integrated SHA.",
                 ],
