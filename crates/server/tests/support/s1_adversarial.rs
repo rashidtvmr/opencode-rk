@@ -12,7 +12,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -337,7 +337,13 @@ fn read_provider_request(stream: &mut TcpStream) -> Result<Value, String> {
     }
 }
 
-fn write_sse(stream: &mut TcpStream, first: bool, target: &Path) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProviderRound {
+    ToolCalls,
+    Continuation,
+}
+
+fn write_sse(stream: &mut TcpStream, round: ProviderRound, target: &Path) -> Result<(), String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|error| error.to_string())?;
@@ -346,7 +352,7 @@ fn write_sse(stream: &mut TcpStream, first: bool, target: &Path) -> Result<(), S
             b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
         )
         .map_err(|error| error.to_string())?;
-    if first {
+    if round == ProviderRound::ToolCalls {
         let args = json!({"path":target,"content":WRITE_CONTENT}).to_string();
         let call = json!({
             "type":"response.output_item.done",
@@ -379,10 +385,16 @@ struct Provider {
     target: Arc<Mutex<PathBuf>>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+    max_served: Arc<AtomicUsize>,
+    tool_call_rounds: Arc<AtomicUsize>,
 }
 
 impl Provider {
     fn start(target: &Path) -> Self {
+        Self::with_capacity(target, 2)
+    }
+
+    fn with_capacity(target: &Path, max_served: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind provider fixture");
         listener
             .set_nonblocking(true)
@@ -394,10 +406,18 @@ impl Provider {
         let worker_target = Arc::clone(&target);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let max_served = Arc::new(AtomicUsize::new(max_served));
+        let tool_call_rounds = Arc::new(AtomicUsize::new(1));
+        let worker_max = Arc::clone(&max_served);
+        let worker_rounds = Arc::clone(&tool_call_rounds);
         let thread = thread::spawn(move || {
             let deadline = Instant::now() + PROVIDER_TIMEOUT;
             let mut served = 0usize;
-            while served < 2 && Instant::now() < deadline && !worker_stop.load(Ordering::Acquire) {
+            loop {
+                let max = worker_max.load(Ordering::Acquire);
+                if served >= max || Instant::now() >= deadline || worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         if stream.set_nonblocking(false).is_err() {
@@ -421,7 +441,13 @@ impl Provider {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        if write_sse(&mut stream, served == 0, &target).is_err() {
+                        let rounds = worker_rounds.load(Ordering::Acquire);
+                        let round = if served < rounds {
+                            ProviderRound::ToolCalls
+                        } else {
+                            ProviderRound::Continuation
+                        };
+                        if write_sse(&mut stream, round, &target).is_err() {
                             break;
                         }
                         served += 1;
@@ -439,7 +465,17 @@ impl Provider {
             target,
             stop,
             thread: Some(thread),
+            max_served,
+            tool_call_rounds,
         }
+    }
+
+    fn set_max_served(&self, max: usize) {
+        self.max_served.store(max, Ordering::Release);
+    }
+
+    fn set_tool_call_rounds(&self, rounds: usize) {
+        self.tool_call_rounds.store(rounds, Ordering::Release);
     }
 
     fn set_target(&self, target: &Path) {
@@ -989,11 +1025,26 @@ impl Fixture {
 
     async fn interrupt_pending_and_reclaims(&mut self) -> Result<(), String> {
         self.broker_requires_human_for_target(&self.target)?;
+        // Both admitted requests must receive real tool-call batches. Configure
+        // this before the first turn so cancellation cannot shift the second
+        // request into the fixture's text-only continuation response.
+        self.provider.set_max_served(2);
+        self.provider.set_tool_call_rounds(2);
         let target = self.target.clone();
         self.start_turn(&target);
-        let (id, _) = self.pending().await?;
-        if self.target.exists() || self.provider.count() != 1 {
+        let (id, request) = self.pending().await?;
+        if self.target.exists() || self.provider.count() != 1 || self.turn_finished() {
             return Err("interrupt fixture was not at pending-before-effect boundary".into());
+        }
+        if request["sessionID"] != self.session
+            || request["action"] != "write"
+            || request["resources"][0] != self.target.to_string_lossy().as_ref()
+            || request["source"]["type"] != "tool"
+            || request["source"]["callID"] != CALL_ID
+        {
+            return Err(format!(
+                "interrupt permission request lost session/action/resource/source: {request}"
+            ));
         }
         let path = format!("/api/session/{}/interrupt", self.session);
         let interrupted = self
@@ -1013,6 +1064,13 @@ impl Fixture {
         {
             return Err(format!(
                 "interrupted turn emitted successful assistant message: {events:?}"
+            ));
+        }
+        if events.iter().any(|event| {
+            event["type"] == "tool_output" && event["call_id"] == "call_permission_fixture_B"
+        }) {
+            return Err(format!(
+                "interrupted turn emitted B echo tool output: {events:?}"
             ));
         }
         if self.target.exists() || self.provider.count() != 1 {
@@ -1052,9 +1110,19 @@ impl Fixture {
         }
         let new_target = self.workspace.path().join("new-turn.txt");
         self.start_turn(&new_target);
-        let (new_id, _) = self.pending().await?;
-        if new_target.exists() || self.provider.count() != 2 {
+        let (new_id, new_request) = self.pending().await?;
+        if new_target.exists() || self.provider.count() != 2 || self.turn_finished() {
             return Err("post-interrupt turn was not admitted to pending provider call".into());
+        }
+        if new_request["sessionID"] != self.session
+            || new_request["action"] != "write"
+            || new_request["resources"][0] != new_target.to_string_lossy().as_ref()
+            || new_request["source"]["type"] != "tool"
+            || new_request["source"]["callID"] != CALL_ID
+        {
+            return Err(format!(
+                "fresh turn permission request lost session/action/resource/source: {new_request}"
+            ));
         }
         let denied = self
             .reply(&self.session, &new_id, "reject", Some(self.token.clone()))
@@ -1062,7 +1130,37 @@ impl Fixture {
         if denied.status != 204 {
             return Err(format!("cleanup reject status {}", denied.status));
         }
-        let _ = self.finish_turn().await?;
+        let response = self.finish_turn().await?;
+        if response.status != 201 {
+            return Err(format!(
+                "post-interrupt rejected turn status {}, expected 201",
+                response.status
+            ));
+        }
+        let events = ndjson_events(&response.body)?;
+        if events.iter().any(|event| {
+            event["type"] == "tool_output" && event["call_id"] == "call_permission_fixture_B"
+        }) {
+            return Err(format!(
+                "B echo executed after post-interrupt rejection: {events:?}"
+            ));
+        }
+        let rejected_a = events.iter().find(|event| {
+            event["type"] == "tool_output" && event["call_id"] == CALL_ID
+        });
+        let output = rejected_a
+            .and_then(|event| event["output"].as_str())
+            .unwrap_or_default();
+        if !output.to_ascii_lowercase().contains("reject")
+            && !output.to_ascii_lowercase().contains("denied")
+        {
+            return Err(format!(
+                "post-interrupt rejection did not settle A as denied: {events:?}"
+            ));
+        }
+        if new_target.exists() || self.provider.count() != 2 {
+            return Err("post-interrupt rejection wrote a file or resumed the provider".into());
+        }
         Ok(())
     }
 
@@ -1347,36 +1445,6 @@ impl<'a> AsyncCase<'a> for ProtectedCase {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + 'a>> {
         Box::pin(fixture.protected_secret())
     }
-}
-
-#[tokio::test]
-async fn live_permission_pauses_and_once_resumes_exactly_once() {
-    execute_case(OnceCase).await;
-}
-
-#[tokio::test]
-async fn live_permission_accepts_always_reply_and_resumes_exactly_once() {
-    execute_case(AlwaysCase).await;
-}
-
-#[tokio::test]
-async fn live_permission_reject_settles_without_side_effect_or_continuation() {
-    execute_case(RejectCase).await;
-}
-
-#[tokio::test]
-async fn live_permission_auth_failures_preserve_pending_request() {
-    execute_case(AuthCase).await;
-}
-
-#[tokio::test]
-async fn live_permission_is_session_bound_and_reply_is_one_shot() {
-    execute_case(ReplayCase).await;
-}
-
-#[tokio::test]
-async fn live_permission_wildcard_and_forged_reply_cannot_approve_secret_write() {
-    execute_case(ProtectedCase).await;
 }
 
 /// Runs the frozen real authenticated rejection scenario as an adversarial gate.
