@@ -246,6 +246,7 @@ function App() {
   const [pendingPermission, setPendingPermission] = useState<PermissionRequest | null>(null)
   const [permissionBusy, setPermissionBusy] = useState(false)
   const permissionControllerRef = useRef<AbortController | null>(null)
+  const replyControllerRef = useRef<AbortController | null>(null)
   const permissionFlightRef = useRef<string | null>(null)
   const permissionEpochRef = useRef(0)
   const [activeTurnSessionId, setActiveTurnSessionId] = useState<string | null>(null)
@@ -288,6 +289,7 @@ function App() {
   useEffect(() => {
     if (!selectedSessionId) {
       permissionControllerRef.current?.abort()
+      replyControllerRef.current?.abort()
       permissionControllerRef.current = null
       setPendingPermission(null)
       setMessages([])
@@ -321,6 +323,7 @@ function App() {
 
     const controller = new AbortController()
     permissionControllerRef.current?.abort()
+    replyControllerRef.current?.abort()
     permissionControllerRef.current = controller
     setPendingPermission(null)
     setMessages([])
@@ -379,6 +382,7 @@ function App() {
 
     return () => {
       controller.abort()
+      replyControllerRef.current?.abort()
       permissionEpochRef.current += 1
       if (permissionControllerRef.current === controller) permissionControllerRef.current = null
     }
@@ -389,6 +393,8 @@ function App() {
     const sessionId = selectedSessionId
     const epoch = permissionEpochRef.current
     const controller = new AbortController()
+    replyControllerRef.current?.abort()
+    replyControllerRef.current = controller
     permissionControllerRef.current?.abort()
     permissionControllerRef.current = controller
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -408,7 +414,7 @@ function App() {
         } else setNotice(cause instanceof Error ? cause.message : 'Could not refresh permission request')
         return
       }
-      if (requests.length > 0 || activeTurnSessionId === sessionId) {
+      if (pendingPermission !== null || activeTurnSessionId === sessionId) {
         timer = setTimeout(() => void refresh(), delay)
       }
     }
@@ -433,7 +439,7 @@ function App() {
       if (cause instanceof Error && (cause as { status?: number }).status === 404) {
         if (permissionEpochRef.current === epoch && selectedSessionId === sessionId) setPendingPermission(null)
       } else setNotice(cause instanceof Error ? cause.message : 'Could not reply to permission request')
-    } finally { controller.abort(); if (permissionFlightRef.current === flight) permissionFlightRef.current = null; setPermissionBusy(false) }
+    } finally { controller.abort(); if (replyControllerRef.current === controller) replyControllerRef.current = null; if (permissionFlightRef.current === flight) permissionFlightRef.current = null; if (permissionEpochRef.current === epoch) setPermissionBusy(false) }
   }
 
   useEffect(() => {

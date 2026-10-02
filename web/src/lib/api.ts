@@ -230,12 +230,12 @@ function normalizePermission(value: unknown): PermissionRequest | null {
   if (!value || typeof value !== 'object') return null
   const v = value as Record<string, unknown>
   const source = v.source
-  const nonemptyBounded = (x: unknown, bytes: number) => typeof x === 'string' && x.length > 0 && x.length <= bytes && new TextEncoder().encode(x).byteLength <= bytes
+  const nonemptyBounded = (x: unknown, bytes: number): x is string => typeof x === 'string' && x.length > 0 && x.length <= bytes && new TextEncoder().encode(x).byteLength <= bytes
   if (!nonemptyBounded(v.id, 256) || !nonemptyBounded(v.sessionID, 256) || !nonemptyBounded(v.action, 64) || !Array.isArray(v.resources) || v.resources.length > 32 || !source || typeof source !== 'object') return null
   const s = source as Record<string, unknown>
   const resources = v.resources as unknown[]
   if (!resources.every((r) => nonemptyBounded(r, 4096)) || !nonemptyBounded(s.type, 32) || !nonemptyBounded(s.messageID, 256) || !nonemptyBounded(s.callID, 256)) return null
-  return { id: v.id, sessionID: v.sessionID, action: v.action, resources, source: { type: s.type, messageID: s.messageID, callID: s.callID } }
+  return { id: v.id, sessionID: v.sessionID, action: v.action, resources: resources as string[], source: { type: s.type, messageID: s.messageID, callID: s.callID } }
 }
 
 export async function listPermissions(sessionId: string, signal?: AbortSignal): Promise<PermissionRequest[]> {
