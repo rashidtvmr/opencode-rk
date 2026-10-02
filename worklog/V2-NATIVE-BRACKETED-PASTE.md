@@ -257,3 +257,13 @@ The successor retains `TERMINAL_ACTIVE` until reset and captured-termios restora
 The observer confirmed PID `16750` was the only recorded child and therefore the diagnostic process. Its capture (`capture-5.bin`, SHA-256 `04875d41a025b05d945f724d946af58d9c6a3a0ba7940de50944072961b61656`) contains `ESC[?2004h` at offset 272 and no `ESC[?2004l`. The diagnostic trace proves the Rust reset path executed and succeeded before native destruction: `restore:after-suspend`, `reset:begin`, `reset:success`, `restore:after-termios`, then `release:entry`, and finally `release:after-destroy`.
 
 The pinned fork explains the loss: `CliRenderer.destroy` calls `performShutdownSequence` and then `BufferedBackend.deinit`; that deinit joins the render thread (`packages/native/src/renderer.zig:464-472`, `packages/native/src/renderer-output.zig:537-552`). The Rust reset was emitted before this final backend shutdown/join, so it was not the final terminal-owner operation. The minimal repair moves the paired reset fallback in `Renderer::release` to after the unchanged two-argument `destroyRenderer` call, while the owned terminal slot remains live. Explicit restore/suspend behavior is unchanged; memory/headless destinations remain excluded.
+
+## Exact-180 lifecycle correction
+
+The exact-180 trace also showed `restore_terminal_modes()` runs before `close()` in
+`native_loop`. Its successful termios restoration previously used `release=true`,
+removing the only owned descriptor before the post-destroy fallback could run.
+The candidate now restores attributes with `release=false`; `close()` retains the
+slot through the unchanged native destroy/join and emits the bounded reset against
+that same descriptor, then releases it. This changes no frozen contract or native
+ABI and remains limited to the real TTY input owner.

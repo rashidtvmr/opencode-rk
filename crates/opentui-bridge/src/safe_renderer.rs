@@ -627,7 +627,13 @@ impl Renderer {
                 } else {
                     None
                 };
-                let restore = restore_terminal_input(handle, true);
+                // Keep the owned descriptor in the lifecycle slot until
+                // `close` has destroyed the native backend.  The normal TUI
+                // path calls this method before `close`; releasing the slot
+                // here would leave the post-destroy reset with no live
+                // descriptor to target, even though termios restoration has
+                // already completed successfully.
+                let restore = restore_terminal_input(handle, false);
                 if let Some(error) = reset {
                     return Err(error);
                 }
