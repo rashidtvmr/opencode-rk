@@ -395,6 +395,7 @@ def main() -> int:
     timed_out = False
     failure: str | None = None
     commands: dict[str, list[str]] = {}
+    common_path: str | None = None
     logs_capped = False
     started = time.monotonic()
     build: dict[str, str] = {}
