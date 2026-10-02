@@ -12,27 +12,27 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
 use axum::{
-    body::{to_bytes, Body},
+    body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
 use opencode_rk_catalog::Catalog;
 use opencode_rk_security::{
     Decision, FileAction, OperationIntent, PermissionBroker, PermissionSet, SecurityPolicy,
 };
-use opencode_rk_server::{daemon_auth::DaemonAuth, router_with_auth, AppState};
+use opencode_rk_server::{AppState, daemon_auth::DaemonAuth, router_with_auth};
 use opencode_rk_sessions::SessionService;
 use opencode_rk_storage::Storage;
 use opencode_rk_tools::file_ops::{FileOperation, FileTool};
-use serde_json::{json, Value};
-use tempfile::{tempdir, TempDir};
+use serde_json::{Value, json};
+use tempfile::{TempDir, tempdir};
 use tower::ServiceExt;
 
 const MAX_REQUEST_BYTES: usize = 128 * 1024;
@@ -42,6 +42,8 @@ const MAX_CASE_DURATION: Duration = Duration::from_secs(20);
 const MAX_SUITE_DURATION: Duration = Duration::from_secs(90);
 const MODEL: &str = "openai/gpt-5.6";
 const CALL_ID: &str = "call_permission_fixture_1";
+const FRESH_CALL_ID: &str = "call_permission_fixture_2";
+const B_CALL_ID: &str = "call_permission_fixture_B";
 const WRITE_CONTENT: &str = "permission-fixture-write-once";
 const WIRE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
@@ -62,7 +64,7 @@ impl EnvGuard {
         let values = [
             ("OPENAI_BASE_URL", Some(provider_url.to_owned())),
             ("OPENAI_API_KEY", Some("fixture-only-key".to_owned())),
-            ("OPENCODE_RK_TURN_TOOLS", Some("write".to_owned())),
+            ("OPENCODE_RK_TURN_TOOLS", Some("write,echo".to_owned())),
             ("OPENCODE_RK_TURN_MAX_STEPS", Some("2".to_owned())),
             (
                 "OPENCODE_PROJECT_DIR",
@@ -343,7 +345,12 @@ enum ProviderRound {
     Continuation,
 }
 
-fn write_sse(stream: &mut TcpStream, round: ProviderRound, target: &Path) -> Result<(), String> {
+fn write_sse(
+    stream: &mut TcpStream,
+    round: ProviderRound,
+    served: usize,
+    target: &Path,
+) -> Result<(), String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|error| error.to_string())?;
@@ -353,21 +360,52 @@ fn write_sse(stream: &mut TcpStream, round: ProviderRound, target: &Path) -> Res
         )
         .map_err(|error| error.to_string())?;
     if round == ProviderRound::ToolCalls {
+        let a_item_id = if served == 0 {
+            "fc_permission_fixture_1"
+        } else {
+            "fc_permission_fixture_2"
+        };
+        let a_call_id = if served == 0 { CALL_ID } else { FRESH_CALL_ID };
+        let b_item_id = if served == 0 {
+            "fc_permission_fixture_B"
+        } else {
+            "fc_permission_fixture_B2"
+        };
+        let b_call_id = if served == 0 {
+            B_CALL_ID
+        } else {
+            "call_permission_fixture_B2"
+        };
         let args = json!({"path":target,"content":WRITE_CONTENT}).to_string();
         let call = json!({
             "type":"response.output_item.done",
-            "item":{"type":"function_call","id":"fc_permission_fixture_1",
-                "call_id":CALL_ID,"name":"write","arguments":args}
+            "item":{"type":"function_call","id":a_item_id,
+                "call_id":a_call_id,"name":"write","arguments":args}
         });
         let second = json!({
             "type":"response.output_item.done",
-            "item":{"type":"function_call","id":"fc_permission_fixture_B",
-                "call_id":"call_permission_fixture_B","name":"echo",
+            "item":{"type":"function_call","id":b_item_id,
+                "call_id":b_call_id,"name":"echo",
                 "arguments":json!({"message":"must-not-execute-after-reject"}).to_string()}
         });
         let event = format!(
             "event: response.output_item.done\ndata: {call}\n\nevent: response.output_item.done\ndata: {second}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"
         );
+        if served == 0 {
+            assert!(
+                event.starts_with(
+                    "event: response.output_item.done\ndata: {\"item\":{\"arguments\":"
+                )
+            );
+            assert!(event.contains("\"call_id\":\"call_permission_fixture_1\""));
+            assert!(event.contains("\"call_id\":\"call_permission_fixture_B\""));
+            assert_eq!(
+                event.matches("event: response.output_item.done\n").count(),
+                2
+            );
+            assert_eq!(event.matches("event: response.completed\n").count(), 1);
+            assert!(event.ends_with("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"));
+        }
         stream
             .write_all(event.as_bytes())
             .map_err(|error| error.to_string())?;
@@ -387,6 +425,8 @@ struct Provider {
     thread: Option<thread::JoinHandle<()>>,
     max_served: Arc<AtomicUsize>,
     tool_call_rounds: Arc<AtomicUsize>,
+    served: Arc<AtomicUsize>,
+    errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl Provider {
@@ -408,6 +448,10 @@ impl Provider {
         let worker_stop = Arc::clone(&stop);
         let max_served = Arc::new(AtomicUsize::new(max_served));
         let tool_call_rounds = Arc::new(AtomicUsize::new(1));
+        let served_count = Arc::new(AtomicUsize::new(0));
+        let worker_served = Arc::clone(&served_count);
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let worker_errors = Arc::clone(&errors);
         let worker_max = Arc::clone(&max_served);
         let worker_rounds = Arc::clone(&tool_call_rounds);
         let thread = thread::spawn(move || {
@@ -415,7 +459,10 @@ impl Provider {
             let mut served = 0usize;
             loop {
                 let max = worker_max.load(Ordering::Acquire);
-                if served >= max || Instant::now() >= deadline || worker_stop.load(Ordering::Acquire) {
+                if served >= max
+                    || Instant::now() >= deadline
+                    || worker_stop.load(Ordering::Acquire)
+                {
                     break;
                 }
                 match listener.accept() {
@@ -447,10 +494,17 @@ impl Provider {
                         } else {
                             ProviderRound::Continuation
                         };
-                        if write_sse(&mut stream, round, &target).is_err() {
+                        if let Err(error) = write_sse(&mut stream, round, served, &target) {
+                            let mut errors = worker_errors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if errors.len() < 4 {
+                                errors.push(error.chars().take(1024).collect());
+                            }
                             break;
                         }
                         served += 1;
+                        worker_served.store(served, Ordering::Release);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -467,6 +521,8 @@ impl Provider {
             thread: Some(thread),
             max_served,
             tool_call_rounds,
+            served: served_count,
+            errors,
         }
     }
 
@@ -501,6 +557,22 @@ impl Provider {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn diagnostic(&self) -> String {
+        let requests = self.captured();
+        let rendered =
+            serde_json::to_string(&requests).unwrap_or_else(|_| "<unserializable>".to_owned());
+        format!(
+            "provider requests={}; served={}; errors={:?}; requests={}",
+            requests.len(),
+            self.served.load(Ordering::Acquire),
+            *self
+                .errors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            rendered.chars().take(4096).collect::<String>()
+        )
     }
 
     async fn wait_for(&self, count: usize) -> bool {
@@ -554,6 +626,7 @@ struct Fixture {
     other_session: String,
     app: axum::Router,
     last_http: Arc<Mutex<Option<(String, String, u16)>>>,
+    last_turn_outcome: Arc<Mutex<Option<String>>>,
     server: ServerTask,
     provider: Provider,
     turn: Option<thread::JoinHandle<Result<WireResponse, String>>>,
@@ -667,6 +740,7 @@ impl Fixture {
             other_session,
             app,
             last_http: Arc::new(Mutex::new(None)),
+            last_turn_outcome: Arc::new(Mutex::new(None)),
             server: ServerTask(Some(server)),
             provider,
             turn: None,
@@ -684,6 +758,10 @@ impl Fixture {
         let token = self.token.clone();
         let session = self.session.clone();
         let last_http = Arc::clone(&self.last_http);
+        let last_turn_outcome = Arc::clone(&self.last_turn_outcome);
+        *last_turn_outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.turn = Some(thread::spawn(move || {
             let result = http_request(
                 address,
@@ -696,15 +774,32 @@ impl Fixture {
                     "reasoning_effort":"low"
                 })),
             );
-            if let Ok(response) = &result {
-                *last_http
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
-                    "POST".to_owned(),
-                    format!("/api/sessions/{session}/turns/stream"),
-                    response.status,
-                ));
-            }
+            let outcome = match &result {
+                Ok(response) => {
+                    *last_http
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                        "POST".to_owned(),
+                        format!("/api/sessions/{session}/turns/stream"),
+                        response.status,
+                    ));
+                    format!(
+                        "completed status={} body={:?}",
+                        response.status,
+                        String::from_utf8_lossy(&response.body)
+                            .chars()
+                            .take(4096)
+                            .collect::<String>()
+                    )
+                }
+                Err(error) => format!(
+                    "client-error={}",
+                    error.chars().take(2048).collect::<String>()
+                ),
+            };
+            *last_turn_outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
             result
         }));
     }
@@ -777,9 +872,10 @@ impl Fixture {
         )
     }
 
-    async fn pending(&self) -> Result<(String, Value), String> {
+    async fn pending(&self, stage: &str) -> Result<(String, Value), String> {
         let deadline = Instant::now() + Duration::from_secs(3);
         let path = format!("/api/session/{}/permission", self.session);
+        let mut last_poll = "not yet polled".to_owned();
         loop {
             let response = self
                 .request("GET", path.clone(), Some(self.token.clone()), None)
@@ -796,20 +892,55 @@ impl Fixture {
                         .ok_or_else(|| "pending permission ID missing".to_owned())?;
                     return Ok((id.to_owned(), request.clone()));
                 }
+                last_poll = format!(
+                    "HTTP 200 empty permission list body={}",
+                    String::from_utf8_lossy(&response.body)
+                        .chars()
+                        .take(1024)
+                        .collect::<String>()
+                );
             } else if response.status != 404 {
+                last_poll = format!(
+                    "HTTP {} permission list body={}",
+                    response.status,
+                    String::from_utf8_lossy(&response.body)
+                        .chars()
+                        .take(1024)
+                        .collect::<String>()
+                );
                 return Err(format!(
                     "GET {path} status {}, expected 200",
                     response.status
                 ));
             } else {
+                last_poll = "permission list route returned 404".to_owned();
                 return Err(format!(
                     "live session permission list route missing: GET {path} returned 404"
                 ));
             }
             if Instant::now() >= deadline {
+                // Give a just-finished HTTP client thread a short bounded window
+                // to publish its final response/error for diagnostics. This
+                // does not extend the permission polling deadline or change
+                // whether the prerequisite was met.
+                if self.turn_finished()
+                    && self
+                        .last_turn_outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_none()
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 return Err(format!(
-                    "permission request did not become pending; {}; stage permission-list polling",
-                    self.failure_context("pending request deadline")
+                    "{stage} permission request did not become pending; poll={last_poll}; turn_finished={}; turn_outcome={:?}; {}; {}",
+                    self.turn_finished(),
+                    *self
+                        .last_turn_outcome
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    self.failure_context("pending request deadline"),
+                    self.provider.diagnostic()
                 ));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -877,7 +1008,7 @@ impl Fixture {
         }
         let target = self.target.clone();
         self.start_turn(&target);
-        let (id, request) = self.pending().await?;
+        let (id, request) = self.pending("live_decision initial").await?;
         if self.target.exists() {
             return Err("pending request already wrote target".to_owned());
         }
@@ -970,7 +1101,7 @@ impl Fixture {
         }
         let target = self.target.clone();
         self.start_turn(&target);
-        let (id, _) = self.pending().await?;
+        let (id, _) = self.pending("rejection initial").await?;
         if self.target.exists() || self.turn_finished() || self.provider.count() != 1 {
             return Err(
                 "pending rejection already caused a side effect or continuation".to_owned(),
@@ -1002,11 +1133,16 @@ impl Fixture {
         let b_results: Vec<_> = events
             .iter()
             .filter(|event| {
-                event["type"] == "tool_output" && event["call_id"] == "call_permission_fixture_B"
+                event["type"] == "tool_output"
+                    && event["call_id"]
+                        .as_str()
+                        .is_some_and(|call_id| call_id.starts_with(B_CALL_ID))
             })
             .collect();
         if b_results.len() != 0 {
-            return Err(format!("B echo executed after rejected A: {b_results:?}"));
+            return Err(format!(
+                "B echo tool_output emitted after rejected A (could be execution or denial): {b_results:?}"
+            ));
         }
         let stale = self
             .reply(&self.session, &id, "once", Some(self.token.clone()))
@@ -1032,7 +1168,7 @@ impl Fixture {
         self.provider.set_tool_call_rounds(2);
         let target = self.target.clone();
         self.start_turn(&target);
-        let (id, request) = self.pending().await?;
+        let (id, request) = self.pending("interrupt initial").await?;
         if self.target.exists() || self.provider.count() != 1 || self.turn_finished() {
             return Err("interrupt fixture was not at pending-before-effect boundary".into());
         }
@@ -1067,7 +1203,10 @@ impl Fixture {
             ));
         }
         if events.iter().any(|event| {
-            event["type"] == "tool_output" && event["call_id"] == "call_permission_fixture_B"
+            event["type"] == "tool_output"
+                && event["call_id"]
+                    .as_str()
+                    .is_some_and(|call_id| call_id.starts_with(B_CALL_ID))
         }) {
             return Err(format!(
                 "interrupted turn emitted B echo tool output: {events:?}"
@@ -1110,7 +1249,15 @@ impl Fixture {
         }
         let new_target = self.workspace.path().join("new-turn.txt");
         self.start_turn(&new_target);
-        let (new_id, new_request) = self.pending().await?;
+        let (new_id, new_request) = self
+            .pending("interrupt fresh second turn")
+            .await
+            .map_err(|error| {
+                format!(
+                    "initial pending confirmed id={id}, request={request}; interrupted turn status={} events={events:?}; fresh second-turn pending prerequisite failed: {error}",
+                    response.status
+                )
+            })?;
         if new_target.exists() || self.provider.count() != 2 || self.turn_finished() {
             return Err("post-interrupt turn was not admitted to pending provider call".into());
         }
@@ -1118,7 +1265,7 @@ impl Fixture {
             || new_request["action"] != "write"
             || new_request["resources"][0] != new_target.to_string_lossy().as_ref()
             || new_request["source"]["type"] != "tool"
-            || new_request["source"]["callID"] != CALL_ID
+            || new_request["source"]["callID"] != FRESH_CALL_ID
         {
             return Err(format!(
                 "fresh turn permission request lost session/action/resource/source: {new_request}"
@@ -1139,15 +1286,18 @@ impl Fixture {
         }
         let events = ndjson_events(&response.body)?;
         if events.iter().any(|event| {
-            event["type"] == "tool_output" && event["call_id"] == "call_permission_fixture_B"
+            event["type"] == "tool_output"
+                && event["call_id"]
+                    .as_str()
+                    .is_some_and(|call_id| call_id.starts_with(B_CALL_ID))
         }) {
             return Err(format!(
-                "B echo executed after post-interrupt rejection: {events:?}"
+                "B echo tool_output emitted after post-interrupt rejection: {events:?}"
             ));
         }
-        let rejected_a = events.iter().find(|event| {
-            event["type"] == "tool_output" && event["call_id"] == CALL_ID
-        });
+        let rejected_a = events
+            .iter()
+            .find(|event| event["type"] == "tool_output" && event["call_id"] == FRESH_CALL_ID);
         let output = rejected_a
             .and_then(|event| event["output"].as_str())
             .unwrap_or_default();
@@ -1174,7 +1324,7 @@ impl Fixture {
         }
         let target = self.target.clone();
         self.start_turn(&target);
-        let (id, _) = self.pending().await?;
+        let (id, _) = self.pending("auth_failure initial").await?;
         let missing = self.reply(&self.session, &id, "once", None).await?;
         let wrong = self
             .reply(
@@ -1216,7 +1366,7 @@ impl Fixture {
         }
         let target = self.target.clone();
         self.start_turn(&target);
-        let (id, _) = self.pending().await?;
+        let (id, _) = self.pending("session_and_replay initial").await?;
         let wrong_session = self
             .reply(&self.other_session, &id, "once", Some(self.token.clone()))
             .await?;
