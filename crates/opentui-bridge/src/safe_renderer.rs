@@ -118,7 +118,7 @@ fn activate_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
 }
 
 #[cfg(all(feature = "native", unix))]
-fn restore_terminal_input(handle: NativeHandle, release: bool) -> Result<(), BridgeError> {
+fn restore_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
     let mut slot = TERMINAL_INPUT
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -149,9 +149,21 @@ fn restore_terminal_input(handle: NativeHandle, release: bool) -> Result<(), Bri
             }
             input.active = false;
         }
-        if release {
-            *slot = None;
+    }
+    Ok(())
+}
+
+/// Release the terminal capability after terminal cleanup and final output.
+#[cfg(all(feature = "native", unix))]
+fn release_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
+    let mut slot = TERMINAL_INPUT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(input) = slot.as_ref() {
+        if input.handle != handle {
+            return Err(BridgeError::TerminalFailed);
         }
+        *slot = None;
     }
     Ok(())
 }
@@ -507,9 +519,9 @@ impl Renderer {
             return;
         }
         #[cfg(feature = "native")]
-        // SAFETY: live handle owned by self; owned terminal/input modes are
-        // restored before the exactly-once destroy.
-        unsafe {
+        // SAFETY: live handle owned by self; destroy joins the native backend
+        // before input restoration and our final bounded reset write.
+        let destroyed = unsafe {
             let owned = LIFECYCLE_HANDLE.load(Ordering::Acquire) == self.handle;
             let flags = if owned {
                 LIFECYCLE_FLAGS.swap(0, Ordering::AcqRel)
@@ -532,34 +544,35 @@ impl Renderer {
                 LIFECYCLE_HANDLE.store(INVALID_HANDLE, Ordering::Release);
             }
             destroyRenderer(self.handle, true);
-            #[cfg(unix)]
-            // The pinned native fork's `CliRenderer::destroy` first calls
-            // `performShutdownSequence`, then `BufferedBackend::deinit`,
-            // which joins its render thread (renderer.zig:464-472 and
-            // renderer-output.zig:537-552). Emit the final paired reset only
-            // after that join, while this owned terminal slot is still live;
-            // otherwise the backend's final shutdown write can race or follow
-            // an earlier reset and the PTY need not observe the reset as the
-            // final terminal-owner operation.
-            if owned && LIFECYCLE_DEST.load(Ordering::Acquire) == 0 {
+            true
+        };
+        #[cfg(all(feature = "native", unix))]
+        {
+            // Perform required input-side PENDIN cleanup before any final
+            // output. Keep the captured descriptor alive through the reset.
+            let restore = restore_terminal_input(self.handle);
+            let reset = if destroyed && LIFECYCLE_DEST.load(Ordering::Acquire) == 0 {
                 let slot = TERMINAL_INPUT
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
-                if let Some(input) = slot.as_ref().filter(|input| input.handle == self.handle) {
-                    if let Err(error) = reset_bracketed_paste(&input.fd) {
-                        eprintln!("native renderer cleanup: {error}");
-                    }
-                }
-            }
-            if owned {
+                slot.as_ref()
+                    .filter(|input| input.handle == self.handle)
+                    .map(|input| reset_bracketed_paste(&input.fd))
+                    .unwrap_or(Ok(()))
+            } else {
+                Ok(())
+            };
+            if destroyed && reset.is_ok() {
                 LIFECYCLE_DEST.store(1, Ordering::Release);
             }
-        }
-        #[cfg(all(feature = "native", unix))]
-        if let Err(error) = restore_terminal_input(self.handle, true) {
-            // Drop must also work during unwinding; report a genuine kernel
-            // restoration failure without panicking or discarding its result.
-            eprintln!("native renderer cleanup: {error}");
+            let release = release_terminal_input(self.handle);
+            for result in [restore, reset, release] {
+                if let Err(error) = result {
+                    // Drop must also work during unwinding; report genuine
+                    // cleanup failures without panicking.
+                    eprintln!("native renderer cleanup: {error}");
+                }
+            }
         }
         self.handle = INVALID_HANDLE;
         CLAIMED.store(false, Ordering::Release);
@@ -616,22 +629,10 @@ impl Renderer {
             }
             #[cfg(unix)]
             {
-                let reset = if LIFECYCLE_DEST.load(Ordering::Acquire) == 0 {
-                    let slot = TERMINAL_INPUT
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    slot.as_ref()
-                        .filter(|input| input.handle == handle)
-                        .map(|input| reset_bracketed_paste(&input.fd).err())
-                        .flatten()
-                } else {
-                    None
-                };
-                let restore = restore_terminal_input(handle, true);
-                if let Some(error) = reset {
-                    return Err(error);
-                }
-                restore?;
+                // This API may be called before final renderer destruction.
+                // Restore kernel attributes but retain the owned TTY so close
+                // can perform its post-join fallback output as the last write.
+                restore_terminal_input(handle)?;
                 if owns_terminal {
                     LIFECYCLE_FLAGS.fetch_and(!TERMINAL_ACTIVE, Ordering::AcqRel);
                 }
@@ -653,22 +654,25 @@ impl Renderer {
             unsafe { suspendRenderer(handle) };
             #[cfg(unix)]
             {
-                let reset = if LIFECYCLE_DEST.load(Ordering::Acquire) == 0 {
+                let restore = restore_terminal_input(handle);
+                // As with final close, restore mode/input state before our
+                // fallback write so no later kernel cleanup can follow it.
+                if LIFECYCLE_DEST.load(Ordering::Acquire) == 0 {
                     let slot = TERMINAL_INPUT
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    slot.as_ref()
-                        .filter(|input| input.handle == handle)
-                        .map(|input| reset_bracketed_paste(&input.fd).err())
-                        .flatten()
+                    if let Some(input) = slot.as_ref().filter(|input| input.handle == handle) {
+                        let reset = reset_bracketed_paste(&input.fd);
+                        if let Err(error) = restore {
+                            return Err(error);
+                        }
+                        reset?;
+                    } else {
+                        restore?;
+                    }
                 } else {
-                    None
-                };
-                let restore = restore_terminal_input(handle, false);
-                if let Some(error) = reset {
-                    return Err(error);
+                    restore?;
                 }
-                restore?;
             }
             Ok(())
         }
