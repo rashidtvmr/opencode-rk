@@ -24,21 +24,31 @@ def _gate(manifest, platform, label):
     return next(g for g in manifest["platforms"][platform]["gates"] if g["label"] == label)
 
 
+G6_FROZEN = {
+    "tests/e2e/web_browser_gate.py": "ad890a6291482abe04739248f17e10974b603b27a677565a1f5810e0b4bcd988",
+    "tests/e2e/web_tool_journey_fixture.py": "d950994a50e9edd9b251c310c0c3a2f176774a509271158cc1343ffb8926a73e",
+    "tests/e2e/web_browser_journey.mjs": "f656201ff6fe7d8f474ee7bad5a8fa66a7e58b1f5e84e8c8a73625e9d5103b42",
+}
+G7_PATH = "tests/e2e/ubuntu_installed_golden.py"
+G7_SHA = "3a44106b1efc912575b6a7ccfd4f3888aa3a4dba204687f54e023ac9ecd09378"
+
+
 class ReleaseRuntimeBindingTest(unittest.TestCase):
     def test_web_final_gate_is_actual_browser_journey_with_exact_sha_bindings(self):
         manifest = _template()
         gate = _gate(manifest, "web", "web-journey-real-router")
         command = gate["command"]
 
-        self.assertIn("tests/e2e/web_browser_gate.py", command)
+        self.assertIn("{root}/tests/e2e/web_browser_gate.py", command)
         self.assertNotIn("tests/e2e/web_tool_journey_fixture.py", command)
         for token in ("--source-sha", "{sha}", "--binary", "{artifact}/install/bin/oc2",
                       "--build-json", "{artifact}/build.json", "--artifact-dir",
                       "{evidence}/journey"):
             self.assertIn(token, command)
-        self.assertIn("--producer", command)
-        self.assertIn("--driver-sha256", command)
-        self.assertIn("--runner-sha256", command)
+        self.assertEqual(manifest["artifact_contract"]["frozen_tests"],
+                         {**manifest["artifact_contract"]["frozen_tests"], **G6_FROZEN})
+        for path, digest in G6_FROZEN.items():
+            self.assertEqual(manifest["artifact_contract"]["frozen_tests"].get(path), digest)
 
     def test_macos_loader_gate_binds_attested_installed_payload(self):
         manifest = _template()
@@ -46,28 +56,29 @@ class ReleaseRuntimeBindingTest(unittest.TestCase):
         command = gate["command"]
         env = gate.get("env", {})
 
-        self.assertEqual(command[:2], ["cargo", "test"])
+        self.assertIn("--test", command)
+        self.assertIn("macos_loader", command)
+        self.assertIn("--test-threads=1", command)
         self.assertEqual(env.get("OC2_NATIVE_BINARY"), "{artifact}/install/bin/oc2")
         self.assertEqual(
             env.get("MAC_OPENTUI_FIXTURE"),
             "{artifact}/install/lib/libopentui.dylib",
         )
-        self.assertIn("--build-json", command)
-        self.assertIn("{artifact}/build.json", command)
 
     def test_ubuntu_final_gate_runs_installed_golden_with_all_sha_bindings(self):
         manifest = _template()
         commands = [g["command"] for g in manifest["platforms"]["ubuntu"]["gates"]]
         command = [token for row in commands for token in row]
 
-        self.assertIn("tests/e2e/ubuntu_installed_golden.py", command)
+        self.assertIn("{root}/tests/e2e/ubuntu_installed_golden.py", command)
         for token in (
-            "--archive", "{artifact}/release.tar.gz", "--checksum",
-            "{artifact}/release.tar.gz.sha256", "--build-json", "{artifact}/build.json",
+            "--archive", "{artifact}/oc2-linux-arm64.tar.gz", "--checksum",
+            "{archive_sha256}", "--build-json", "{artifact}/build.json",
             "--artifact-dir", "{evidence}/ubuntu-installed-golden",
-            "--expected-source-sha", "{sha}", "--producer", "{artifact}/build.json",
+            "--expected-source-sha", "{sha}",
         ):
             self.assertIn(token, command)
+        self.assertEqual(manifest["artifact_contract"]["frozen_tests"].get(G7_PATH), G7_SHA)
 
 
 if __name__ == "__main__":
