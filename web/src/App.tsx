@@ -50,6 +50,8 @@ import {
   listHistoryPage,
   listMessages,
   listModels,
+  listPermissions,
+  replyPermission,
   listSessions,
   listWorkspaces,
   modelKey,
@@ -72,6 +74,7 @@ import {
   type ToolOutput,
   type WebCapabilities,
   type WorkspaceCatalogState,
+  type PermissionRequest,
 } from '@/lib/api'
 
 type LoadState = 'loading' | 'ready' | 'error'
@@ -240,6 +243,9 @@ function App() {
   const [streamingAssistantText, setStreamingAssistantText] = useState('')
   const [streamingReasoningSummary, setStreamingReasoningSummary] = useState('')
   const [streamingToolProgress, setStreamingToolProgress] = useState('')
+  const [pendingPermission, setPendingPermission] = useState<PermissionRequest | null>(null)
+  const [permissionBusy, setPermissionBusy] = useState(false)
+  const permissionControllerRef = useRef<AbortController | null>(null)
   const [activeTurnSessionId, setActiveTurnSessionId] = useState<string | null>(null)
   const activeTurnRef = useRef<{ sessionId: string; controller: AbortController } | null>(null)
   // Set when a turn seeds the transcript for a session whose load effect has
@@ -279,6 +285,9 @@ function App() {
 
   useEffect(() => {
     if (!selectedSessionId) {
+      permissionControllerRef.current?.abort()
+      permissionControllerRef.current = null
+      setPendingPermission(null)
       setMessages([])
       setHistoryBefore(null)
       setAssistantActivity({})
@@ -309,6 +318,9 @@ function App() {
     }
 
     const controller = new AbortController()
+    permissionControllerRef.current?.abort()
+    permissionControllerRef.current = controller
+    setPendingPermission(null)
     setMessages([])
     setHistoryBefore(null)
     setAssistantActivity({})
@@ -334,8 +346,9 @@ function App() {
       listDraftAttachments(selectedSessionId, controller.signal),
       listArtifacts(selectedSessionId, controller.signal),
       getForkProvenance(selectedSessionId, controller.signal),
+      listPermissions(selectedSessionId, controller.signal),
     ])
-      .then(([history, activity, attachments, artifacts, provenance]) => {
+      .then(([history, activity, attachments, artifacts, provenance, permissions]) => {
         if (controller.signal.aborted) return
         if (activeTurnRef.current?.sessionId === selectedSessionId) {
           // An executing turn owns this session's transcript (it seeded state
@@ -355,6 +368,7 @@ function App() {
         setAttachmentState(attachments)
         setArtifactCatalog(artifacts)
         setForkProvenance(provenance)
+        setPendingPermission(permissions[0] ?? null)
         setMessageLoadState('ready')
       })
       .catch((cause: unknown) => {
@@ -363,8 +377,26 @@ function App() {
         setMessageLoadState('error')
       })
 
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      if (permissionControllerRef.current === controller) permissionControllerRef.current = null
+    }
   }, [selectedSessionId])
+
+  const handlePermissionReply = async (reply: 'once' | 'always' | 'reject') => {
+    if (!selectedSessionId || !pendingPermission || permissionBusy) return
+    const request = pendingPermission
+    setPermissionBusy(true)
+    try {
+      await replyPermission(selectedSessionId, request.id, reply)
+      setPendingPermission((current) => current?.id === request.id ? null : current)
+    } catch (cause) {
+      if (cause instanceof Error && (cause as { status?: number }).status === 404) {
+        setPendingPermission(null)
+        try { setPendingPermission((await listPermissions(selectedSessionId))[0] ?? null) } catch { /* stale session */ }
+      } else setNotice(cause instanceof Error ? cause.message : 'Could not reply to permission request')
+    } finally { setPermissionBusy(false) }
+  }
 
   useEffect(() => {
     const active = activeTurnRef.current
@@ -559,6 +591,10 @@ function App() {
             setMessages((current) =>
               current.some((item) => item.id === message.id) ? current : [...current, message],
             )
+          },
+          onPermissionEvent: (event) => {
+            if (activeTurnRef.current?.controller !== controller) return
+            setPendingPermission(event.phase === 'asked' ? event.request : null)
           },
         },
         controller.signal,
@@ -1565,6 +1601,22 @@ function App() {
 
         <footer className="codex-composer-dock" id="models">
           <div className="codex-composer-wrap">
+            {pendingPermission && pendingPermission.sessionID === selectedSessionId ? (
+              <section className="codex-permission-dock" aria-label="Permission request">
+                <div>
+                  <strong>Permission required</strong>
+                  <p>{pendingPermission.action}</p>
+                  <ul>
+                    {pendingPermission.resources.map((resource) => <li key={resource}>{resource}</li>)}
+                  </ul>
+                </div>
+                <div className="codex-permission-actions" role="group" aria-label="Permission decision">
+                  <Button size="sm" isDisabled={permissionBusy} onPress={() => void handlePermissionReply('once')}>Allow once</Button>
+                  <Button size="sm" isDisabled={permissionBusy} onPress={() => void handlePermissionReply('always')}>Allow always</Button>
+                  <Button size="sm" variant="outline" isDisabled={permissionBusy} onPress={() => void handlePermissionReply('reject')}>Deny</Button>
+                </div>
+              </section>
+            ) : null}
             <Composer
               disabled={!selectedSession}
               sessionId={selectedSession?.id ?? null}

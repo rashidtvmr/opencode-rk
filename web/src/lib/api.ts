@@ -213,7 +213,38 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(response.status, body?.message ?? `Request failed with ${response.status}`)
   }
 
+  if (response.status === 204) return undefined as T
   return (await response.json()) as T
+}
+
+export type PermissionReply = 'once' | 'always' | 'reject'
+export interface PermissionRequest {
+  id: string
+  sessionID: string
+  action: string
+  resources: string[]
+  source: { type: string; messageID: string; callID: string }
+}
+
+function normalizePermission(value: unknown): PermissionRequest | null {
+  if (!value || typeof value !== 'object') return null
+  const v = value as Record<string, unknown>
+  const source = v.source
+  if (typeof v.id !== 'string' || typeof v.sessionID !== 'string' || typeof v.action !== 'string' || !Array.isArray(v.resources) || !source || typeof source !== 'object') return null
+  const s = source as Record<string, unknown>
+  const resources = v.resources.filter((r): r is string => typeof r === 'string').slice(0, 32)
+  if (resources.length !== v.resources.length || typeof s.type !== 'string' || typeof s.messageID !== 'string' || typeof s.callID !== 'string') return null
+  return { id: v.id, sessionID: v.sessionID, action: v.action, resources, source: { type: s.type, messageID: s.messageID, callID: s.callID } }
+}
+
+export async function listPermissions(sessionId: string, signal?: AbortSignal): Promise<PermissionRequest[]> {
+  const payload = await request<{ data?: unknown }>(`/api/session/${encodeURIComponent(sessionId)}/permission`, { signal })
+  if (!Array.isArray(payload.data)) return []
+  return payload.data.map(normalizePermission).filter((p): p is PermissionRequest => p !== null).slice(0, 16)
+}
+
+export async function replyPermission(sessionId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<void> {
+  await request<void>(`/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(requestId)}/reply`, { method: 'POST', body: JSON.stringify({ reply }), signal })
 }
 
 function normalizeSession(value: unknown): SessionSummary | null {
@@ -880,6 +911,7 @@ export interface TurnStreamHandlers {
   onAssistantDelta?: (delta: string) => void
   onAssistantActivity?: (activity: AssistantActivity) => void
   onAssistantMessage?: (message: MessageRecord) => void
+  onPermissionEvent?: (event: { phase: 'asked' | 'replied'; request: PermissionRequest }) => void
 }
 
 /** A transient tool invocation reported by the native turn stream. */
@@ -1019,6 +1051,16 @@ function parseTurnStreamEvent(
         })
       }
       handlers.onAssistantMessage?.(message)
+      break
+    }
+    case 'permission_event': {
+      const payload = event.payload
+      if (!payload || typeof payload !== 'object') throw streamError('Server returned invalid permission event')
+      const p = payload as Record<string, unknown>
+      const phase = p.event === 'permission.v2.asked' ? 'asked' : p.event === 'permission.v2.replied' ? 'replied' : null
+      const request = normalizePermission(p.permission ?? p.request)
+      if (!phase || !request) throw streamError('Server returned invalid permission event')
+      handlers.onPermissionEvent?.({ phase, request })
       break
     }
     case 'error': {
