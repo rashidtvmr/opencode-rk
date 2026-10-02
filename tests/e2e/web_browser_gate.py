@@ -470,7 +470,11 @@ def main() -> int:
                     node_proc.signal_group(signal.SIGKILL)
                 break
             if fixture_proc.poll() is not None:
-                raise GateError("fixture exited while the browser driver was still active")
+                # Keep the actual driver alive long enough to report the frozen
+                # semantic failure and retain its real exit status. The fixture
+                # can terminate immediately after its provider contract catches
+                # an erroneous side effect, before Node prints the matching RED.
+                fixture_exit = fixture_proc.poll()
             time.sleep(0.05)
         node_exit = node_proc.wait(2.0)
         if node_exit is None:
