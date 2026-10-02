@@ -11,6 +11,11 @@
 //!   loopback, and PID validation.
 //! - `crates/cli/src/tui_entry.rs:1393-1455,1470-1522,1606-1625` - default
 //!   setup/main, one-shot frame, and the real OpenTUI `render_once` caller.
+//!
+//! The old `OpenCode RK TUI`/`Ctrl+P` needles were superseded by the pinned
+//! native route's observable `OpenCode RK (native)`/`ctrl-p` output.  The
+//! assertions below intentionally retain the frame, auth, singleton, setup,
+//! and alternate-screen contracts rather than accepting generic output.
 //! - `crates/cli/tests/app001_repair_e2e.rs:18-124` - bounded macOS PTY
 //!   capture, disposable roots, loopback selection, and descriptor helpers.
 
@@ -418,14 +423,14 @@ mod macos_pty {
         let root = Root::new();
         let addr = address();
         let mut pty = Pty::spawn(&binary(), &root, &addr, None);
-        pty.wait_for("OpenCode RK TUI");
+        pty.wait_for("OpenCode RK (native)");
         let initial = pty.text();
         assert!(
             initial.contains("provider setup"),
             "planned setup view missing\n{initial}"
         );
         assert!(
-            initial.contains("Ctrl+P"),
+            initial.contains("ctrl-p"),
             "native route marker missing\n{initial}"
         );
         assert!(
@@ -451,7 +456,7 @@ mod macos_pty {
         let addr = address();
         let bin = binary();
         let mut first = Pty::spawn(&bin, &root, &addr, Some("fixture-secret"));
-        first.wait_for("OpenCode RK TUI");
+        first.wait_for("OpenCode RK (native)");
         let first_desc = wait_for_descriptor(&root, &addr);
         let token = field(&first_desc, "auth_token").expect("bearer descriptor token");
         assert!(token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -477,7 +482,7 @@ mod macos_pty {
         assert!(health(&addr), "first client exit killed shared daemon");
 
         let mut second = Pty::spawn(&bin, &root, &addr, Some("fixture-secret"));
-        second.wait_for("OpenCode RK TUI");
+        second.wait_for("OpenCode RK (native)");
         let second_desc = wait_for_descriptor(&root, &addr);
         assert_eq!(
             descriptor_pid(&second_desc).expect("second daemon PID"),
@@ -499,7 +504,7 @@ mod macos_pty {
         let root = Root::new();
         let addr = address();
         let mut pty = Pty::spawn(&binary(), &root, &addr, None);
-        pty.wait_for("OpenCode RK TUI");
+        pty.wait_for("OpenCode RK (native)");
         pty.send(":q\n");
         let status = pty.exit();
         let text = pty.text();
@@ -528,10 +533,10 @@ mod macos_pty {
         let root = Root::new();
         let addr = address();
         let mut pty = Pty::spawn(&binary(), &root, &addr, Some("fixture-secret"));
-        pty.wait_for("Ctrl+P");
+        pty.wait_for("ctrl-p");
         let frame = pty.text();
         assert!(
-            frame.contains("OpenCode RK TUI"),
+            frame.contains("OpenCode RK (native)"),
             "native frame missing title\n{frame}"
         );
         assert!(

@@ -312,7 +312,15 @@ fn spawn_request(origin: String, token: String, path: String, body: String) -> H
     })))
 }
 
-fn wait_token(home: &Path) -> String {
+fn diagnostic_tail(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::from("<unavailable>");
+    };
+    let start = bytes.len().saturating_sub(4096);
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
+fn wait_token(home: &Path, child: &mut ChildGuard, stdout: &Path, stderr: &Path) -> String {
     let path = home.join("runtime/backend.json");
     let deadline = Instant::now() + DEADLINE;
     while Instant::now() < deadline {
@@ -323,9 +331,22 @@ fn wait_token(home: &Path) -> String {
                 }
             }
         }
+        if let Some(process) = child.0.as_mut() {
+            if let Some(status) = process.try_wait().expect("poll fixture daemon") {
+                panic!(
+                    "fixture daemon exited before readiness: {status}; stdout tail={} stderr tail={}",
+                    diagnostic_tail(stdout),
+                    diagnostic_tail(stderr)
+                );
+            }
+        }
         thread::sleep(Duration::from_millis(25));
     }
-    panic!("fixture daemon did not publish its bounded auth descriptor")
+    panic!(
+        "fixture daemon did not publish its bounded auth descriptor; stdout tail={} stderr tail={}",
+        diagnostic_tail(stdout),
+        diagnostic_tail(stderr)
+    )
 }
 
 fn response_body(response: &[u8]) -> (&str, &[u8]) {
@@ -436,10 +457,11 @@ fn ndjson_events(response: &[u8]) -> Vec<Value> {
 }
 
 fn state_db(root: &Path) -> PathBuf {
-    let path = root.join("state.db");
+    // DaemonPaths::for_data_dir(data_dir) places the database below runtime.
+    let path = root.join("runtime/state.db");
     assert!(
         path.is_file(),
-        "fixture daemon must create its owned root/state.db"
+        "fixture daemon must create its owned runtime/state.db"
     );
     path
 }
@@ -493,7 +515,14 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
     let b_args = json!({"path": b_path, "content": "effect B must not run"}).to_string();
     let (provider, provider_requests, provider_responses, _provider_guard) = spawn_provider();
 
-    let child = Command::new(binary)
+    let stdout_path = home.path().join("fixture-stdout.log");
+    let stderr_path = home.path().join("fixture-stderr.log");
+    let stdout = std::fs::File::create(&stdout_path).expect("create disposable stdout log");
+    let stderr = std::fs::File::create(&stderr_path).expect("create disposable stderr log");
+
+    let binary_for_loader = binary.clone();
+    let mut command = Command::new(binary);
+    command
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", "/usr/bin:/bin")
@@ -502,18 +531,34 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         .env("OPENCODE_RK_TURN_TOOLS", "write")
         .env("OPENAI_API_KEY", "fixture-only-key")
         .env("OPENAI_BASE_URL", provider)
+        .arg("--data-dir")
+        .arg(home.path())
         .arg("serve")
         .arg("--listen")
         .arg("127.0.0.1:0")
         .current_dir(&project)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    #[cfg(target_os = "macos")]
+    {
+        // env_clear removes the verifier's loader environment. Restore only
+        // the sibling install/lib when it contains the verified native dylib.
+        let install_lib = binary_for_loader
+            .parent()
+            .and_then(Path::parent)
+            .map(|install| install.join("lib"));
+        if let Some(library_dir) = install_lib.filter(|dir| dir.join("libopentui.dylib").is_file())
+        {
+            command.env("DYLD_LIBRARY_PATH", library_dir);
+        }
+    }
+    let child = command
         .spawn()
         .expect("spawn verifier-provided installed daemon");
-    let _daemon_guard = ChildGuard(Some(child));
+    let mut daemon_guard = ChildGuard(Some(child));
 
-    let token = wait_token(home.path());
+    let token = wait_token(home.path(), &mut daemon_guard, &stdout_path, &stderr_path);
     let descriptor_text = std::fs::read_to_string(home.path().join("runtime/backend.json"))
         .expect("read disposable daemon descriptor");
     let descriptor: Value =
