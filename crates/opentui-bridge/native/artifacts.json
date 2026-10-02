@@ -75,12 +75,12 @@
   ],
   "sidecars": {
     "NOTICES": {
-      "sha256": "d7cfa17aceaf390ecf6b643dd4bd5e7676605e3f2cedee6fe44b07403d6256ec",
-      "bytes": 52555
+      "sha256": "adde6b16f328427dfc1596616a419fb2b0ffd3e3341d21ebc628e3d715cfc2c7",
+      "bytes": 59568
     },
     "sbom.json": {
-      "sha256": "4e5e058484e8e93a236b069f02a0ef1dd67f496972c4a7f3e3d0013da4d4dc5b",
-      "bytes": 339857
+      "sha256": "6675d8f52782c38b31703af6e15704ff6fd6f1425d9db56597862f3c2a77ec22",
+      "bytes": 346989
     }
   },
   "static_archive_shadow": {
@@ -101,6 +101,6 @@
     "ABI_semantic_verification": false,
     "PTY_gate": false,
     "claim": "No release acceptance; S1 owns subsequent independent heavy verification.",
-    "notices_gap": "uucode LICENSE.md references two absent license files; exact texts unavailable in pinned/extracted dependency tree."
+    "notices_gap": "The two license texts referenced by the pinned uucode LICENSE.md are present in NOTICES, with hashes and both exact dependency pins recorded in sbom.json. These referenced-text omissions are resolved; broader license inventory completeness and legal review remain unresolved."
   }
 }

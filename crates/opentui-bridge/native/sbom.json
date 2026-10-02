@@ -37,8 +37,8 @@
         "value": "Inventory only; no legal/compliance conclusion."
       },
       {
-        "name": "licenseNoticeGap",
-        "value": "uucode-opentui LICENSE.md references licenses/LICENSE_Bjoern_Hoehrmann and licenses/LICENSE_unicode; those paths are absent from the pinned extracted source tree. Their text is not fabricated; notice completeness/legal review unresolved."
+        "name": "licenseNoticeResolution",
+        "value": "The two license texts referenced by the pinned uucode LICENSE.md were omitted from the 1151-entry vendored extraction. Exact text is now present in NOTICES, hash-verified from both exact-commit uucode archives; each dependency pin is corroborated by matching archived LICENSE.md and compiled grapheme source bytes against the extraction manifest. The two referenced-text omissions are resolved. Broader license inventory completeness and legal review remain unresolved."
       }
     ]
   },
@@ -52,8 +52,60 @@
           "value": "packages/native/zig-deps/uucode-opentui"
         },
         {
+          "name": "source.version",
+          "value": "0.2.0"
+        },
+        {
+          "name": "source.commit",
+          "value": "8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630"
+        },
+        {
+          "name": "source.archive.url",
+          "value": "https://github.com/jacobsandlund/uucode/archive/8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630.tar.gz"
+        },
+        {
+          "name": "source.archive.fetchedURL",
+          "value": "https://codeload.github.com/jacobsandlund/uucode/tar.gz/8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630"
+        },
+        {
+          "name": "source.archive.sha256",
+          "value": "f1ce9f0038c46cc75fdd4e8469baac0dce60e20517d8d32ed813bfa9906fefc2"
+        },
+        {
+          "name": "source.archive.bytes",
+          "value": "2214915"
+        },
+        {
+          "name": "source.pin",
+          "value": "OpenTUI pinned build.zig.zon ancestry at c01292fd0837bafd07ce458c74416b2b375a41ab: uucode-0.2.0-ZZjBPuS4VABmt0lQ-jDiKB4afmuZVvZpbX09FP5JrR8N"
+        },
+        {
           "name": "membership",
-          "value": "Direct local dependency; exact linked members not enumerated."
+          "value": "Build requests direct dependency lazily; OpenTUI src/utf8.zig and src/text-buffer-view.zig import uucode. Exact final binary membership not independently established."
+        },
+        {
+          "name": "license.notice.Bjoern_Hoehrmann.path",
+          "value": "licenses/LICENSE_Bjoern_Hoehrmann"
+        },
+        {
+          "name": "license.notice.Bjoern_Hoehrmann.sha256",
+          "value": "de219cece932aad5a817bf763393d8d149d378a15d2ad5320e3331eac07626dd"
+        },
+        {
+          "name": "license.notice.Bjoern_Hoehrmann.bytes",
+          "value": "1140"
+        },
+        {
+          "name": "license.notice.Unicode.path",
+          "value": "licenses/LICENSE_unicode"
+        },
+        {
+          "name": "license.notice.Unicode.sha256",
+          "value": "1eda5a3b026870c737b22e8bcd4954338612c790db688242e003f41a4fa95175"
+        },
+        {
+          "name": "license.notice.Unicode.bytes",
+          "value": "2032"
         }
       ]
     },
@@ -80,8 +132,72 @@
           "value": "packages/native/zig-deps/ghostty"
         },
         {
+          "name": "source.commit",
+          "value": "727b8a02f8734840de664c060678dd66f01931f6"
+        },
+        {
+          "name": "source.commit.url",
+          "value": "https://github.com/ghostty-org/ghostty/tree/727b8a02f8734840de664c060678dd66f01931f6"
+        },
+        {
+          "name": "source.dependencyManifest.url",
+          "value": "https://raw.githubusercontent.com/ghostty-org/ghostty/727b8a02f8734840de664c060678dd66f01931f6/build.zig.zon"
+        },
+        {
+          "name": "source.dependencyManifest.sha256",
+          "value": "22bdeb718e66711b31ceb0815ad317e5c446df43bb625acc6ca751f1cccbbd7f"
+        },
+        {
+          "name": "source.dependencyManifest.bytes",
+          "value": "6149"
+        },
+        {
+          "name": "uucode.source.version",
+          "value": "0.2.0"
+        },
+        {
+          "name": "uucode.source.commit",
+          "value": "2826a37a4562284fdacd8fa029d49509cc9bffcd"
+        },
+        {
+          "name": "uucode.source.archive.url",
+          "value": "https://deps.files.ghostty.org/uucode-2826a37a4562284fdacd8fa029d49509cc9bffcd.tar.gz"
+        },
+        {
+          "name": "uucode.source.archive.fetchedURL",
+          "value": "https://codeload.github.com/jacobsandlund/uucode/tar.gz/2826a37a4562284fdacd8fa029d49509cc9bffcd"
+        },
+        {
+          "name": "uucode.source.archive.sha256",
+          "value": "7e76fc7fab1e7ac728c52b35bbb3e5b8c639841abfc7fe1a4bcb13050594bc9e"
+        },
+        {
+          "name": "uucode.source.archive.bytes",
+          "value": "2214904"
+        },
+        {
+          "name": "uucode.source.pin",
+          "value": "Exact pinned Ghostty build.zig.zon uucode dependency: uucode-0.2.0-ZZjBPlK5VADj7fdoq7G8LIHzD5o6FSkcBXXrRWr4jnrA"
+        },
+        {
           "name": "membership",
-          "value": "Conditional lazy dependency; actual compiled membership unknown."
+          "value": "Conditional lazy dependency; uucode subdependency and exact pin identified. Ghostty and uucode membership in final native binaries not independently established."
+        },
+        {
+          "name": "uucode.license.notice.Bjoern_Hoehrmann.path",
+          "value": "licenses/LICENSE_Bjoern_Hoehrmann"
+        },
+        {
+          "name": "uucode.license.notice.Bjoern_Hoehrmann.sha256",
+          "value": "de219cece932aad5a817bf763393d8d149d378a15d2ad5320e3331eac07626dd"
+        },
+        {
+          "name": "uucode.license.notice.Unicode.path",
+          "value": "licenses/LICENSE_unicode"
+        },
+        {
+          "name": "uucode.license.notice.Unicode.sha256",
+          "value": "1eda5a3b026870c737b22e8bcd4954338612c790db688242e003f41a4fa95175"
         }
       ]
     },
@@ -12228,6 +12344,86 @@
         {
           "name": "size.bytes",
           "value": "26466240"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "name": "licenses/LICENSE_Bjoern_Hoehrmann",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "de219cece932aad5a817bf763393d8d149d378a15d2ad5320e3331eac07626dd"
+        }
+      ],
+      "properties": [
+        {
+          "name": "bytes",
+          "value": "1140"
+        },
+        {
+          "name": "notice.file",
+          "value": "crates/opentui-bridge/native/NOTICES"
+        },
+        {
+          "name": "source.OpenTUI.uucode.commit",
+          "value": "8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630"
+        },
+        {
+          "name": "source.OpenTUI.uucode.archive.fetchedURL",
+          "value": "https://codeload.github.com/jacobsandlund/uucode/tar.gz/8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630"
+        },
+        {
+          "name": "source.Ghostty.commit",
+          "value": "727b8a02f8734840de664c060678dd66f01931f6"
+        },
+        {
+          "name": "source.Ghostty.uucode.commit",
+          "value": "2826a37a4562284fdacd8fa029d49509cc9bffcd"
+        },
+        {
+          "name": "source.Ghostty.uucode.archive.fetchedURL",
+          "value": "https://codeload.github.com/jacobsandlund/uucode/tar.gz/2826a37a4562284fdacd8fa029d49509cc9bffcd"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "name": "licenses/LICENSE_unicode",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1eda5a3b026870c737b22e8bcd4954338612c790db688242e003f41a4fa95175"
+        }
+      ],
+      "properties": [
+        {
+          "name": "bytes",
+          "value": "2032"
+        },
+        {
+          "name": "notice.file",
+          "value": "crates/opentui-bridge/native/NOTICES"
+        },
+        {
+          "name": "source.OpenTUI.uucode.commit",
+          "value": "8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630"
+        },
+        {
+          "name": "source.OpenTUI.uucode.archive.fetchedURL",
+          "value": "https://codeload.github.com/jacobsandlund/uucode/tar.gz/8ad04b756f85a5ba1ac8d2b8cb48d0946f06b630"
+        },
+        {
+          "name": "source.Ghostty.commit",
+          "value": "727b8a02f8734840de664c060678dd66f01931f6"
+        },
+        {
+          "name": "source.Ghostty.uucode.commit",
+          "value": "2826a37a4562284fdacd8fa029d49509cc9bffcd"
+        },
+        {
+          "name": "source.Ghostty.uucode.archive.fetchedURL",
+          "value": "https://codeload.github.com/jacobsandlund/uucode/tar.gz/2826a37a4562284fdacd8fa029d49509cc9bffcd"
         }
       ]
     }
