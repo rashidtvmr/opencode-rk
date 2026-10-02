@@ -357,7 +357,7 @@ fn write_sse(stream: &mut TcpStream, first: bool, target: &Path) -> Result<(), S
             "type":"response.output_item.done",
             "item":{"type":"function_call","id":"fc_permission_fixture_B",
                 "call_id":"call_permission_fixture_B","name":"echo",
-                "arguments":json!({"text":"must-not-execute-after-reject"}).to_string()}
+                "arguments":json!({"message":"must-not-execute-after-reject"}).to_string()}
         });
         let event = format!(
             "event: response.output_item.done\ndata: {call}\n\nevent: response.output_item.done\ndata: {second}\n\nevent: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\"}}}}\n\n"

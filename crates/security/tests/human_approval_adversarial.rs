@@ -47,7 +47,7 @@ fn human_approval_cannot_bypass_explicit_deny_or_mandatory_protected_paths() {
     let root = tempdir().unwrap();
     let other = tempdir().unwrap();
     let outside_path = other.path().join("explicit.txt");
-    let pattern = format!("{}/*", other.path().to_string_lossy());
+    let pattern = outside_path.to_string_lossy().into_owned();
     let broker = PermissionBroker::new(SecurityPolicy::lean_default(root.path())).with_permissions(
         PermissionSet::new(vec![PermissionRule::new(pattern, RuleEffect::Deny)]),
     );
