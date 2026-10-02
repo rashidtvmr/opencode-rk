@@ -1,6 +1,6 @@
 # V2-LIVE-INTERRUPT-CONTRACT — authenticated session interrupt
 
-State: **CANDIDATE**; runtime RED/freeze/product acceptance PENDING.
+State: **CANDIDATE**; compile/runtime RED/freeze/product acceptance PENDING.
 
 ## Package
 
@@ -91,7 +91,8 @@ there is no interrupt route; the integrator must register the singular endpoint.
 
 Exact two files within grant:
 
-1. `crates/server/tests/session_interrupt_live.rs` — new test file (source only)
+1. `crates/server/tests/session_interrupt_live.rs` — new test file, with one
+   mechanical guard-lifetime repair recorded below (source only)
 2. `worklog/V2-LIVE-INTERRUPT-CONTRACT.md` — this worklog
 
 ## Verification commands (for integrator, not run by source owner)
@@ -115,19 +116,34 @@ returns 404 from axum fallback, not 204).
 
 ## Base and candidate
 
-- Base SHA: `15b6fbb03cffe3c2f5434e9c28f7c84f4361b32b`
-- Candidate SHA: recorded in the handoff after commit
-- Branch: `v2/live-interrupt-contract-y52o0gi3`
-- Worktree: `/Users/mymac/Projects/opencode-rk-v2-interrupt-contract-y52o0gi3`
+- Base SHA for this correction candidate: `180c55eedc3aeeb52fac29cceea8b70715cba6e0`
+- Candidate SHA: recorded in final parent handoff
+- Branch: `v2/live-permission-interrupt-correction-y52o0gi3`
+- Worktree: `/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/live-permission-interrupt-correction-y52o0gi3`
 
 ## Authority gap report
 
 No conflict between upstream authority and source implementation. The upstream
 protocol defines `POST /api/session/:sessionID/interrupt` returning 204. The
-Rust `TurnService` already models `Turn::interrupt()` → Cancelled. The gap is
-purely the missing HTTP route registration and handler wiring in `lib.rs`,
-which is a product implementation task for the integrator, not a design
-question or blocker. The tests compile against existing public APIs and detect
-this absence as genuine RED.
+Rust `TurnService` already models `Turn::interrupt()` → Cancelled. The base
+route gap is a product implementation task; this candidate does not claim
+compilation or a genuine RED because its prior guard ownership issue was
+observed, repaired, and not compiled here.
 
 </content>
+
+## Independent compiler-failure repair (2026-10-01)
+
+The observed base failure was a Rust ownership/compile error in
+`handle_provider`: `done` was moved by `drop(done)` in the EOF-polling loop but
+then dropped again after the loop. This was mechanical compiler maintenance,
+not a semantic assertion failure. The repair reacquires the Condvar predicate
+guard immediately after each socket probe and before testing EOF or waiting.
+The disconnect/peer EOF is still recorded before the loop's exit handling, and
+the provider is still released only after the test's assertion; the asserted
+active-owner and “peer sees EOF before explicit cleanup” behavior is unchanged.
+
+This worker did not run Cargo to confirm compilation. `rustfmt --edition 2024
+--check crates/server/tests/session_permission_live.rs
+crates/server/tests/session_interrupt_live.rs` and `git diff --check` passed;
+compilation and genuine RED remain pending the sole heavy writer.

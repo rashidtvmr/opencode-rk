@@ -225,6 +225,59 @@ impl PermissionBroker {
         self.record(intent, &decision);
         decision
     }
+
+    /// Authorize an operation that has already been approved by a human at `approved_generation`.
+    ///
+    /// This rechecks mandatory policy at the effect boundary: `Deny` decisions
+    /// for secrets, system paths, and explicit deny rules remain blocked. An
+    /// `approved_generation` that does not match `self.generation()` returns
+    /// `RequireHuman` (the approval is stale and non-forgeable). When the
+    /// generation matches, a human-approved `RequireHuman` baseline becomes `Allow`,
+    /// while `Allow` stays `Allow` and `Deny` stays `Deny`.
+    #[must_use]
+    pub fn authorize_human_approved(
+        &self,
+        intent: &OperationIntent,
+        approved_generation: u64,
+    ) -> Decision {
+        let baseline = self.decide(intent);
+        let decision = match baseline {
+            Decision::RequireHuman { .. } => {
+                if approved_generation != self.generation {
+                    human_required("policy changed since human approval")
+                } else {
+                    Decision::Allow
+                }
+            }
+            Decision::Allow => match self.permissions.evaluate(intent) {
+                None
+                | Some(PermissionRule {
+                    effect: RuleEffect::Allow,
+                    ..
+                }) => {
+                    if approved_generation != self.generation {
+                        human_required("policy changed since human approval")
+                    } else {
+                        Decision::Allow
+                    }
+                }
+                Some(rule) if rule.effect == RuleEffect::Deny => Decision::Deny {
+                    reason: format!("denied by permission rule {:?}", rule.pattern),
+                },
+                Some(_) => {
+                    if approved_generation != self.generation {
+                        human_required("policy changed since human approval")
+                    } else {
+                        Decision::Allow
+                    }
+                }
+            },
+            other => other,
+        };
+        self.record(intent, &decision);
+        decision
+    }
+
     fn record(&self, intent: &OperationIntent, decision: &Decision) {
         if let Ok(mut log) = self.audit.lock() {
             let seq = log.last().map_or(0, |entry| entry.seq.saturating_add(1));

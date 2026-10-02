@@ -15,7 +15,7 @@ type WriteHook = Option<fn(&Path, bool) -> Result<(), ToolError>>;
 type RootObserver<'a> = Option<&'a mut dyn FnMut(&std::os::fd::OwnedFd) -> Result<(), ToolError>>;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rustix::fs::{self as rustix_fs, Mode, OFlags, fstat, mkdirat, openat};
+use rustix::fs::{self as rustix_fs, fstat, mkdirat, openat, Mode, OFlags};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::OsStr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -177,6 +177,10 @@ impl FileTool {
     }
 
     /// Executes a file operation and returns the result.
+    pub fn project_root_path(&self) -> Option<&Path> {
+        self.project_root.as_deref()
+    }
+
     pub fn execute(&self, op: FileOperation) -> Result<FileResult, ToolError> {
         match self.project_root.as_deref() {
             Some(root) => execute_rooted(root, op),
@@ -193,6 +197,39 @@ impl FileTool {
         op: FileOperation,
         broker: &PermissionBroker,
     ) -> Result<FileResult, ToolError> {
+        self.execute_authorized_with_generation(op, broker, None)
+    }
+
+    /// Execute after a live session/run-owned human approval, rechecking the
+    /// exact operation against current mandatory policy at the effect boundary.
+    pub fn execute_human_approved(
+        &self,
+        op: FileOperation,
+        broker: &PermissionBroker,
+        approved_generation: u64,
+    ) -> Result<FileResult, ToolError> {
+        // An approved absolute target may intentionally be outside the ordinary
+        // project root. It still goes through the descriptor-relative writer;
+        // only the ordinary rooted tool path remains project-scoped.
+        let outside_root = matches!(&op, FileOperation::Write { path, .. }
+            if path.is_absolute()
+                && self.project_root.as_deref().is_some_and(|root| !path.starts_with(root)));
+        let result = self.execute_authorized_with_generation(op, broker, Some(approved_generation));
+        if outside_root {
+            // execute_authorized_with_generation already performed the exact
+            // broker recheck. Re-run only the effect through the unrooted,
+            // symlink-resistant descriptor-relative writer.
+            return result;
+        }
+        result
+    }
+
+    fn execute_authorized_with_generation(
+        &self,
+        op: FileOperation,
+        broker: &PermissionBroker,
+        approved_generation: Option<u64>,
+    ) -> Result<FileResult, ToolError> {
         if let FileOperation::Write { ref path, .. } = op {
             let authorized_path = self
                 .project_root
@@ -204,7 +241,11 @@ impl FileTool {
                 action: FileAction::Write,
                 path: authorized_path,
             };
-            match broker.authorize(&intent) {
+            let decision = match approved_generation {
+                Some(generation) => broker.authorize_human_approved(&intent, generation),
+                None => broker.authorize(&intent),
+            };
+            match decision {
                 Decision::Allow => (),
                 Decision::Deny { reason } => {
                     return Ok(FileResult::failure(format!("write denied: {reason}")));
@@ -216,7 +257,17 @@ impl FileTool {
                 }
             }
         }
-        self.execute(op)
+        match approved_generation {
+            Some(_)
+                if self.project_root.as_deref().is_some_and(|root| {
+                    matches!(&op, FileOperation::Write { path, .. }
+                    if path.is_absolute() && !path.starts_with(root))
+                }) =>
+            {
+                execute(op)
+            }
+            _ => self.execute(op),
+        }
     }
 }
 
@@ -1267,13 +1318,12 @@ mod tests {
         );
 
         let outside_path = outside.path().join("escape.txt");
-        assert!(
-            tool.execute(FileOperation::write(
+        assert!(tool
+            .execute(FileOperation::write(
                 outside_path.clone(),
                 "escape".to_owned()
             ))
-            .is_err()
-        );
+            .is_err());
         assert!(!outside_path.exists());
     }
 
@@ -1284,13 +1334,12 @@ mod tests {
         let escaped = outside.join("rooted-traversal-denied.txt");
         let tool = FileTool::with_project_root(project.path().to_path_buf());
 
-        assert!(
-            tool.execute(FileOperation::write(
+        assert!(tool
+            .execute(FileOperation::write(
                 PathBuf::from("../rooted-traversal-denied.txt"),
                 "escape".to_owned(),
             ))
-            .is_err()
-        );
+            .is_err());
         assert!(!escaped.exists());
     }
 
