@@ -14,6 +14,8 @@ use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
 #[cfg(all(feature = "native", unix))]
+use std::os::fd::AsRawFd;
+#[cfg(all(feature = "native", unix))]
 use std::os::fd::{AsFd, OwnedFd};
 #[cfg(feature = "native")]
 use std::os::raw::c_void;
@@ -59,6 +61,31 @@ const MOUSE_ENABLED: u8 = 2;
 #[cfg(feature = "native")]
 const KITTY_KEYBOARD_ENABLED: u8 = 4;
 
+/// Process-local forensic trace for the one approved native-reset diagnostic.
+/// The frozen fixture strips `OC2_NATIVE_RESET_TRACE`; therefore the fallback
+/// is deliberately a single approved directory plus a PID-derived filename.
+/// Events contain only lifecycle metadata, never terminal paths or user data.
+#[cfg(feature = "native")]
+fn native_reset_trace(event: &str) {
+    const ROOT: &str = "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/native-reset-diag-current";
+    let path = format!("{ROOT}/native-reset-{}.log", std::process::id());
+    let path = std::path::Path::new(&path);
+    if path.parent() != Some(std::path::Path::new(ROOT)) || event.len() > 512 {
+        return;
+    }
+    let line = format!("pid={} {}\n", std::process::id(), event);
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .write(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+}
+
 /// OpenTUI's native library owns ANSI modes, while its TypeScript wrapper
 /// owns stdin raw mode. Retain the same input descriptor and exact attributes
 /// here, including across suspend/resume. The single-renderer claim bounds
@@ -77,11 +104,13 @@ struct TerminalInput {
 
 #[cfg(all(feature = "native", unix))]
 fn activate_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
+    native_reset_trace(&format!("activate:begin handle={handle}"));
     let mut slot = TERMINAL_INPUT
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(input) = slot.as_mut() {
         if input.handle != handle {
+            native_reset_trace("activate:slot-handle-mismatch");
             return Err(BridgeError::TerminalFailed);
         }
         if !input.active {
@@ -89,6 +118,11 @@ fn activate_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
                 .map_err(|_| BridgeError::TerminalFailed)?;
             input.active = true;
         }
+        native_reset_trace(&format!(
+            "activate:reuse fd={} active={}",
+            input.fd.as_raw_fd(),
+            input.active
+        ));
         return Ok(());
     }
 
@@ -98,15 +132,31 @@ fn activate_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
     let fd = std::io::stdin()
         .as_fd()
         .try_clone_to_owned()
-        .map_err(|_| BridgeError::TerminalFailed)?;
+        .map_err(|error| {
+            native_reset_trace(&format!("activate:dup:error={error}"));
+            BridgeError::TerminalFailed
+        })?;
     let original = match tcgetattr(&fd) {
         Ok(attributes) => attributes,
-        Err(rustix::io::Errno::NOTTY) => return Ok(()),
-        Err(_) => return Err(BridgeError::TerminalFailed),
+        Err(rustix::io::Errno::NOTTY) => {
+            native_reset_trace("activate:tcgetattr:notty");
+            return Ok(());
+        }
+        Err(error) => {
+            native_reset_trace(&format!("activate:tcgetattr:error={error}"));
+            return Err(BridgeError::TerminalFailed);
+        }
     };
     let mut raw = original.clone();
     raw.make_raw();
-    tcsetattr(&fd, OptionalActions::Now, &raw).map_err(|_| BridgeError::TerminalFailed)?;
+    tcsetattr(&fd, OptionalActions::Now, &raw).map_err(|error| {
+        native_reset_trace(&format!("activate:tcsetattr:error={error}"));
+        BridgeError::TerminalFailed
+    })?;
+    native_reset_trace(&format!(
+        "activate:success handle={handle} fd={} slot=present fd_owned=true",
+        fd.as_raw_fd()
+    ));
     *slot = Some(TerminalInput {
         handle,
         fd,
@@ -119,16 +169,24 @@ fn activate_terminal_input(handle: NativeHandle) -> Result<(), BridgeError> {
 
 #[cfg(all(feature = "native", unix))]
 fn restore_terminal_input(handle: NativeHandle, release: bool) -> Result<(), BridgeError> {
+    native_reset_trace(&format!("restore:begin handle={handle} release={release}"));
     let mut slot = TERMINAL_INPUT
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(input) = slot.as_mut() {
         if input.handle != handle {
+            native_reset_trace("restore:slot-handle-mismatch");
             return Err(BridgeError::TerminalFailed);
         }
         if input.active {
-            tcsetattr(&input.fd, OptionalActions::Now, &input.original)
-                .map_err(|_| BridgeError::TerminalFailed)?;
+            native_reset_trace(&format!(
+                "restore:tcsetattr:begin fd={} active=true",
+                input.fd.as_raw_fd()
+            ));
+            tcsetattr(&input.fd, OptionalActions::Now, &input.original).map_err(|error| {
+                native_reset_trace(&format!("restore:tcsetattr:error={error}"));
+                BridgeError::TerminalFailed
+            })?;
             #[cfg(target_os = "macos")]
             {
                 use rustix::termios::{tcflush, LocalModes, QueueSelector};
@@ -148,11 +206,20 @@ fn restore_terminal_input(handle: NativeHandle, release: bool) -> Result<(), Bri
                 }
             }
             input.active = false;
+            native_reset_trace(&format!(
+                "restore:tcsetattr:success fd={} active=false",
+                input.fd.as_raw_fd()
+            ));
         }
         if release {
+            native_reset_trace(&format!(
+                "restore:slot-release fd={} drop=OwnedFd",
+                input.fd.as_raw_fd()
+            ));
             *slot = None;
         }
     }
+    native_reset_trace("restore:end");
     Ok(())
 }
 
@@ -172,25 +239,59 @@ fn reset_bracketed_paste(input: &OwnedFd) -> Result<(), BridgeError> {
     // Resolve the device from the already-owned input capability. Do not use a
     // generic `/dev/tty`: the pathname and fstat identity must describe the
     // same PTY as the captured descriptor before any output is attempted.
-    let path = ttyname(input, Vec::new()).map_err(|_| BridgeError::TerminalFailed)?;
+    native_reset_trace(&format!(
+        "reset:begin input_fd={} slot=present fd_owned=true",
+        input.as_raw_fd()
+    ));
+    let path = ttyname(input, Vec::new()).map_err(|error| {
+        native_reset_trace(&format!("reset:ttyname:error={error}"));
+        BridgeError::TerminalFailed
+    })?;
+    native_reset_trace(&format!(
+        "reset:ttyname:success input_fd={} classification=controlling-tty",
+        input.as_raw_fd()
+    ));
     let fd = openat(
         CWD,
         &path,
         OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY,
         Mode::empty(),
     )
-    .map_err(|_| BridgeError::TerminalFailed)?;
-    let input_stat = fstat(input).map_err(|_| BridgeError::TerminalFailed)?;
-    let output_stat = fstat(&fd).map_err(|_| BridgeError::TerminalFailed)?;
+    .map_err(|error| {
+        native_reset_trace(&format!("reset:openat:error={error}"));
+        BridgeError::TerminalFailed
+    })?;
+    native_reset_trace(&format!(
+        "reset:output-open success output_fd={} close=OwnedFd-scope",
+        fd.as_raw_fd()
+    ));
+    let input_stat = fstat(input).map_err(|error| {
+        native_reset_trace(&format!("reset:fstat-input:error={error}"));
+        BridgeError::TerminalFailed
+    })?;
+    let output_stat = fstat(&fd).map_err(|error| {
+        native_reset_trace(&format!("reset:fstat-output:error={error}"));
+        BridgeError::TerminalFailed
+    })?;
+    native_reset_trace(&format!(
+        "reset:fstat input_dev={} input_rdev={} output_dev={} output_rdev={}",
+        input_stat.st_dev, input_stat.st_rdev, output_stat.st_dev, output_stat.st_rdev
+    ));
     if input_stat.st_dev != output_stat.st_dev || input_stat.st_rdev != output_stat.st_rdev {
+        native_reset_trace("reset:identity-mismatch");
         return Err(BridgeError::TerminalFailed);
     }
-    tcgetattr(&fd).map_err(|_| BridgeError::TerminalFailed)?;
+    tcgetattr(&fd).map_err(|error| {
+        native_reset_trace(&format!("reset:tcgetattr:error={error}"));
+        BridgeError::TerminalFailed
+    })?;
+    native_reset_trace("reset:tcgetattr:success isatty=true");
     let deadline = std::time::Instant::now() + BUDGET;
     let mut written = 0;
     while written < RESET.len() {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            native_reset_trace("reset:poll-timeout");
             return Err(BridgeError::TerminalFailed);
         }
         let wait = Timespec {
@@ -201,20 +302,34 @@ fn reset_bracketed_paste(input: &OwnedFd) -> Result<(), BridgeError> {
         match poll(&mut descriptors, Some(&wait)) {
             Ok(0) => return Err(BridgeError::TerminalFailed),
             Err(Errno::INTR) => continue,
-            Err(_) => return Err(BridgeError::TerminalFailed),
+            Err(error) => {
+                native_reset_trace(&format!("reset:poll:error={error}"));
+                return Err(BridgeError::TerminalFailed);
+            }
             Ok(_) if !descriptors[0].revents().contains(PollFlags::OUT) => {
-                return Err(BridgeError::TerminalFailed)
+                native_reset_trace("reset:poll:not-writable");
+                return Err(BridgeError::TerminalFailed);
             }
             Ok(_) => {}
         }
         match write(&fd, &RESET[written..]) {
-            Ok(0) => return Err(BridgeError::TerminalFailed),
-            Ok(count) => written += count,
+            Ok(0) => {
+                native_reset_trace("reset:write:zero");
+                return Err(BridgeError::TerminalFailed);
+            }
+            Ok(count) => {
+                written += count;
+                native_reset_trace(&format!("reset:write:bytes={count} total={written}"));
+            }
             Err(Errno::INTR) => continue,
             Err(Errno::AGAIN) => continue,
-            Err(_) => return Err(BridgeError::TerminalFailed),
+            Err(error) => {
+                native_reset_trace(&format!("reset:write:error={error}"));
+                return Err(BridgeError::TerminalFailed);
+            }
         }
     }
+    native_reset_trace("reset:end success=true output_close=scope-drop");
     Ok(())
 }
 
@@ -507,6 +622,12 @@ impl Renderer {
             return;
         }
         #[cfg(feature = "native")]
+        native_reset_trace(&format!(
+            "release:begin handle={} pid={}",
+            self.handle,
+            std::process::id()
+        ));
+        #[cfg(feature = "native")]
         // SAFETY: live handle owned by self; owned terminal/input modes are
         // restored before the exactly-once destroy.
         unsafe {
@@ -523,15 +644,21 @@ impl Renderer {
                 disableKittyKeyboard(self.handle);
             }
             if owned && flags & TERMINAL_ACTIVE != 0 {
+                native_reset_trace(&format!(
+                    "release:suspend begin handle={} flags={flags}",
+                    self.handle
+                ));
                 // The linked fork's restoreTerminalModes re-enables modes
                 // after focus-in. suspendRenderer performs full shutdown,
                 // including bracketed-paste reset, through the owned backend.
                 suspendRenderer(self.handle);
+                native_reset_trace("release:suspend returned");
             }
             if owned {
                 LIFECYCLE_HANDLE.store(INVALID_HANDLE, Ordering::Release);
             }
             destroyRenderer(self.handle, true);
+            native_reset_trace("release:destroy returned native_thread_join_expected=true");
             #[cfg(unix)]
             // The pinned native fork's `CliRenderer::destroy` first calls
             // `performShutdownSequence`, then `BufferedBackend::deinit`,
@@ -546,6 +673,11 @@ impl Renderer {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner());
                 if let Some(input) = slot.as_ref().filter(|input| input.handle == self.handle) {
+                    native_reset_trace(&format!(
+                        "release:post-destroy-reset slot=present fd={} active={}",
+                        input.fd.as_raw_fd(),
+                        input.active
+                    ));
                     if let Err(error) = reset_bracketed_paste(&input.fd) {
                         eprintln!("native renderer cleanup: {error}");
                     }
@@ -553,6 +685,7 @@ impl Renderer {
             }
             if owned {
                 LIFECYCLE_DEST.store(1, Ordering::Release);
+                native_reset_trace("release:lifecycle-dest=1");
             }
         }
         #[cfg(all(feature = "native", unix))]
@@ -561,6 +694,8 @@ impl Renderer {
             // restoration failure without panicking or discarding its result.
             eprintln!("native renderer cleanup: {error}");
         }
+        #[cfg(feature = "native")]
+        native_reset_trace("release:end handle-invalidated claim-released");
         self.handle = INVALID_HANDLE;
         CLAIMED.store(false, Ordering::Release);
     }
@@ -613,6 +748,7 @@ impl Renderer {
                 // SAFETY: live owned handle. This existing export runs the
                 // linked fork's shutdown sequence; it does not re-enable modes.
                 unsafe { suspendRenderer(handle) };
+                native_reset_trace(&format!("restore-modes:suspend returned handle={handle}"));
             }
             #[cfg(unix)]
             {
@@ -634,6 +770,9 @@ impl Renderer {
                 // descriptor to target, even though termios restoration has
                 // already completed successfully.
                 let restore = restore_terminal_input(handle, false);
+                native_reset_trace(&format!(
+                    "restore-modes:restore-called handle={handle} slot-retained=true"
+                ));
                 if let Some(error) = reset {
                     return Err(error);
                 }
