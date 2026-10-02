@@ -31,6 +31,8 @@ use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fstat, openat, Mode, OFlags, CWD};
 #[cfg(all(feature = "native", unix))]
 use rustix::io::{write, Errno};
+#[cfg(all(feature = "native", target_os = "macos"))]
+use rustix::ioctl::{ioctl, opcode, Getter};
 #[cfg(all(feature = "native", unix))]
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, ttyname, OptionalActions, Termios};
 
@@ -58,6 +60,12 @@ const TERMINAL_ACTIVE: u8 = 1;
 const MOUSE_ENABLED: u8 = 2;
 #[cfg(feature = "native")]
 const KITTY_KEYBOARD_ENABLED: u8 = 4;
+
+/// Darwin's TIOCOUTQ reports queued terminal output without waiting for it.
+/// `tcdrain` is intentionally not used here: it may block indefinitely when
+/// the PTY peer stops consuming output during shutdown.
+#[cfg(all(feature = "native", target_os = "macos"))]
+const DARWIN_TIOCOUTQ: rustix::ioctl::Opcode = opcode::read::<i32>(b't', 115);
 
 /// OpenTUI's native library owns ANSI modes, while its TypeScript wrapper
 /// owns stdin raw mode. Retain the same input descriptor and exact attributes
@@ -227,7 +235,53 @@ fn reset_bracketed_paste(input: &OwnedFd) -> Result<(), BridgeError> {
             Err(_) => return Err(BridgeError::TerminalFailed),
         }
     }
+    #[cfg(target_os = "macos")]
+    drain_tty_output(&fd, deadline)?;
     Ok(())
+}
+
+/// Wait for Darwin's PTY output queue to empty, bounded by the reset's original
+/// 50ms budget. The ioctl is nonblocking; short sleeps avoid a hot loop while
+/// the driver drains its queue. Errors/timeouts are fail-open at the caller's
+/// cleanup boundary, but are surfaced here for its existing diagnostic path.
+#[cfg(all(feature = "native", target_os = "macos"))]
+fn drain_tty_output(fd: &OwnedFd, deadline: std::time::Instant) -> Result<(), BridgeError> {
+    use std::thread;
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(1);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(BridgeError::TerminalFailed);
+        }
+
+        // SAFETY: Darwin TIOCOUTQ is _IOR('t', 115, int), verified in the
+        // macOS SDK's sys/ttycom.h; Getter provides storage for that int.
+        let queued = match unsafe { ioctl(fd, Getter::<DARWIN_TIOCOUTQ, i32>::new()) } {
+            Ok(queued) => queued,
+            Err(Errno::INTR) => continue,
+            Err(_) => return Err(BridgeError::TerminalFailed),
+        };
+        match output_queue_empty(queued) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(BridgeError::TerminalFailed);
+        }
+        thread::sleep(remaining.min(POLL_INTERVAL));
+    }
+}
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+fn output_queue_empty(queued: i32) -> Result<bool, BridgeError> {
+    match queued.cmp(&0) {
+        std::cmp::Ordering::Equal => Ok(true),
+        std::cmp::Ordering::Greater => Ok(false),
+        std::cmp::Ordering::Less => Err(BridgeError::TerminalFailed),
+    }
 }
 
 /// Byte cap for one [`Renderer::draw_text`] call.
@@ -1150,5 +1204,13 @@ mod tests {
             assert!(!e.to_string().is_empty());
             let _: &dyn Error = &e;
         }
+    }
+
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    #[test]
+    fn output_queue_state_classifies_empty_nonempty_and_invalid() {
+        assert_eq!(output_queue_empty(0), Ok(true));
+        assert_eq!(output_queue_empty(3), Ok(false));
+        assert_eq!(output_queue_empty(-1), Err(BridgeError::TerminalFailed));
     }
 }
