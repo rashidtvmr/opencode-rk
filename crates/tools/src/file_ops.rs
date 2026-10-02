@@ -3,7 +3,7 @@
 //! Provides FileTool for file system operations including read, write,
 //! list directory, and create directory.
 
-use opencode_rk_security::{Decision, FileAction, OperationIntent, PermissionBroker};
+use opencode_rk_security::{Decision, FileAction, HumanApproval, OperationIntent, PermissionBroker};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::{fs, io::Write};
@@ -206,7 +206,10 @@ impl FileTool {
         &self,
         op: FileOperation,
         broker: &PermissionBroker,
-        approved_generation: u64,
+        approval: HumanApproval,
+        session_id: &str,
+        run_id: u64,
+        call_id: &str,
     ) -> Result<FileResult, ToolError> {
         // An approved absolute target may intentionally be outside the ordinary
         // project root. It still goes through the descriptor-relative writer;
@@ -214,7 +217,7 @@ impl FileTool {
         let outside_root = matches!(&op, FileOperation::Write { path, .. }
             if path.is_absolute()
                 && self.project_root.as_deref().is_some_and(|root| !path.starts_with(root)));
-        let result = self.execute_authorized_with_generation(op, broker, Some(approved_generation));
+        let result = self.execute_authorized_with_approval(op, broker, approval, session_id, run_id, call_id);
         if outside_root {
             // execute_authorized_with_generation already performed the exact
             // broker recheck. Re-run only the effect through the unrooted,
@@ -222,6 +225,23 @@ impl FileTool {
             return result;
         }
         result
+    }
+
+    fn execute_authorized_with_approval(
+        &self, op: FileOperation, broker: &PermissionBroker, approval: HumanApproval,
+        session_id: &str, run_id: u64, call_id: &str,
+    ) -> Result<FileResult, ToolError> {
+        if let FileOperation::Write { ref path, .. } = op {
+            let authorized_path = self.project_root.as_deref().filter(|_| !path.is_absolute())
+                .map(|root| root.join(path)).unwrap_or_else(|| path.clone());
+            let intent = OperationIntent::File { action: FileAction::Write, path: authorized_path };
+            match broker.authorize_with_human_approval(&intent, approval, session_id, run_id, call_id) {
+                Decision::Allow => (),
+                Decision::Deny { reason } => return Ok(FileResult::failure(format!("write denied: {reason}"))),
+                Decision::RequireHuman { reason, .. } => return Ok(FileResult::failure(format!("write requires human approval: {reason}"))),
+            }
+        }
+        self.execute(op)
     }
 
     fn execute_authorized_with_generation(

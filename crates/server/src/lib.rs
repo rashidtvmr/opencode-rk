@@ -107,7 +107,7 @@ use serde_json::{json, Value};
 use std::{convert::Infallible, path::PathBuf, str::FromStr, sync::Arc};
 
 use run_owner::{
-    PendingPermissionGuard, PermissionReply, PermissionRequest, PermissionSource, RunOwner,
+    ApprovedPermission, PendingPermissionGuard, PermissionReply, PermissionRequest, PermissionSource, RunOwner,
     TurnExecutionPermit,
 };
 
@@ -287,12 +287,23 @@ async fn reply_session_permission(
     }
     match body.reply.as_str() {
         "once" => {
-            if !owner.reply_once(&request_id) {
+            let broker = PermissionBroker::new(SecurityPolicy::lean_default(
+                std::env::current_dir().map_err(ApiFailure::internal)?,
+            ));
+            if !owner.reply_once(&request_id, &broker) {
                 return Err(ApiFailure::not_found("permission request not found"));
             }
         }
         "always" => {
-            if !owner.reply_always(&request_id, pending.action, pending.resources[0].clone()) {
+            let broker = PermissionBroker::new(SecurityPolicy::lean_default(
+                std::env::current_dir().map_err(ApiFailure::internal)?,
+            ));
+            if !owner.reply_always(
+                &request_id,
+                pending.action,
+                pending.resources[0].clone(),
+                &broker,
+            ) {
                 return Err(ApiFailure::not_found("permission request not found"));
             }
         }
@@ -1101,7 +1112,7 @@ async fn execute_write(
     } else {
         broker.authorize(&intent)
     };
-    let approved_generation = match decision {
+    let approved = match decision {
         Decision::Allow => None,
         Decision::Deny { .. } => return outcome("write denied".to_owned(), false),
         Decision::RequireHuman { .. } => {
@@ -1117,19 +1128,19 @@ async fn execute_write(
                 },
             };
             let request_id = request.id.clone();
-            let receiver = match owner.install_pending(request) {
+            let receiver = match owner.install_pending(request, intent.clone(), broker.policy_context()) {
                 Ok(receiver) => receiver,
                 Err(_) => return outcome("write requires human approval".to_owned(), false),
             };
             let _pending_guard = PendingPermissionGuard::new(Arc::clone(owner), request_id);
             let mut cancelled = owner.cancellation_receiver();
-            let reply = tokio::select! {
+            let approved = tokio::select! {
                 biased;
-                _ = cancelled.changed() => PermissionReply::Cancelled,
-                result = receiver => result.unwrap_or(PermissionReply::Cancelled),
+                _ = cancelled.changed() => ApprovedPermission { reply: PermissionReply::Cancelled, capability: None },
+                result = receiver => result.unwrap_or(ApprovedPermission { reply: PermissionReply::Cancelled, capability: None }),
             };
-            match reply {
-                PermissionReply::Once | PermissionReply::Always => Some(generation),
+            match approved.reply {
+                PermissionReply::Once | PermissionReply::Always => approved.capability,
                 PermissionReply::Reject => return outcome("write rejected".to_owned(), true),
                 PermissionReply::Cancelled => return outcome("write cancelled".to_owned(), true),
             }
@@ -1138,8 +1149,8 @@ async fn execute_write(
     let Some(_effect_guard) = owner.begin_effect() else {
         return outcome("write cancelled".to_owned(), true);
     };
-    let result = match approved_generation {
-        Some(generation) => file_tool.execute_human_approved(operation, broker, generation),
+    let result = match approved {
+        Some(approval) => file_tool.execute_human_approved(operation, broker, approval, &owner.session_id.to_string(), owner.run_id, call_id),
         None => file_tool.execute_authorized(operation, broker),
     };
     match result {

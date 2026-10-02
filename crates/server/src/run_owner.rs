@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use opencode_rk_contracts::SessionId;
+use opencode_rk_security::{HumanApproval, OperationIntent, PermissionBroker, PolicyContext};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -45,9 +46,16 @@ pub enum PermissionReply {
     Cancelled,
 }
 
+pub struct ApprovedPermission {
+    pub reply: PermissionReply,
+    pub capability: Option<HumanApproval>,
+}
+
 struct PendingPermission {
     request: PermissionRequest,
-    reply: oneshot::Sender<PermissionReply>,
+    intent: OperationIntent,
+    policy_context: PolicyContext,
+    reply: oneshot::Sender<ApprovedPermission>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -126,18 +134,25 @@ impl RunOwner {
     pub fn install_pending(
         &self,
         request: PermissionRequest,
-    ) -> Result<oneshot::Receiver<PermissionReply>, PermissionRequest> {
+        intent: OperationIntent,
+        policy_context: PolicyContext,
+    ) -> Result<oneshot::Receiver<ApprovedPermission>, PermissionRequest> {
         let (reply, receiver) = oneshot::channel();
         let mut pending = self.pending.lock().map_err(|_| request.clone())?;
         if pending.is_some() || self.is_cancelled() {
             return Err(request);
         }
-        *pending = Some(PendingPermission { request, reply });
+        *pending = Some(PendingPermission {
+            request,
+            intent,
+            policy_context,
+            reply,
+        });
         Ok(receiver)
     }
 
     pub fn complete_pending(&self, request_id: &str, decision: PermissionReply) -> bool {
-        self.reply_pending(request_id, decision, None)
+        self.reply_pending(request_id, decision, None, None)
     }
 
     fn reply_pending(
@@ -145,6 +160,7 @@ impl RunOwner {
         request_id: &str,
         decision: PermissionReply,
         always_grant: Option<(String, String)>,
+        broker: Option<&PermissionBroker>,
     ) -> bool {
         let mut grants = if always_grant.is_some() {
             match ALWAYS_GRANTS.lock() {
@@ -175,7 +191,24 @@ impl RunOwner {
             }
         }
         let entry = pending.take().expect("pending was checked");
-        if entry.reply.send(decision).is_err() {
+        let capability = if matches!(decision, PermissionReply::Once | PermissionReply::Always) {
+            let Some(broker) = broker.filter(|broker| broker.policy_context() == entry.policy_context) else {
+                let _ = entry.reply.send(ApprovedPermission {
+                    reply: PermissionReply::Cancelled,
+                    capability: None,
+                });
+                return false;
+            };
+            broker.approve_human(
+                &entry.intent,
+                self.session_id.to_string(),
+                self.run_id,
+                entry.request.source.call_id.clone(),
+            )
+        } else {
+            None
+        };
+        if entry.reply.send(ApprovedPermission { reply: decision, capability }).is_err() {
             return false;
         }
         if let (Some(grant), Some(grants)) = (always_grant, grants.as_mut()) {
@@ -191,26 +224,33 @@ impl RunOwner {
         true
     }
 
-    pub fn reply_once(&self, request_id: &str) -> bool {
-        self.reply_pending(request_id, PermissionReply::Once, None)
+    pub fn reply_once(&self, request_id: &str, broker: &PermissionBroker) -> bool {
+        self.reply_pending(request_id, PermissionReply::Once, None, Some(broker))
     }
 
-    pub fn reply_always(&self, request_id: &str, action: String, resource: String) -> bool {
+    pub fn reply_always(
+        &self,
+        request_id: &str,
+        action: String,
+        resource: String,
+        broker: &PermissionBroker,
+    ) -> bool {
         self.reply_pending(
             request_id,
             PermissionReply::Always,
             Some((action, resource)),
+            Some(broker),
         )
     }
 
     pub fn reply_reject(&self, request_id: &str) -> bool {
-        self.reply_pending(request_id, PermissionReply::Reject, None)
+        self.reply_pending(request_id, PermissionReply::Reject, None, None)
     }
 
     pub fn clear_pending(&self) {
         if let Ok(mut pending) = self.pending.lock() {
             if let Some(pending) = pending.take() {
-                let _ = pending.reply.send(PermissionReply::Cancelled);
+                let _ = pending.reply.send(ApprovedPermission { reply: PermissionReply::Cancelled, capability: None });
             }
         }
     }
@@ -251,7 +291,7 @@ impl Drop for PendingPermissionGuard {
                 .is_some_and(|entry| entry.request.id == self.request_id)
             {
                 if let Some(entry) = pending.take() {
-                    let _ = entry.reply.send(PermissionReply::Cancelled);
+                    let _ = entry.reply.send(ApprovedPermission { reply: PermissionReply::Cancelled, capability: None });
                 }
             }
         }
