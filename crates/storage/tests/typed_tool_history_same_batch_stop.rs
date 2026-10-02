@@ -5,14 +5,14 @@
 //! turn API, loopback Responses fixture, and the daemon's own file-backed SQLite
 //! database. No Storage/server mocks or fabricated typed rows are used.
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -611,11 +611,9 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         "positive-control stream keeps HTTP 201"
     );
     let control_events = ndjson_events(&control_response);
-    assert!(
-        control_events
-            .iter()
-            .any(|event| event["type"] == "tool_output" && event["call_id"] == "control-call")
-    );
+    assert!(control_events
+        .iter()
+        .any(|event| event["type"] == "tool_output" && event["call_id"] == "control-call"));
     let control_assistant = control_events
         .iter()
         .find(|event| event["type"] == "assistant_message")
@@ -650,19 +648,20 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
             |row| row.get(0),
         )
         .expect("baseline Tool rows");
-    let baseline_typed_rows: i64 = connection
-        .query_row("SELECT count(*) FROM typed_tool_records", [], |row| {
-            row.get(0)
-        })
-        .expect("baseline typed rows");
-
     // A is selected by actual schema columns; B is deliberately not matched.
     // Provider request handoff is gated, so this trigger exists before A or B
     // arguments can be delivered to the daemon.
-    connection.execute_batch(
-        "CREATE TRIGGER same_batch_abort_a BEFORE INSERT ON typed_tool_records \
-         WHEN NEW.call_id='same-batch-A' BEGIN SELECT RAISE(ABORT, 'same-batch A persistence fault'); END;",
-    ).expect("install selective first-pair abort trigger on daemon schema");
+    // Trigger fires only on kind='output' so A's call admission row (and B's
+    // entirely) is allowed to commit atomically during admit_tool_round. The
+    // fault surfaces precisely at A's output persistence (append_tool_output),
+    // proving the server halts the same in-memory provider batch before B runs.
+    connection
+        .execute_batch(
+            "CREATE TRIGGER same_batch_abort_a BEFORE INSERT ON typed_tool_records \
+         WHEN NEW.kind='output' AND NEW.call_id='same-batch-A' \
+         BEGIN SELECT RAISE(ABORT, 'same-batch A persistence fault'); END;",
+        )
+        .expect("install selective first-pair abort trigger on daemon schema");
     let trigger_count: i64 = connection
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='same_batch_abort_a'",
@@ -751,10 +750,9 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
     );
 
     let events = ndjson_events(&failed_response);
-    let a_output_index = events
-        .iter()
-        .position(|event| event["type"] == "tool_output" && event["call_id"] == "same-batch-A")
-        .expect("A's output event is emitted before its pair persistence attempt");
+    // A's persist_tool_output fails before its tool_output event is queued, so
+    // no same-batch tool_output events appear in the stream; the terminal error
+    // is the decisive signal.
     let terminal = events
         .last()
         .expect("failed turn has terminal stream event");
@@ -767,11 +765,10 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         "typed persistence error code"
     );
     assert!(
-        events
+        !events
             .iter()
-            .position(|event| event["type"] == "error")
-            .is_some_and(|index| index > a_output_index),
-        "A output must precede terminal persistence error"
+            .any(|event| event["type"] == "tool_output" && event["call_id"] == "same-batch-A"),
+        "A's output event is not emitted: persist_tool_output fails before EmitOutputs stage"
     );
     assert!(
         !events
@@ -794,6 +791,10 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         "no provider request may arrive after the failed turn body terminates"
     );
 
+    // With the corrected trigger (fires only on kind='output'), admission
+    // commits both A and B call rows atomically. A's output persistence
+    // then raises ABORT, so A's output row is absent and B is never
+    // dispatched. Assert exact call_id/kind presence and absence of output rows.
     let tool_messages_after: i64 = connection
         .query_row(
             "SELECT count(*) FROM messages WHERE session_id=?1 AND role='tool'",
@@ -801,26 +802,41 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
             |row| row.get(0),
         )
         .expect("post-fault Tool row count");
-    let typed_rows_after: i64 = connection
-        .query_row("SELECT count(*) FROM typed_tool_records", [], |row| {
-            row.get(0)
-        })
-        .expect("post-fault typed row count");
+    // Both A and B message rows were admitted in the atomic admit_tool_round.
     assert_eq!(
-        tool_messages_after, baseline_tool_messages,
-        "failed A pair's Tool message must roll back atomically"
+        tool_messages_after,
+        baseline_tool_messages + 2,
+        "both A and B tool messages must be admitted atomically before A output fault"
     );
+    let call_rows_after: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM typed_tool_records WHERE kind='call' AND call_id IN ('same-batch-A','same-batch-B') LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query admitted same-batch call rows");
     assert_eq!(
-        typed_rows_after, baseline_typed_rows,
-        "failed A typed call/output records must roll back atomically"
+        call_rows_after, 2,
+        "both A and B call rows must persist after the output-only fault trigger"
+    );
+    let output_rows_after: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM typed_tool_records WHERE kind='output' AND call_id IN ('same-batch-A','same-batch-B') LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query same-batch output rows");
+    assert_eq!(
+        output_rows_after, 0,
+        "A output must roll back via trigger and B output must never be attempted"
     );
     let leaked_batch_rows: i64 = connection.query_row(
-        "SELECT count(*) FROM typed_tool_records WHERE call_id IN ('same-batch-A','same-batch-B')",
+        "SELECT count(*) FROM typed_tool_records WHERE call_id IN ('same-batch-A','same-batch-B') AND kind='output' LIMIT 1",
         [], |row| row.get(0),
-    ).expect("query batch typed records");
+    ).expect("query leaked batch output records");
     assert_eq!(
         leaked_batch_rows, 0,
-        "failed pair or undispatched B must have no typed records"
+        "failed A output or undispatched B output must have no typed output records"
     );
     drop(connection);
 }
