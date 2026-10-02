@@ -230,17 +230,20 @@ function normalizePermission(value: unknown): PermissionRequest | null {
   if (!value || typeof value !== 'object') return null
   const v = value as Record<string, unknown>
   const source = v.source
-  if (typeof v.id !== 'string' || typeof v.sessionID !== 'string' || typeof v.action !== 'string' || !Array.isArray(v.resources) || !source || typeof source !== 'object') return null
+  const nonemptyBounded = (x: unknown, bytes: number) => typeof x === 'string' && x.length > 0 && x.length <= bytes && new TextEncoder().encode(x).byteLength <= bytes
+  if (!nonemptyBounded(v.id, 256) || !nonemptyBounded(v.sessionID, 256) || !nonemptyBounded(v.action, 64) || !Array.isArray(v.resources) || v.resources.length > 32 || !source || typeof source !== 'object') return null
   const s = source as Record<string, unknown>
-  const resources = v.resources.filter((r): r is string => typeof r === 'string').slice(0, 32)
-  if (resources.length !== v.resources.length || typeof s.type !== 'string' || typeof s.messageID !== 'string' || typeof s.callID !== 'string') return null
+  const resources = v.resources as unknown[]
+  if (!resources.every((r) => nonemptyBounded(r, 4096)) || !nonemptyBounded(s.type, 32) || !nonemptyBounded(s.messageID, 256) || !nonemptyBounded(s.callID, 256)) return null
   return { id: v.id, sessionID: v.sessionID, action: v.action, resources, source: { type: s.type, messageID: s.messageID, callID: s.callID } }
 }
 
 export async function listPermissions(sessionId: string, signal?: AbortSignal): Promise<PermissionRequest[]> {
   const payload = await request<{ data?: unknown }>(`/api/session/${encodeURIComponent(sessionId)}/permission`, { signal })
   if (!Array.isArray(payload.data)) return []
-  return payload.data.map(normalizePermission).filter((p): p is PermissionRequest => p !== null).slice(0, 16)
+  const bounded = payload.data.slice(0, 16)
+  if (payload.data.length > 16) throw new Error('Server returned too many pending permission requests')
+  return bounded.map(normalizePermission).filter((p): p is PermissionRequest => p !== null)
 }
 
 export async function replyPermission(sessionId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<void> {
@@ -911,7 +914,6 @@ export interface TurnStreamHandlers {
   onAssistantDelta?: (delta: string) => void
   onAssistantActivity?: (activity: AssistantActivity) => void
   onAssistantMessage?: (message: MessageRecord) => void
-  onPermissionEvent?: (event: { phase: 'asked' | 'replied'; request: PermissionRequest }) => void
 }
 
 /** A transient tool invocation reported by the native turn stream. */
@@ -1051,16 +1053,6 @@ function parseTurnStreamEvent(
         })
       }
       handlers.onAssistantMessage?.(message)
-      break
-    }
-    case 'permission_event': {
-      const payload = event.payload
-      if (!payload || typeof payload !== 'object') throw streamError('Server returned invalid permission event')
-      const p = payload as Record<string, unknown>
-      const phase = p.event === 'permission.v2.asked' ? 'asked' : p.event === 'permission.v2.replied' ? 'replied' : null
-      const request = normalizePermission(p.permission ?? p.request)
-      if (!phase || !request) throw streamError('Server returned invalid permission event')
-      handlers.onPermissionEvent?.({ phase, request })
       break
     }
     case 'error': {

@@ -246,6 +246,8 @@ function App() {
   const [pendingPermission, setPendingPermission] = useState<PermissionRequest | null>(null)
   const [permissionBusy, setPermissionBusy] = useState(false)
   const permissionControllerRef = useRef<AbortController | null>(null)
+  const permissionFlightRef = useRef<string | null>(null)
+  const permissionEpochRef = useRef(0)
   const [activeTurnSessionId, setActiveTurnSessionId] = useState<string | null>(null)
   const activeTurnRef = useRef<{ sessionId: string; controller: AbortController } | null>(null)
   // Set when a turn seeds the transcript for a session whose load effect has
@@ -346,9 +348,8 @@ function App() {
       listDraftAttachments(selectedSessionId, controller.signal),
       listArtifacts(selectedSessionId, controller.signal),
       getForkProvenance(selectedSessionId, controller.signal),
-      listPermissions(selectedSessionId, controller.signal),
     ])
-      .then(([history, activity, attachments, artifacts, provenance, permissions]) => {
+      .then(([history, activity, attachments, artifacts, provenance]) => {
         if (controller.signal.aborted) return
         if (activeTurnRef.current?.sessionId === selectedSessionId) {
           // An executing turn owns this session's transcript (it seeded state
@@ -368,7 +369,6 @@ function App() {
         setAttachmentState(attachments)
         setArtifactCatalog(artifacts)
         setForkProvenance(provenance)
-        setPendingPermission(permissions[0] ?? null)
         setMessageLoadState('ready')
       })
       .catch((cause: unknown) => {
@@ -379,23 +379,61 @@ function App() {
 
     return () => {
       controller.abort()
+      permissionEpochRef.current += 1
       if (permissionControllerRef.current === controller) permissionControllerRef.current = null
     }
   }, [selectedSessionId])
 
+  useEffect(() => {
+    if (!selectedSessionId) return
+    const sessionId = selectedSessionId
+    const epoch = permissionEpochRef.current
+    const controller = new AbortController()
+    permissionControllerRef.current?.abort()
+    permissionControllerRef.current = controller
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stopped = false
+    let delay = 250
+    const refresh = async () => {
+      if (stopped || controller.signal.aborted || permissionEpochRef.current !== epoch) return
+      try {
+        const requests = await listPermissions(sessionId, controller.signal)
+        if (stopped || permissionEpochRef.current !== epoch || selectedSessionId !== sessionId) return
+        setPendingPermission(requests[0] ?? null)
+        delay = requests.length > 0 ? 250 : 1000
+      } catch (cause) {
+        if (stopped || controller.signal.aborted) return
+        if ((cause as { status?: number }).status === 403 || (cause as { status?: number }).status === 404) {
+          setPendingPermission(null)
+        } else setNotice(cause instanceof Error ? cause.message : 'Could not refresh permission request')
+        return
+      }
+      if (requests.length > 0 || activeTurnSessionId === sessionId) {
+        timer = setTimeout(() => void refresh(), delay)
+      }
+    }
+    void refresh()
+    return () => { stopped = true; controller.abort(); if (timer) clearTimeout(timer) }
+  }, [selectedSessionId, activeTurnSessionId])
+
   const handlePermissionReply = async (reply: 'once' | 'always' | 'reject') => {
     if (!selectedSessionId || !pendingPermission || permissionBusy) return
     const request = pendingPermission
+    const sessionId = selectedSessionId
+    const epoch = permissionEpochRef.current
+    const flight = `${sessionId}:${request.id}`
+    if (permissionFlightRef.current) return
+    permissionFlightRef.current = flight
+    const controller = new AbortController()
     setPermissionBusy(true)
     try {
-      await replyPermission(selectedSessionId, request.id, reply)
-      setPendingPermission((current) => current?.id === request.id ? null : current)
+      await replyPermission(sessionId, request.id, reply, controller.signal)
+      if (permissionEpochRef.current === epoch && selectedSessionId === sessionId) setPendingPermission((current) => current?.id === request.id && current.sessionID === sessionId ? null : current)
     } catch (cause) {
       if (cause instanceof Error && (cause as { status?: number }).status === 404) {
-        setPendingPermission(null)
-        try { setPendingPermission((await listPermissions(selectedSessionId))[0] ?? null) } catch { /* stale session */ }
+        if (permissionEpochRef.current === epoch && selectedSessionId === sessionId) setPendingPermission(null)
       } else setNotice(cause instanceof Error ? cause.message : 'Could not reply to permission request')
-    } finally { setPermissionBusy(false) }
+    } finally { controller.abort(); if (permissionFlightRef.current === flight) permissionFlightRef.current = null; setPermissionBusy(false) }
   }
 
   useEffect(() => {
@@ -591,10 +629,6 @@ function App() {
             setMessages((current) =>
               current.some((item) => item.id === message.id) ? current : [...current, message],
             )
-          },
-          onPermissionEvent: (event) => {
-            if (activeTurnRef.current?.controller !== controller) return
-            setPendingPermission(event.phase === 'asked' ? event.request : null)
           },
         },
         controller.signal,
