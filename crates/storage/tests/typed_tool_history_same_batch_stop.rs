@@ -5,17 +5,18 @@
 //! turn API, loopback Responses fixture, and the daemon's own file-backed SQLite
 //! database. No Storage/server mocks or fabricated typed rows are used.
 use rusqlite::Connection;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
+
+static FIXTURE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const HTTP_LIMIT: usize = 256 * 1024;
 const PROVIDER_LIMIT: usize = 256 * 1024;
@@ -457,11 +458,12 @@ fn ndjson_events(response: &[u8]) -> Vec<Value> {
 }
 
 fn state_db(root: &Path) -> PathBuf {
-    // DaemonPaths::for_data_dir(data_dir) places the database below runtime.
-    let path = root.join("runtime/state.db");
+    // The daemon's session wiring uses Storage::open(StoragePaths::under(data)),
+    // and StoragePaths::under maps the supplied data root directly to state.db.
+    let path = root.join("state.db");
     assert!(
         path.is_file(),
-        "fixture daemon must create its owned runtime/state.db"
+        "fixture daemon must create its owned data-root state.db"
     );
     path
 }
@@ -501,7 +503,14 @@ fn send_provider_response(responses: &SyncSender<Vec<u8>>, response: Vec<u8>) {
 #[test]
 fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch() {
     let binary = installed_binary();
-    let home = TempDir::new().expect("disposable fixture root");
+    // Keep every fixture pathname below macOS's sockaddr_un limit.  The
+    // process-id/counter prefix is collision-safe; tempfile adds its own
+    // random suffix.  Do not inherit the often very long default TMPDIR.
+    let fixture_id = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let home = tempfile::Builder::new()
+        .prefix(&format!("oc2-{}-{fixture_id}-", std::process::id()))
+        .tempdir_in("/private/tmp")
+        .expect("disposable short fixture root");
     let project = home.path().join("project");
     std::fs::create_dir_all(&project).expect("create synthetic project");
 
@@ -602,9 +611,11 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         "positive-control stream keeps HTTP 201"
     );
     let control_events = ndjson_events(&control_response);
-    assert!(control_events
-        .iter()
-        .any(|event| event["type"] == "tool_output" && event["call_id"] == "control-call"));
+    assert!(
+        control_events
+            .iter()
+            .any(|event| event["type"] == "tool_output" && event["call_id"] == "control-call")
+    );
     let control_assistant = control_events
         .iter()
         .find(|event| event["type"] == "assistant_message")
@@ -628,8 +639,10 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('tool_rounds','typed_tool_records')",
         [], |row| row.get(0),
     ).expect("inspect actual typed schema");
-    assert_eq!(schema_objects, 2,
-        "fixture prerequisite: storage-enabled source must provide actual tool_rounds and typed_tool_records; schema absence is not the intended same-batch RED");
+    assert_eq!(
+        schema_objects, 2,
+        "fixture prerequisite: storage-enabled source must provide actual tool_rounds and typed_tool_records; schema absence is not the intended same-batch RED"
+    );
     let baseline_tool_messages: i64 = connection
         .query_row(
             "SELECT count(*) FROM messages WHERE session_id=?1 AND role='tool'",
@@ -732,8 +745,10 @@ fn first_pair_persistence_failure_stops_second_call_in_the_same_provider_batch()
         "effect A completed before persistence"
     );
     let b_effect = std::fs::read_to_string(&b_path).ok();
-    assert!(b_effect.is_none(),
-        "B was dispatched after A's selective persistence fault; observed B side effect: {b_effect:?}");
+    assert!(
+        b_effect.is_none(),
+        "B was dispatched after A's selective persistence fault; observed B side effect: {b_effect:?}"
+    );
 
     let events = ndjson_events(&failed_response);
     let a_output_index = events
