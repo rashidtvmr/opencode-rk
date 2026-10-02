@@ -83,7 +83,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use opencode_rk_agents::agent_executor::AgentExecutor;
 use opencode_rk_catalog::{Catalog, CatalogQuery};
 use opencode_rk_contracts::{
@@ -107,8 +107,8 @@ use serde_json::{json, Value};
 use std::{convert::Infallible, path::PathBuf, str::FromStr, sync::Arc};
 
 use run_owner::{
-    ApprovedPermission, PendingPermissionGuard, PermissionReply, PermissionRequest, PermissionSource, RunOwner,
-    TurnExecutionPermit,
+    ApprovedPermission, PendingPermissionGuard, PermissionReply, PermissionRequest,
+    PermissionSource, RunOwner, TurnExecutionPermit,
 };
 
 #[derive(Clone)]
@@ -287,23 +287,12 @@ async fn reply_session_permission(
     }
     match body.reply.as_str() {
         "once" => {
-            let broker = PermissionBroker::new(SecurityPolicy::lean_default(
-                std::env::current_dir().map_err(ApiFailure::internal)?,
-            ));
-            if !owner.reply_once(&request_id, &broker) {
+            if !owner.reply_once(&request_id) {
                 return Err(ApiFailure::not_found("permission request not found"));
             }
         }
         "always" => {
-            let broker = PermissionBroker::new(SecurityPolicy::lean_default(
-                std::env::current_dir().map_err(ApiFailure::internal)?,
-            ));
-            if !owner.reply_always(
-                &request_id,
-                pending.action,
-                pending.resources[0].clone(),
-                &broker,
-            ) {
+            if !owner.reply_always(&request_id, pending.action, pending.resources[0].clone()) {
                 return Err(ApiFailure::not_found("permission request not found"));
             }
         }
@@ -1106,15 +1095,28 @@ async fn execute_write(
         action: opencode_rk_security::FileAction::Write,
         path: PathBuf::from(&resource),
     };
-    let generation = broker.generation();
-    let decision = if run_owner::has_always_grant(owner.session_id, "write", &resource) {
-        broker.authorize_human_approved(&intent, generation)
-    } else {
-        broker.authorize(&intent)
-    };
+    let decision = broker.authorize(&intent);
     let approved = match decision {
         Decision::Allow => None,
         Decision::Deny { .. } => return outcome("write denied".to_owned(), false),
+        Decision::RequireHuman { .. }
+            if run_owner::has_always_grant(
+                owner.session_id,
+                "write",
+                &resource,
+                &broker.policy_context(),
+            ) =>
+        {
+            match broker.approve_human(
+                &intent,
+                owner.session_id.to_string(),
+                owner.run_id,
+                call_id.to_owned(),
+            ) {
+                Some(capability) => Some(capability),
+                None => return outcome("write requires human approval".to_owned(), false),
+            }
+        }
         Decision::RequireHuman { .. } => {
             let request = PermissionRequest {
                 id: format!("per_{}", opencode_rk_contracts::ApprovalId::new()),
@@ -1128,7 +1130,7 @@ async fn execute_write(
                 },
             };
             let request_id = request.id.clone();
-            let receiver = match owner.install_pending(request, intent.clone(), broker.policy_context()) {
+            let receiver = match owner.install_pending(request, intent.clone(), broker) {
                 Ok(receiver) => receiver,
                 Err(_) => return outcome("write requires human approval".to_owned(), false),
             };
@@ -1150,7 +1152,14 @@ async fn execute_write(
         return outcome("write cancelled".to_owned(), true);
     };
     let result = match approved {
-        Some(approval) => file_tool.execute_human_approved(operation, broker, approval, &owner.session_id.to_string(), owner.run_id, call_id),
+        Some(approval) => file_tool.execute_human_approved(
+            operation,
+            broker,
+            approval,
+            &owner.session_id.to_string(),
+            owner.run_id,
+            call_id,
+        ),
         None => file_tool.execute_authorized(operation, broker),
     };
     match result {
@@ -1543,12 +1552,13 @@ async fn create_turn_stream(
                             batch.into_iter().zip(message_ids).enumerate()
                         {
                             let permitted = state.enabled_tools.contains(&call.name);
-                            if state.owner.is_cancelled() {
-                                state.stage = TurnStreamStage::Done;
-                                return None;
-                            }
                             let mut stop_after_output = false;
-                            let raw_output = if index >= MAX_CALLS_PER_ROUND {
+                            let raw_output = if state.owner.is_cancelled() {
+                                "error: call not executed because turn was cancelled".to_owned()
+                            } else if state.stop_after_outputs {
+                                "error: call not executed after an earlier permission rejection"
+                                    .to_owned()
+                            } else if index >= MAX_CALLS_PER_ROUND {
                                 format!(
                                     "error: step budget per round exceeded (max {MAX_CALLS_PER_ROUND} calls); call not executed"
                                 )
@@ -1633,14 +1643,20 @@ async fn create_turn_stream(
                                     state,
                                 ));
                             }
-                            round_outputs.push(CallOutputItem {
-                                call_id: call.call_id.clone(),
-                                name: call.name,
-                                output: bounded,
-                            });
+                            if !state.owner.is_cancelled() && !state.stop_after_outputs {
+                                round_outputs.push(CallOutputItem {
+                                    call_id: call.call_id.clone(),
+                                    name: call.name,
+                                    output: bounded,
+                                });
+                            }
                             if stop_after_output {
                                 state.stop_after_outputs = true;
                             }
+                        }
+                        if state.owner.is_cancelled() {
+                            state.stage = TurnStreamStage::Done;
+                            return None;
                         }
                         state.executed_outputs = round_outputs;
                         state.stage = TurnStreamStage::EmitOutputs;
@@ -1769,13 +1785,32 @@ async fn create_turn_stream(
         },
     );
 
+    // Keep execution/settlement owned by a bounded producer rather than by the
+    // HTTP response body. A disconnected client stops receiving events but
+    // cannot cancel a tool output persistence future midway through a typed
+    // admission batch. The task exits only after the stream has durably settled
+    // its admitted calls and dropped the turn permit.
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(16);
+    tokio::spawn(async move {
+        let mut stream = Box::pin(stream);
+        while let Some(event) = stream.next().await {
+            if event_tx.send(event).await.is_err() {
+                while stream.next().await.is_some() {}
+                break;
+            }
+        }
+    });
+    let response_stream = stream::unfold(event_rx, |mut receiver| async move {
+        receiver.recv().await.map(|event| (event, receiver))
+    });
+
     Ok((
         StatusCode::CREATED,
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Body::from_stream(stream),
+        Body::from_stream(response_stream),
     )
         .into_response())
 }

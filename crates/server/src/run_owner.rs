@@ -11,6 +11,7 @@ use tokio::sync::{oneshot, watch, Semaphore, SemaphorePermit};
 
 pub const MAX_ACTIVE_TURNS: usize = 2;
 const MAX_ALWAYS_GRANTS: usize = 128;
+const ALWAYS_GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 static TURN_PERMITS: Semaphore = Semaphore::const_new(MAX_ACTIVE_TURNS);
 static ACTIVE_TURNS: Mutex<[Option<Arc<RunOwner>>; MAX_ACTIVE_TURNS]> =
@@ -55,6 +56,7 @@ struct PendingPermission {
     request: PermissionRequest,
     intent: OperationIntent,
     policy_context: PolicyContext,
+    broker: PermissionBroker,
     reply: oneshot::Sender<ApprovedPermission>,
 }
 
@@ -63,6 +65,8 @@ struct AlwaysGrant {
     session_id: SessionId,
     action: String,
     resource: String,
+    policy_context: PolicyContext,
+    expires_at: std::time::Instant,
 }
 
 /// The actual owner for one live run, shared with its HTTP cancellation routes.
@@ -135,7 +139,7 @@ impl RunOwner {
         &self,
         request: PermissionRequest,
         intent: OperationIntent,
-        policy_context: PolicyContext,
+        broker: &PermissionBroker,
     ) -> Result<oneshot::Receiver<ApprovedPermission>, PermissionRequest> {
         let (reply, receiver) = oneshot::channel();
         let mut pending = self.pending.lock().map_err(|_| request.clone())?;
@@ -145,14 +149,15 @@ impl RunOwner {
         *pending = Some(PendingPermission {
             request,
             intent,
-            policy_context,
+            policy_context: broker.policy_context(),
+            broker: broker.clone(),
             reply,
         });
         Ok(receiver)
     }
 
     pub fn complete_pending(&self, request_id: &str, decision: PermissionReply) -> bool {
-        self.reply_pending(request_id, decision, None, None)
+        self.reply_pending(request_id, decision, None)
     }
 
     fn reply_pending(
@@ -160,11 +165,13 @@ impl RunOwner {
         request_id: &str,
         decision: PermissionReply,
         always_grant: Option<(String, String)>,
-        broker: Option<&PermissionBroker>,
     ) -> bool {
         let mut grants = if always_grant.is_some() {
             match ALWAYS_GRANTS.lock() {
-                Ok(grants) => Some(grants),
+                Ok(mut grants) => {
+                    grants.retain(|grant| grant.expires_at > std::time::Instant::now());
+                    Some(grants)
+                }
                 Err(_) => return false,
             }
         } else {
@@ -180,11 +187,18 @@ impl RunOwner {
         {
             return false;
         }
+        let expected_context = pending
+            .as_ref()
+            .expect("pending was checked")
+            .policy_context
+            .clone();
         if let (Some(grant), Some(grants)) = (always_grant.as_ref(), grants.as_ref()) {
             let key = AlwaysGrant {
                 session_id: self.session_id,
                 action: grant.0.clone(),
                 resource: grant.1.clone(),
+                policy_context: expected_context,
+                expires_at: std::time::Instant::now() + ALWAYS_GRANT_TTL,
             };
             if !grants.contains(&key) && grants.len() >= MAX_ALWAYS_GRANTS {
                 return false;
@@ -192,23 +206,44 @@ impl RunOwner {
         }
         let entry = pending.take().expect("pending was checked");
         let capability = if matches!(decision, PermissionReply::Once | PermissionReply::Always) {
-            let Some(broker) = broker.filter(|broker| broker.policy_context() == entry.policy_context) else {
+            let broker = &entry.broker;
+            if broker.policy_context() != entry.policy_context {
                 let _ = entry.reply.send(ApprovedPermission {
                     reply: PermissionReply::Cancelled,
                     capability: None,
                 });
                 return false;
-            };
-            broker.approve_human(
+            }
+            let capability = broker.approve_human(
                 &entry.intent,
                 self.session_id.to_string(),
                 self.run_id,
                 entry.request.source.call_id.clone(),
-            )
+            );
+            if capability.is_none() {
+                let _ = entry.reply.send(ApprovedPermission {
+                    reply: PermissionReply::Cancelled,
+                    capability: None,
+                });
+                return false;
+            }
+            capability
         } else {
             None
         };
-        if entry.reply.send(ApprovedPermission { reply: decision, capability }).is_err() {
+        if matches!(decision, PermissionReply::Once | PermissionReply::Always)
+            && capability.is_none()
+        {
+            return false;
+        }
+        if entry
+            .reply
+            .send(ApprovedPermission {
+                reply: decision,
+                capability,
+            })
+            .is_err()
+        {
             return false;
         }
         if let (Some(grant), Some(grants)) = (always_grant, grants.as_mut()) {
@@ -216,6 +251,8 @@ impl RunOwner {
                 session_id: self.session_id,
                 action: grant.0,
                 resource: grant.1,
+                policy_context: entry.policy_context,
+                expires_at: std::time::Instant::now() + ALWAYS_GRANT_TTL,
             };
             if !grants.contains(&key) {
                 grants.push(key);
@@ -224,33 +261,29 @@ impl RunOwner {
         true
     }
 
-    pub fn reply_once(&self, request_id: &str, broker: &PermissionBroker) -> bool {
-        self.reply_pending(request_id, PermissionReply::Once, None, Some(broker))
+    pub fn reply_once(&self, request_id: &str) -> bool {
+        self.reply_pending(request_id, PermissionReply::Once, None)
     }
 
-    pub fn reply_always(
-        &self,
-        request_id: &str,
-        action: String,
-        resource: String,
-        broker: &PermissionBroker,
-    ) -> bool {
+    pub fn reply_always(&self, request_id: &str, action: String, resource: String) -> bool {
         self.reply_pending(
             request_id,
             PermissionReply::Always,
             Some((action, resource)),
-            Some(broker),
         )
     }
 
     pub fn reply_reject(&self, request_id: &str) -> bool {
-        self.reply_pending(request_id, PermissionReply::Reject, None, None)
+        self.reply_pending(request_id, PermissionReply::Reject, None)
     }
 
     pub fn clear_pending(&self) {
         if let Ok(mut pending) = self.pending.lock() {
             if let Some(pending) = pending.take() {
-                let _ = pending.reply.send(ApprovedPermission { reply: PermissionReply::Cancelled, capability: None });
+                let _ = pending.reply.send(ApprovedPermission {
+                    reply: PermissionReply::Cancelled,
+                    capability: None,
+                });
             }
         }
     }
@@ -291,7 +324,10 @@ impl Drop for PendingPermissionGuard {
                 .is_some_and(|entry| entry.request.id == self.request_id)
             {
                 if let Some(entry) = pending.take() {
-                    let _ = entry.reply.send(ApprovedPermission { reply: PermissionReply::Cancelled, capability: None });
+                    let _ = entry.reply.send(ApprovedPermission {
+                        reply: PermissionReply::Cancelled,
+                        capability: None,
+                    });
                 }
             }
         }
@@ -376,31 +412,39 @@ pub async fn cancel_and_wait(session_id: SessionId) {
     owner.wait_finished().await;
 }
 
-pub fn has_always_grant(session_id: SessionId, action: &str, resource: &str) -> bool {
+pub fn has_always_grant(
+    session_id: SessionId,
+    action: &str,
+    resource: &str,
+    context: &PolicyContext,
+) -> bool {
     ALWAYS_GRANTS.lock().is_ok_and(|grants| {
         grants.iter().any(|grant| {
-            grant.session_id == session_id && grant.action == action && grant.resource == resource
+            grant.session_id == session_id
+                && grant.action == action
+                && grant.resource == resource
+                && &grant.policy_context == context
+                && grant.expires_at > std::time::Instant::now()
         })
     })
 }
 
-pub fn can_store_always(session_id: SessionId, action: &str, resource: &str) -> bool {
-    ALWAYS_GRANTS.lock().is_ok_and(|grants| {
-        grants.iter().any(|grant| {
-            grant.session_id == session_id && grant.action == action && grant.resource == resource
-        }) || grants.len() < MAX_ALWAYS_GRANTS
-    })
-}
-
-#[cfg(test)]
-pub fn store_always(session_id: SessionId, action: String, resource: String) -> bool {
+pub fn insert_always_grant(
+    session_id: SessionId,
+    action: String,
+    resource: String,
+    context: PolicyContext,
+) -> bool {
     let Ok(mut grants) = ALWAYS_GRANTS.lock() else {
         return false;
     };
+    grants.retain(|grant| grant.expires_at > std::time::Instant::now());
     let grant = AlwaysGrant {
         session_id,
         action,
         resource,
+        policy_context: context,
+        expires_at: std::time::Instant::now() + ALWAYS_GRANT_TTL,
     };
     if grants.contains(&grant) {
         return true;
@@ -410,4 +454,34 @@ pub fn store_always(session_id: SessionId, action: String, resource: String) -> 
     }
     grants.push(grant);
     true
+}
+
+pub fn can_store_always(
+    session_id: SessionId,
+    action: &str,
+    resource: &str,
+    context: &PolicyContext,
+) -> bool {
+    ALWAYS_GRANTS.lock().is_ok_and(|grants| {
+        grants.iter().any(|grant| {
+            grant.session_id == session_id
+                && grant.action == action
+                && grant.resource == resource
+                && &grant.policy_context == context
+                && grant.expires_at > std::time::Instant::now()
+        }) || grants.len() < MAX_ALWAYS_GRANTS
+    })
+}
+
+#[cfg(test)]
+pub fn store_always(session_id: SessionId, action: String, resource: String) -> bool {
+    insert_always_grant(
+        session_id,
+        action,
+        resource,
+        PermissionBroker::new(opencode_rk_security::SecurityPolicy::lean_default(
+            "/".to_owned(),
+        ))
+        .policy_context(),
+    )
 }

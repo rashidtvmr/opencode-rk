@@ -348,8 +348,8 @@ impl PermissionBroker {
     /// for secrets, system paths, and explicit deny rules remain blocked. An
     /// `approved_generation` that does not match `self.generation()` returns
     /// `RequireHuman` (the approval is stale and non-forgeable). When the
-    /// generation matches, a human-approved `RequireHuman` baseline becomes `Allow`,
-    /// while `Allow` stays `Allow` and `Deny` stays `Deny`.
+    /// generation alone is never proof of approval. Only `HumanApproval`, minted
+    /// by a trusted live permission-reply path, can lift an effective human gate.
     #[must_use]
     pub fn authorize_human_approved(
         &self,
@@ -377,7 +377,21 @@ impl PermissionBroker {
             self.record(intent, &decision);
             return decision;
         }
-        self.authorize_approved_generation(intent, approved_generation)
+        if approved_generation != self.generation {
+            let decision = human_required("policy changed since human approval");
+            self.record(intent, &decision);
+            return decision;
+        }
+        // This legacy API has no opaque proof. Even an exact generation match
+        // must not elevate either a mandatory human gate or an explicit Ask.
+        let decision = self.authorize(intent);
+        if matches!(decision, Decision::RequireHuman { .. }) {
+            let decision = human_required("human approval proof is required");
+            self.record(intent, &decision);
+            decision
+        } else {
+            decision
+        }
     }
 
     fn authorize_approved_generation(
