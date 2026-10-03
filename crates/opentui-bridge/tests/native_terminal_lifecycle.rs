@@ -159,11 +159,12 @@ finally:
 fn run_case(case: &str) {
     let native_dir = std::env::var("TUI015_NATIVE_LIB_DIR")
         .expect("TUI015_NATIVE_LIB_DIR must name the staged native fixture directory");
-    let native_name = std::env::consts::DLL_PREFIX.to_owned()
-        + "opentui"
-        + std::env::consts::DLL_SUFFIX;
+    let native_name =
+        std::env::consts::DLL_PREFIX.to_owned() + "opentui" + std::env::consts::DLL_SUFFIX;
     assert!(
-        std::path::Path::new(&native_dir).join(&native_name).is_file(),
+        std::path::Path::new(&native_dir)
+            .join(&native_name)
+            .is_file(),
         "native fixture missing at {native_dir}/{native_name}"
     );
     let output = Command::new("python3")
