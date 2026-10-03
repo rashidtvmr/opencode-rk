@@ -199,40 +199,18 @@ fn short_socket_root() -> PathBuf {
 /// while keeping the endpoint within `sockaddr_un.sun_path` bounds.
 #[cfg(unix)]
 fn short_socket_path(data_dir: &Path) -> PathBuf {
-    use std::path::Component;
-
     let absolute = if data_dir.is_absolute() {
         data_dir.to_path_buf()
     } else {
         std::env::current_dir().map_or_else(|_| data_dir.to_path_buf(), |cwd| cwd.join(data_dir))
     };
-    let mut root = Vec::new();
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                root.extend_from_slice(prefix.as_os_str().as_encoded_bytes())
-            }
-            Component::RootDir => root.push(b'/'),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.pop().is_none() && root.is_empty() {
-                    parts.push(b"..");
-                }
-            }
-            Component::Normal(part) => parts.push(part.as_encoded_bytes()),
-        }
-    }
-    let mut identity = Vec::with_capacity(32 + root.len() + parts.len() * 2);
+    let path_bytes = absolute.as_os_str().as_encoded_bytes();
+    let mut identity = Vec::with_capacity(32 + path_bytes.len());
     identity.extend_from_slice(b"opencode-rk-daemon-socket-v1\0");
     identity.extend_from_slice(&rustix::process::geteuid().as_raw().to_ne_bytes());
     identity.push(0);
-    identity.extend_from_slice(&root);
-    for part in parts {
-        identity.push(b'/');
-        identity.extend_from_slice(part);
-    }
-    let name = format!("rk-{}.sock", hex_lower(blake3::hash(&identity).as_bytes()));
+    identity.extend_from_slice(path_bytes);
+    let name = format!("rk-{}.sock", blake3::hash(&identity).to_hex());
     short_socket_root()
         .join(format!("rk-{}", rustix::process::geteuid().as_raw()))
         .join(name)
@@ -241,15 +219,6 @@ fn short_socket_path(data_dir: &Path) -> PathBuf {
 #[cfg(not(unix))]
 fn short_socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join("runtime/opencode-rk.sock")
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut out, "{byte:02x}").expect("writing to String cannot fail");
-    }
-    out
 }
 
 /// Prepare only our deterministic fallback directory. The system temp root
@@ -377,7 +346,7 @@ fn validate_descriptor_file(meta: &std::fs::Metadata, path: &Path) -> Result<()>
 /// Owner of the descriptor file (Unix UID). std-only via MetadataExt.
 #[cfg(unix)]
 fn owner_uid(meta: &std::fs::Metadata) -> u32 {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     meta.uid()
 }
 
@@ -541,7 +510,7 @@ impl SingletonDaemon {
         if let Some(meta) = socket_meta {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
                 if meta.file_type().is_symlink()
                     || !meta.file_type().is_socket()
                     || meta.uid() != rustix::process::geteuid().as_raw()
