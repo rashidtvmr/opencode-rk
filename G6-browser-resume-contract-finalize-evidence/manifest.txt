@@ -1,7 +1,0 @@
-G6 browser-resume contract test candidate evidence
-INCLUDE: crates/server/tests/browser_resume_auth.rs
-INCLUDE: web/src/lib/api.browser-resume-auth.test.mjs
-INCLUDE: receipt.txt, node-version.txt, node-red.txt, diff-check.txt, rustfmt-check.txt
-INCLUDE: original-draft copies and supplied .draft files preserved in this evidence directory
-EXCLUDE: all product implementation files, Cargo.lock, web/src/lib/api.ts, existing auth tests, G6 runner/fixture/driver
-STATUS: candidate test-only evidence; Node gate intentionally RED because production browser-resume API is not implemented in this package

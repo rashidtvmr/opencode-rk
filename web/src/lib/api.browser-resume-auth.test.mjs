@@ -27,7 +27,7 @@ function fixture() {
       if (!originOK) return send(403, { message: 'origin denied' })
       if (auth !== `Bearer ${NATIVE}`) return send(auth ? 403 : 401, { message: 'trusted launch required' })
       state.leases.set(CAPABILITY, { expires: Date.now() + LIMIT_MS, generation: state.generation })
-      return send(201, { browser_capability: CAPABILITY, expires_at_unix_ms: Date.now() + LIMIT_MS, origin })
+      return send(201, { browser_capability: CAPABILITY, expires_at_unix_ms: Date.now() + LIMIT_MS })
     }
     if (url === '/auth/browser-resume/exchange' && req.method === 'POST') {
       if (!originOK) return send(403, { message: 'origin denied' })
@@ -35,7 +35,7 @@ function fixture() {
       if (!lease || lease.expires <= Date.now() || lease.generation !== state.generation) return send(403, { message: 'resume denied' })
       state.leases.delete(token)
       state.leases.set(ROTATED, lease)
-      return send(200, { browser_capability: ROTATED, expires_at_unix_ms: lease.expires, origin })
+      return send(200, { browser_capability: ROTATED, expires_at_unix_ms: lease.expires })
     }
     if (url === '/auth/browser-resume' && req.method === 'DELETE') {
       const lease = state.leases.get(token)

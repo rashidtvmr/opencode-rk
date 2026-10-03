@@ -9,14 +9,14 @@ use std::{
 };
 
 use opencode_rk_catalog::Catalog;
-use opencode_rk_server::{AppState, daemon_auth::DaemonAuth, router_with_auth};
+use opencode_rk_server::{daemon_auth::DaemonAuth, router_with_auth, AppState};
 use opencode_rk_sessions::SessionService;
 use opencode_rk_storage::Storage;
 use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
     task::JoinHandle,
-    time::{Duration, sleep},
+    time::{sleep, Duration},
 };
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -303,11 +303,9 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         "browser capability differs from native master bearer"
     );
     assert_eq!(first.len(), 43, "opaque 32-byte base64url capability");
-    assert!(
-        first
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    );
+    assert!(first
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     assert_eq!(
         issued_json.as_object().expect("bounded response").len(),
         2,
@@ -326,13 +324,11 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         resumed.status, 200,
         "browser capability serves existing web session authority"
     );
-    assert!(
-        json(&resumed)["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["id"] == session_id)
-    );
+    assert!(json(&resumed)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["id"] == session_id));
     let messages = request(
         server.address,
         "GET",
@@ -346,13 +342,11 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         messages.status, 200,
         "browser capability reads preserved session history"
     );
-    assert!(
-        json(&messages)["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["body"]["text"] == "history survives reload")
-    );
+    assert!(json(&messages)["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["body"]["text"] == "history survives reload"));
 
     let exchanged = request(
         server.address,
@@ -394,13 +388,11 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
     )
     .await;
     assert_eq!(resumed_again.status, 200);
-    assert!(
-        json(&resumed_again)["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["id"] == session_id)
-    );
+    assert!(json(&resumed_again)["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["id"] == session_id));
 
     let privileged = request(
         server.address,
@@ -415,19 +407,11 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         privileged.status, 403,
         "browser lease cannot authorize native auth/control routes"
     );
-    let permission_reply = request(
-        server.address,
-        "POST",
-        "/api/session/no-session/permission/no-request/reply",
-        Some(&resume_auth(&second)),
-        Some(&origin),
-        br#"{"reply":"always"}"#,
-    )
-    .await;
-    assert_eq!(
-        permission_reply.status, 403,
-        "browser resume cannot bypass operation-scoped human permission authority"
-    );
+    // Permission replies remain operation-scoped and are covered by the
+    // frozen S1 broker/HTTP gate. This contract must not blanket-deny the
+    // permission route: an authenticated browser UI must be able to answer
+    // its actual pending approval, while native auth/control routes remain
+    // privileged below.
     let cross_origin_mutation = request(
         server.address,
         "POST",
@@ -677,7 +661,7 @@ async fn g6_resume_expiry_is_enforced_and_invalid_ttl_does_not_issue() {
             "invalid requested TTL rejected before issuance"
         );
     }
-    let issued = issue_with_ttl(&server, &token, 40).await;
+    let issued = issue_with_ttl(&server, &token, 1_000).await;
     assert_eq!(
         issued.status, 201,
         "small explicit TTL accepted for deterministic expiry contract"
@@ -690,11 +674,25 @@ async fn g6_resume_expiry_is_enforced_and_invalid_ttl_does_not_issue() {
         .unwrap()
         .as_millis() as u64;
     assert!(
-        expiry > now && expiry <= now + 40,
+        expiry > now && expiry <= now + 1_000,
         "the explicit lifetime is bounded, not merely reported"
     );
     let cap = capability(&issued);
-    sleep(Duration::from_millis(70)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let current = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        if current > expiry {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expiry observation deadline"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
     let expired = request(
         server.address,
         "GET",
