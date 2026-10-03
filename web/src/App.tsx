@@ -322,9 +322,6 @@ function App() {
     }
 
     const controller = new AbortController()
-    permissionControllerRef.current?.abort()
-    replyControllerRef.current?.abort()
-    permissionControllerRef.current = controller
     setPendingPermission(null)
     setMessages([])
     setHistoryBefore(null)
@@ -382,7 +379,6 @@ function App() {
 
     return () => {
       controller.abort()
-      replyControllerRef.current?.abort()
       permissionEpochRef.current += 1
       if (permissionControllerRef.current === controller) permissionControllerRef.current = null
     }
@@ -393,8 +389,6 @@ function App() {
     const sessionId = selectedSessionId
     const epoch = permissionEpochRef.current
     const controller = new AbortController()
-    replyControllerRef.current?.abort()
-    replyControllerRef.current = controller
     permissionControllerRef.current?.abort()
     permissionControllerRef.current = controller
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -405,7 +399,8 @@ function App() {
       try {
         const requests = await listPermissions(sessionId, controller.signal)
         if (stopped || permissionEpochRef.current !== epoch || selectedSessionId !== sessionId) return
-        setPendingPermission(requests[0] ?? null)
+        const owned = requests.filter((candidate) => candidate.sessionID === sessionId)
+        setPendingPermission(owned[0] ?? null)
         delay = requests.length > 0 ? 250 : 1000
       } catch (cause) {
         if (stopped || controller.signal.aborted) return
@@ -431,6 +426,8 @@ function App() {
     if (permissionFlightRef.current) return
     permissionFlightRef.current = flight
     const controller = new AbortController()
+    replyControllerRef.current?.abort()
+    replyControllerRef.current = controller
     setPermissionBusy(true)
     try {
       await replyPermission(sessionId, request.id, reply, controller.signal)
@@ -1466,9 +1463,11 @@ function App() {
                               ) : null}
                               <div className="codex-message-content">
                                 <span className="sr-only">{message.role}: </span>
-                                {activeArtifact?.source_message_id === message.id
-                                  ? '(open in artifact editor)'
-                                  : messageText(message)}
+                                {activeArtifact?.source_message_id === message.id ? (
+                                  '(open in artifact editor)'
+                                ) : (
+                                  <span>{messageText(message)}</span>
+                                )}
                               </div>
                             </>
                           )}

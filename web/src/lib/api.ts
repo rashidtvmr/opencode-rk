@@ -240,10 +240,12 @@ function normalizePermission(value: unknown): PermissionRequest | null {
 
 export async function listPermissions(sessionId: string, signal?: AbortSignal): Promise<PermissionRequest[]> {
   const payload = await request<{ data?: unknown }>(`/api/session/${encodeURIComponent(sessionId)}/permission`, { signal })
-  if (!Array.isArray(payload.data)) return []
+  if (!Array.isArray(payload.data)) throw new Error('Server returned invalid pending permissions')
   const bounded = payload.data.slice(0, 16)
   if (payload.data.length > 16) throw new Error('Server returned too many pending permission requests')
-  return bounded.map(normalizePermission).filter((p): p is PermissionRequest => p !== null)
+  const permissions = bounded.map(normalizePermission)
+  if (permissions.some((p) => p === null)) throw new Error('Server returned invalid pending permission')
+  return permissions as PermissionRequest[]
 }
 
 export async function replyPermission(sessionId: string, requestId: string, reply: PermissionReply, signal?: AbortSignal): Promise<void> {
