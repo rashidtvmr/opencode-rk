@@ -57,6 +57,22 @@ def read_until(needle, trace_needle=None):
             time.sleep(.001)
         if len(data) > 1024 * 1024: raise RuntimeError("PTY output exceeded 1 MiB")
         if proc.poll() is not None:
+            # The child can publish its trace marker and exit between the
+            # marker check above and poll(). Drain the nonblocking PTY once,
+            # then apply the same marker predicate before declaring failure.
+            while True:
+                try:
+                    chunk = os.read(master, 65536)
+                except (BlockingIOError, OSError):
+                    break
+                if not chunk: break
+                data.extend(chunk)
+                if len(data) > 1024 * 1024: raise RuntimeError("PTY output exceeded 1 MiB")
+            if trace_needle is not None:
+                done = trace_needle in trace_file.read_bytes()
+            else:
+                done = needle not in (b"", None) and needle in data
+            if proc.returncode == 0 and done: return
             raise RuntimeError("child exited %d during %s before %r: %r" %
                 (proc.returncode, phase, needle, bytes(data[-4096:])))
 def raw_flags(attrs):
