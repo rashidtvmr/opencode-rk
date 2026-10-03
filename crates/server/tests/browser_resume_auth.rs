@@ -9,14 +9,14 @@ use std::{
 };
 
 use opencode_rk_catalog::Catalog;
-use opencode_rk_server::{daemon_auth::DaemonAuth, router_with_auth, AppState};
+use opencode_rk_server::{AppState, daemon_auth::DaemonAuth, router_with_auth};
 use opencode_rk_sessions::SessionService;
 use opencode_rk_storage::Storage;
 use tempfile::TempDir;
 use tokio::{
     net::TcpListener,
     task::JoinHandle,
-    time::{sleep, Duration},
+    time::{Duration, sleep},
 };
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -139,9 +139,8 @@ fn request_blocking(
         .write_all(wire.as_bytes())
         .expect("write request headers");
     stream.write_all(body).expect("write request body");
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .expect("finish request");
+    // Content-Length completes the request body; avoid a TCP half-close that
+    // makes the HTTP/1 server observe EOF before sending its response.
     let mut response = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -303,9 +302,11 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         "browser capability differs from native master bearer"
     );
     assert_eq!(first.len(), 43, "opaque 32-byte base64url capability");
-    assert!(first
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    assert!(
+        first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
     assert_eq!(
         issued_json.as_object().expect("bounded response").len(),
         2,
@@ -324,11 +325,13 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         resumed.status, 200,
         "browser capability serves existing web session authority"
     );
-    assert!(json(&resumed)["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v["id"] == session_id));
+    assert!(
+        json(&resumed)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == session_id)
+    );
     let messages = request(
         server.address,
         "GET",
@@ -342,11 +345,13 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
         messages.status, 200,
         "browser capability reads preserved session history"
     );
-    assert!(json(&messages)["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v["body"]["text"] == "history survives reload"));
+    assert!(
+        json(&messages)["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["body"]["text"] == "history survives reload")
+    );
 
     let exchanged = request(
         server.address,
@@ -388,11 +393,13 @@ async fn g6_resume_capability_exchanges_after_reload_preserving_server_session_h
     )
     .await;
     assert_eq!(resumed_again.status, 200);
-    assert!(json(&resumed_again)["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|v| v["id"] == session_id));
+    assert!(
+        json(&resumed_again)["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["id"] == session_id)
+    );
 
     let privileged = request(
         server.address,
