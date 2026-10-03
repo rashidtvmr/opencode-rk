@@ -170,10 +170,10 @@ pub(crate) fn random_bytes() -> Result<[u8; TOKEN_BYTES], AuthError> {
 /// Gate API and credential routes while keeping health and static assets public.
 pub async fn require_bearer(
     State(auth): State<DaemonAuth>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
     if !path.starts_with("/api/") && !path.starts_with("/auth/") {
         return next.run(request).await;
     }
