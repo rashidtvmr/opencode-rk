@@ -346,7 +346,7 @@ fn validate_descriptor_file(meta: &std::fs::Metadata, path: &Path) -> Result<()>
 /// Owner of the descriptor file (Unix UID). std-only via MetadataExt.
 #[cfg(unix)]
 fn owner_uid(meta: &std::fs::Metadata) -> u32 {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::os::unix::fs::MetadataExt;
     meta.uid()
 }
 
