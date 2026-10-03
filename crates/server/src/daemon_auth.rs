@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 use axum::{
+    body::HttpBody,
     extract::{Extension, Request, State},
     http::{header, StatusCode},
     middleware::Next,
