@@ -1,0 +1,7 @@
+node_exit=1
+diff_exit=0
+fmt_exit=1
+HEAD=482d480012718d51407465e63b69b8ede4a0ac3e
+tracked candidate paths:
+2e1c938e4dcdaa0a8a87e3b93bf3775e593f585a
+112993c2fea09512633dbbf9fa3ea6dc6448831a

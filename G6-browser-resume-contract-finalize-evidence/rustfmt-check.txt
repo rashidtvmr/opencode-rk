@@ -1,0 +1,180 @@
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:9:
+ };
+ 
+ use opencode_rk_catalog::Catalog;
+[31m-use opencode_rk_server::{AppState, daemon_auth::DaemonAuth, router_with_auth};
+(B[m[32m+use opencode_rk_server::{daemon_auth::DaemonAuth, router_with_auth, AppState};
+(B[m use opencode_rk_sessions::SessionService;
+ use opencode_rk_storage::Storage;
+ use tempfile::TempDir;
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:16:
+ use tokio::{
+     net::TcpListener,
+     task::JoinHandle,
+[31m-    time::{Duration, sleep},
+(B[m[32m+    time::{sleep, Duration},
+(B[m };
+ 
+ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:303:
+         "browser capability differs from native master bearer"
+     );
+     assert_eq!(first.len(), 43, "opaque 32-byte base64url capability");
+[31m-    assert!(
+(B[m[31m-        first
+(B[m[31m-            .bytes()
+(B[m[31m-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+(B[m[31m-    );
+(B[m[32m+    assert!(first
+(B[m[32m+        .bytes()
+(B[m[32m+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+(B[m     assert_eq!(
+         issued_json.as_object().expect("bounded response").len(),
+         2,
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:326:
+         resumed.status, 200,
+         "browser capability serves existing web session authority"
+     );
+[31m-    assert!(
+(B[m[31m-        json(&resumed)["sessions"]
+(B[m[31m-            .as_array()
+(B[m[31m-            .unwrap()
+(B[m[31m-            .iter()
+(B[m[31m-            .any(|v| v["id"] == session_id)
+(B[m[31m-    );
+(B[m[32m+    assert!(json(&resumed)["sessions"]
+(B[m[32m+        .as_array()
+(B[m[32m+        .unwrap()
+(B[m[32m+        .iter()
+(B[m[32m+        .any(|v| v["id"] == session_id));
+(B[m     let messages = request(
+         server.address,
+         "GET",
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:346:
+         messages.status, 200,
+         "browser capability reads preserved session history"
+     );
+[31m-    assert!(
+(B[m[31m-        json(&messages)["messages"]
+(B[m[31m-            .as_array()
+(B[m[31m-            .unwrap()
+(B[m[31m-            .iter()
+(B[m[31m-            .any(|v| v["body"]["text"] == "history survives reload")
+(B[m[31m-    );
+(B[m[32m+    assert!(json(&messages)["messages"]
+(B[m[32m+        .as_array()
+(B[m[32m+        .unwrap()
+(B[m[32m+        .iter()
+(B[m[32m+        .any(|v| v["body"]["text"] == "history survives reload"));
+(B[m 
+     let exchanged = request(
+         server.address,
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:394:
+     )
+     .await;
+     assert_eq!(resumed_again.status, 200);
+[31m-    assert!(
+(B[m[31m-        json(&resumed_again)["sessions"]
+(B[m[31m-            .as_array()
+(B[m[31m-            .unwrap()
+(B[m[31m-            .iter()
+(B[m[31m-            .any(|v| v["id"] == session_id)
+(B[m[31m-    );
+(B[m[32m+    assert!(json(&resumed_again)["sessions"]
+(B[m[32m+        .as_array()
+(B[m[32m+        .unwrap()
+(B[m[32m+        .iter()
+(B[m[32m+        .any(|v| v["id"] == session_id));
+(B[m 
+     let privileged = request(
+         server.address,
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:9:
+ };
+ 
+ use opencode_rk_catalog::Catalog;
+[31m-use opencode_rk_server::{AppState, daemon_auth::DaemonAuth, router_with_auth};
+(B[m[32m+use opencode_rk_server::{daemon_auth::DaemonAuth, router_with_auth, AppState};
+(B[m use opencode_rk_sessions::SessionService;
+ use opencode_rk_storage::Storage;
+ use tempfile::TempDir;
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:16:
+ use tokio::{
+     net::TcpListener,
+     task::JoinHandle,
+[31m-    time::{Duration, sleep},
+(B[m[32m+    time::{sleep, Duration},
+(B[m };
+ 
+ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:303:
+         "browser capability differs from native master bearer"
+     );
+     assert_eq!(first.len(), 43, "opaque 32-byte base64url capability");
+[31m-    assert!(
+(B[m[31m-        first
+(B[m[31m-            .bytes()
+(B[m[31m-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+(B[m[31m-    );
+(B[m[32m+    assert!(first
+(B[m[32m+        .bytes()
+(B[m[32m+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+(B[m     assert_eq!(
+         issued_json.as_object().expect("bounded response").len(),
+         2,
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:326:
+         resumed.status, 200,
+         "browser capability serves existing web session authority"
+     );
+[31m-    assert!(
+(B[m[31m-        json(&resumed)["sessions"]
+(B[m[31m-            .as_array()
+(B[m[31m-            .unwrap()
+(B[m[31m-            .iter()
+(B[m[31m-            .any(|v| v["id"] == session_id)
+(B[m[31m-    );
+(B[m[32m+    assert!(json(&resumed)["sessions"]
+(B[m[32m+        .as_array()
+(B[m[32m+        .unwrap()
+(B[m[32m+        .iter()
+(B[m[32m+        .any(|v| v["id"] == session_id));
+(B[m     let messages = request(
+         server.address,
+         "GET",
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:346:
+         messages.status, 200,
+         "browser capability reads preserved session history"
+     );
+[31m-    assert!(
+(B[m[31m-        json(&messages)["messages"]
+(B[m[31m-            .as_array()
+(B[m[31m-            .unwrap()
+(B[m[31m-            .iter()
+(B[m[31m-            .any(|v| v["body"]["text"] == "history survives reload")
+(B[m[31m-    );
+(B[m[32m+    assert!(json(&messages)["messages"]
+(B[m[32m+        .as_array()
+(B[m[32m+        .unwrap()
+(B[m[32m+        .iter()
+(B[m[32m+        .any(|v| v["body"]["text"] == "history survives reload"));
+(B[m 
+     let exchanged = request(
+         server.address,
+Diff in /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/convergence-fast-20261002-40743/G6-browser-resume-contract-safe/crates/server/tests/browser_resume_auth.rs:394:
+     )
+     .await;
+     assert_eq!(resumed_again.status, 200);
+[31m-    assert!(
+(B[m[31m-        json(&resumed_again)["sessions"]
+(B[m[31m-            .as_array()
+(B[m[31m-            .unwrap()
+(B[m[31m-            .iter()
+(B[m[31m-            .any(|v| v["id"] == session_id)
+(B[m[31m-    );
+(B[m[32m+    assert!(json(&resumed_again)["sessions"]
+(B[m[32m+        .as_array()
+(B[m[32m+        .unwrap()
+(B[m[32m+        .iter()
+(B[m[32m+        .any(|v| v["id"] == session_id));
+(B[m 
+     let privileged = request(
+         server.address,
