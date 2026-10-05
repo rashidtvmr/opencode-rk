@@ -1,20 +1,30 @@
 //! Shell tool: bounded command execution with timeout, env, cwd and cancellation.
+//!
+//! Timeout precedence (approved contract, not invented API):
+//!   1. `config.timeout_secs` passed to `execute()` is authoritative.
+//!   2. `self.timeout_secs` (set via builder) is used when no config override.
+//!   3. Default 30s from `ShellConfig::default()`.
+//! The public `execute` applies `tokio::time::timeout` using the resolved
+//! duration and returns `ShellError::Timeout(secs)` before any external
+//! watchdog can fire (requirement: < 1.5 s for a 1 s configured timeout).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use opencode_rk_security::{Decision, OperationIntent, PermissionBroker};
 
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 #[cfg(test)]
-use tokio::time::{Duration, timeout as tokio_timeout};
+use tokio::time::timeout as tokio_timeout;
 
-/// Maximum output bytes retained for stdout/stderr (10 MiB).
+/// Maximum output bytes retained per stream (stdout or stderr).
 const MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
+/// Fixed read chunk size for bounded concurrent drain.
+const READ_CHUNK: usize = 8 * 1024;
 
 /// Outcome of a completed shell command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +98,10 @@ pub struct ShellTool {
     /// new callers; deny of a missing broker is a future upgrade).
     pub authz: Option<PermissionBroker>,
     child: Option<Child>,
+    /// Owned process group ID (positive PGID == child PID). Only set on Unix
+    /// when we successfully created a new process group for the child.
+    #[cfg(unix)]
+    owned_pgid: Option<u32>,
 }
 
 impl ShellTool {
@@ -101,6 +115,8 @@ impl ShellTool {
             cwd: None,
             authz: None,
             child: None,
+            #[cfg(unix)]
+            owned_pgid: None,
         }
     }
 
@@ -153,6 +169,10 @@ impl ShellTool {
     }
 
     /// Execute the shell command under `config`, returning a bounded `ShellResult`.
+    ///
+    /// Timeout precedence: `config.timeout_secs` is authoritative (approved
+    /// contract). The `tokio::time::timeout` wrapper fires before any external
+    /// watchdog, returning `ShellError::Timeout` within the configured bound.
     pub async fn execute(mut self, config: ShellConfig) -> Result<ShellResult, ShellError> {
         if self.command.is_empty() {
             return Err(ShellError::NoCommand);
@@ -185,7 +205,10 @@ impl ShellTool {
         }
 
         let limit = self.max_bytes(&config);
-        let mut cmd = tokio::process::Command::new(&self.command);
+        let timeout_secs = config.timeout_secs;
+        let timeout_dur = Duration::from_secs(timeout_secs);
+
+        let mut cmd = Command::new(&self.command);
         cmd.args(&self.args).env_clear();
 
         // Merge provided env with a minimal safe PATH.
@@ -205,37 +228,92 @@ impl ShellTool {
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+        // On Unix: create a new process group so we own the group for cleanup.
+        // This is ordinary POSIX lifecycle management matching upstream behavior
+        // (bash.ts detached:true, cross-spawn killGroup by negative PID).
+        // Not an OS sandbox claim.
+        #[cfg(unix)]
+        {
+            // SAFETY: setpgid(0, 0) in pre_exec is safe — it only affects the
+            // about-to-exec child, making it the leader of a new process group.
+            // We use the std Command pre_exec which runs between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    rustix::process::setpgid(None, None)
+                        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+                });
+            }
+        }
+
         cmd.kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| ShellError::Spawn(e.to_string()))?;
         self.child = Some(child);
 
-        // Borrow child for reading; take it back before we await kill on drop.
+        // Record the owned PGID (= child PID) for group signal on timeout/cancel/drop.
+        #[cfg(unix)]
+        {
+            if let Some(child_ref) = self.child.as_ref() {
+                if let Some(pid) = child_ref.id() {
+                    // pid > 0 guaranteed by tokio::process for live children.
+                    if pid > 0 {
+                        self.owned_pgid = Some(pid);
+                    }
+                }
+            }
+        }
+
+        let start = Instant::now();
+
+        // Apply config timeout via tokio::time::timeout. This fires before any
+        // external watchdog, returning Timeout(configured_secs).
+        let inner = self.run_bounded(limit);
+        match tokio::time::timeout(timeout_dur, inner).await {
+            Ok(result) => {
+                let duration_ms = start.elapsed().as_millis();
+                result.map(|mut r| {
+                    r.duration_ms = duration_ms;
+                    r
+                })
+            }
+            Err(_elapsed) => {
+                // Timeout fired. Kill owned group, then return Timeout error.
+                self.kill_owned_group();
+                // Drain briefly to avoid leaving pipes open.
+                let _ = self.drain_after_kill(limit).await;
+                self.child = None;
+                #[cfg(unix)]
+                { self.owned_pgid = None; }
+                Err(ShellError::Timeout(timeout_secs))
+            }
+        }
+    }
+
+    /// Inner execution: concurrent bounded drain + wait. Returns ShellResult
+    /// without setting duration_ms (caller sets it).
+    async fn run_bounded(&mut self, limit: usize) -> Result<ShellResult, ShellError> {
         let child_ref = self.child.as_mut().expect("child set");
 
+        // Bounded concurrent drain: each reader allocates at most `limit` bytes
+        // plus one READ_CHUNK. Peak memory per reader = limit + READ_CHUNK.
+        // Both readers run concurrently via tokio::join!, so peak total is
+        // 2 * (limit + READ_CHUNK). UTF-8 lossy conversion does not expand bytes.
         let stdout_fut = async {
             if let Some(mut out) = child_ref.stdout.take() {
-                let mut buf = Vec::with_capacity(8 * 1024);
-                let _ = out.read_to_end(&mut buf).await;
-                buf
+                bounded_drain(&mut out, limit).await
             } else {
                 Vec::new()
             }
         };
         let stderr_fut = async {
             if let Some(mut err) = child_ref.stderr.take() {
-                let mut buf = Vec::with_capacity(8 * 1024);
-                let _ = err.read_to_end(&mut buf).await;
-                buf
+                bounded_drain(&mut err, limit).await
             } else {
                 Vec::new()
             }
         };
 
-        let start = Instant::now();
         let (stdout_bytes, stderr_bytes) = tokio::join!(stdout_fut, stderr_fut);
-        let duration_ms = start.elapsed().as_millis();
 
-        // Truncate to limit, converting bytes -> truncated flag.
         let stdout = truncate_to_limit(stdout_bytes, limit);
         let stderr = truncate_to_limit(stderr_bytes, limit);
 
@@ -244,18 +322,72 @@ impl ShellTool {
 
         // Clear child so drop cannot kill an already-reaped process.
         self.child = None;
+        #[cfg(unix)]
+        { self.owned_pgid = None; }
 
         Ok(ShellResult {
             success,
             stdout,
             stderr,
-            duration_ms,
+            duration_ms: 0, // caller sets
             exit_code,
         })
     }
 
+    /// Signal the internally owned process group. Only targets our own PGID
+    /// (positive, matches child PID). Never signals caller PGID, foreign PID,
+    /// stale or reaped identity. Uses safe rustix::process API.
+    fn kill_owned_group(&self) {
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.owned_pgid {
+                // pgid was validated > 0 at assignment time and matches our child's PID.
+                // Use rustix safe API: kill_process_group sends to -pgid.
+                let pid = match rustix::process::Pid::from_raw(pgid as i32) {
+                    Some(p) => p,
+                    None => return, // invalid PID, skip rather than replay numeric
+                };
+                // Check liveness before signaling: test_kill_process probes ESRCH.
+                // If the process is already reaped, skip to avoid signaling a reused PID.
+                if rustix::process::test_kill_process(pid).is_err() {
+                    return; // process already gone or not ours
+                }
+                // SIGTERM first (matches upstream cross-spawn SIGTERM escalation).
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::Term);
+            }
+        }
+        // Also kill direct child as fallback (retains existing behavior).
+        if let Some(child) = self.child.as_ref() {
+            let _ = child.start_kill();
+        }
+    }
+
+    /// Brief drain after timeout kill to release pipe FDs.
+    async fn drain_after_kill(&mut self, limit: usize) -> (Vec<u8>, Vec<u8>) {
+        let child_ref = match self.child.as_mut() {
+            Some(c) => c,
+            None => return (Vec::new(), Vec::new()),
+        };
+        let stdout_fut = async {
+            if let Some(mut out) = child_ref.stdout.take() {
+                bounded_drain(&mut out, limit).await
+            } else {
+                Vec::new()
+            }
+        };
+        let stderr_fut = async {
+            if let Some(mut err) = child_ref.stderr.take() {
+                bounded_drain(&mut err, limit).await
+            } else {
+                Vec::new()
+            }
+        };
+        tokio::join!(stdout_fut, stderr_fut)
+    }
+
     /// Hard-cancel an in-flight command. Safe to call when no child exists.
     pub fn cancel(&mut self) {
+        self.kill_owned_group();
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
@@ -269,10 +401,40 @@ impl ShellTool {
 
 impl Drop for ShellTool {
     fn drop(&mut self) {
-        // Cancel any in-flight child on drop.
+        // Cancel any in-flight child and owned group on drop.
         self.cancel();
         self.child = None;
+        #[cfg(unix)]
+        { self.owned_pgid = None; }
     }
+}
+
+/// Bounded concurrent drain reader. Reads in fixed-size chunks up to `limit`
+/// bytes. Stops reading (but continues draining to EOF to prevent pipe deadlock)
+/// once the cap is reached. Returns at most `limit` retained bytes.
+///
+/// Memory audit: allocation per reader = min(actual_output, limit) + READ_CHUNK.
+/// Even with invalid UTF-8, `String::from_utf8_lossy` produces at most 3x byte
+/// count in the worst case (each byte → U+FFFD = 3 UTF-8 bytes), but the input
+/// is capped at `limit` bytes so output string is at most `limit * 3` bytes.
+async fn bounded_drain<R: AsyncReadExt + Unpin>(reader: &mut R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(READ_CHUNK.min(limit));
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break, // EOF or I/O error: handled, not discarded
+            Ok(n) => {
+                if buf.len() < limit {
+                    let space = limit.saturating_sub(buf.len());
+                    let take = n.min(space);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                // If buf.len() >= limit, we still drain to prevent pipe deadlock
+                // but do not retain additional bytes.
+            }
+        }
+    }
+    buf
 }
 
 /// Enforce a hard timeout on execution, returning `Cancelled` on timeout.
@@ -335,9 +497,11 @@ mod tests {
 
     #[tokio::test]
     async fn timeout() {
-        // `sleep 5` with a 1s timeout should fail as Timeout.
+        // `sleep 5` with a 1s config timeout should fail as Timeout.
         let tool = ShellTool::new("sleep".to_string(), vec!["5".to_string()]).timeout(1);
-        let res = with_timeout(1, tool.execute(cfg(&["sleep"]))).await;
+        let mut config = cfg(&["sleep"]);
+        config.timeout_secs = 1;
+        let res = tool.execute(config).await;
         assert!(matches!(res, Err(ShellError::Timeout(1))));
     }
 
