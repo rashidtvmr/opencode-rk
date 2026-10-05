@@ -236,10 +236,18 @@ fn serve_one(stream: &mut TcpStream, log: &Mutex<Vec<ObservedRequest>>, health_s
 /// the PTY transcript is byte-capped. A 25-second Python alarm bounds even a
 /// stuck CLI and its `finally` block kills/reaps the PTY session process group.
 fn run_default_cli(root: &FixtureRoot, address: &str) -> (i32, String, String) {
+    run_default_cli_with_dead_pid(root, address, None)
+}
+
+fn run_default_cli_with_dead_pid(
+    root: &FixtureRoot,
+    address: &str,
+    expected_dead_pid: Option<u32>,
+) -> (i32, String, String) {
     const DRIVER: &str = r#"
 import errno, os, pty, select, signal, sys, time
 
-binary, data_dir, home, address = sys.argv[1:]
+binary, data_dir, home, address, expected_dead_pid = sys.argv[1:]
 pid = None
 pgid = None
 master = None
