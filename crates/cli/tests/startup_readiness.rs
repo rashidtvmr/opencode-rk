@@ -248,6 +248,16 @@ fn run_default_cli_with_dead_pid(
 import errno, os, pty, select, signal, sys, time
 
 binary, data_dir, home, address, expected_dead_pid = sys.argv[1:]
+if expected_dead_pid != "-":
+    try:
+        os.kill(int(expected_dead_pid), 0)
+    except OSError as error:
+        if error.errno != errno.ESRCH:
+            sys.stderr.write("PTY_INFRA_BLOCKER: dead PID probe returned " + repr(error) + "\n")
+            raise SystemExit(90)
+    else:
+        sys.stderr.write("PTY_INFRA_BLOCKER: fixture PID was reused before CLI launch\\n")
+        raise SystemExit(90)
 pid = None
 pgid = None
 master = None
@@ -389,6 +399,7 @@ finally:
         .arg(root.data_dir())
         .arg(root.data_dir())
         .arg(address)
+        .arg(expected_dead_pid.map_or_else(|| "-".to_owned(), |pid| pid.to_string()))
         .env_clear()
         .env("PATH", PYTHON_PATH)
         .current_dir(root.data_dir())
@@ -438,6 +449,49 @@ finally:
     let transcript = String::from_utf8_lossy(&output.stdout[split + 1..]).into_owned();
     let driver_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     (code, transcript, driver_stderr)
+}
+
+fn reaped_fixture_pid() -> u32 {
+    let child = Command::new("python3")
+        .arg("-c")
+        .arg("import os; print(os.getpid())")
+        .env_clear()
+        .env("PATH", PYTHON_PATH)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("launch owned PID fixture child");
+    assert!(
+        child.status.success(),
+        "owned PID fixture child failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let pid = String::from_utf8_lossy(&child.stdout)
+        .trim()
+        .parse::<u32>()
+        .expect("owned child PID");
+    assert!(pid > 0, "owned child PID must be positive");
+    assert_fixture_pid_is_esrch(pid);
+    pid
+}
+
+fn assert_fixture_pid_is_esrch(pid: u32) {
+    let probe = Command::new("python3")
+        .arg("-c")
+        .arg("import errno, os, sys\npid = int(sys.argv[1])\ntry:\n    os.kill(pid, 0)\nexcept OSError as error:\n    sys.exit(0 if error.errno == errno.ESRCH else 2)\nsys.exit(1)")
+        .arg(pid.to_string())
+        .env_clear()
+        .env("PATH", PYTHON_PATH)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("probe owned reaped PID");
+    assert_eq!(
+        probe.status.code(),
+        Some(0),
+        "owned child PID {pid} was reused or liveness probe failed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
 }
 
 fn assert_no_token_output(transcript: &str) {
@@ -522,6 +576,7 @@ fn app017_t03_bad_descriptor_shapes_never_authorize_foreign_api_requests() {
         "schema-mismatch",
         "origin-mismatch",
         "symlink",
+        "stale-pid",
     ];
     for case in cases {
         let root = FixtureRoot::new(case);
@@ -553,6 +608,11 @@ fn app017_t03_bad_descriptor_shapes_never_authorize_foreign_api_requests() {
                 &TEST_TOKEN.repeat(32),
                 1,
             ),
+            "stale-pid" => {
+                let pid = reaped_fixture_pid();
+                root.publish(&configured_origin, pid, &TEST_TOKEN.repeat(32), 1);
+                assert_fixture_pid_is_esrch(pid);
+            }
             "symlink" => {
                 let path = root.descriptor_path();
                 fs::create_dir_all(path.parent().expect("runtime parent")).expect("runtime dir");
@@ -576,7 +636,19 @@ fn app017_t03_bad_descriptor_shapes_never_authorize_foreign_api_requests() {
             _ => unreachable!("closed fixture case list"),
         }
 
-        let (code, transcript, driver_stderr) = run_default_cli(&root, &configured.address);
+        let expected_dead_pid = if case == "stale-pid" {
+            let descriptor = fs::read(root.descriptor_path()).expect("read stale PID descriptor");
+            Some(
+                serde_json::from_slice::<serde_json::Value>(&descriptor)
+                    .expect("parse stale PID descriptor")["pid"]
+                    .as_u64()
+                    .expect("descriptor PID") as u32,
+            )
+        } else {
+            None
+        };
+        let (code, transcript, driver_stderr) =
+            run_default_cli_with_dead_pid(&root, &configured.address, expected_dead_pid);
         assert_eq!(
             code, 0,
             "invalid descriptor {case} must fail closed: {transcript}"
