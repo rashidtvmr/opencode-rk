@@ -170,4 +170,43 @@ def config(raw: dict) -> dict:
         seen.add(r["agent"])
         positive(r.get("max_parallel", c["workers"]), "route parallel cap", 48)
     c["routes"] = [{"agent": r["agent"], "max_parallel": r.get("max_parallel", c["workers"])} for r in routes]
+    if "workspaces" in raw:
+        ws = raw["workspaces"]
+        if not isinstance(ws, dict):
+            raise ValueError("workspaces must be an object")
+        root = ws.get("root")
+        if not isinstance(root, str) or not root or root.startswith("~") or "\x00" in root:
+            raise ValueError("workspaces.root must be an explicit absolute persistent path")
+        rootp = pathlib.Path(root)
+        if not rootp.is_absolute():
+            raise ValueError("workspaces.root must be an explicit absolute persistent path")
+        try:
+            resolved = rootp.resolve()
+        except OSError as exc:
+            raise ValueError("workspaces.root cannot be resolved") from exc
+        if not rootp.is_dir():
+            raise ValueError("workspaces.root must exist on persistent storage")
+        # fail closed: never under canonical/product .git or tracked source tree internals
+        repo_git = None
+        # cannot know repo here; callers must ensure outside .git; reject obvious .git paths
+        if any(part == ".git" for part in resolved.parts):
+            raise ValueError("workspaces.root must be outside .git")
+        allowed = ws.get("allowed_refs")
+        if not isinstance(allowed, list) or not allowed:
+            raise ValueError("workspaces.allowed_refs must be a nonempty list of existing allowed refs")
+        refs = []
+        for ref in allowed:
+            if not isinstance(ref, str) or not re.fullmatch(r"refs/[A-Za-z0-9][A-Za-z0-9_./-]{0,180}", ref):
+                raise ValueError("invalid allowed ref")
+            if ".." in ref or "//" in ref or ref.endswith(("/", ".lock", ".")):
+                raise ValueError("invalid allowed ref")
+            refs.append(ref)
+        refs = sorted(set(refs))
+        author_ref = ws.get("author_ref")
+        if author_ref is not None:
+            if not isinstance(author_ref, str) or author_ref not in refs:
+                raise ValueError("workspaces.author_ref must be an explicitly allowed existing ref")
+        c["workspaces"] = {"root": str(resolved), "allowed_refs": refs}
+        if author_ref is not None:
+            c["workspaces"]["author_ref"] = author_ref
     return c

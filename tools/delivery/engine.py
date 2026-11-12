@@ -64,9 +64,17 @@ def _setup(repo, state, raw):
     if oldcfg and model.digest(oldcfg) != model.digest(cfg):
         if store.jobs({"running", "finished"}) or store.meta("publication_barrier") or store.meta("stop_new_publications"):
             raise ValueError("cannot change workflow while jobs need reconciliation")
-        # Config changes invalidate live approvals, not completed delivery history.
+        # Idle config reconciliation: preserve historical candidate/base/workspace/
+        # author/changed_paths and negative report history; invalidate stale
+        # approvals/checks and requeue candidates for review on the new config.
         with store.connection(write=True) as cx:
-            cx.execute("UPDATE tasks SET state='pending',stage='implement',generation=generation+1,reviews='[]',candidate=NULL,base=NULL,updated=? WHERE state NOT IN ('accepted','cancelled','blocked')", (time.time(),))
+            cx.execute(
+                "UPDATE tasks SET generation=generation+1,updated=?,eligible_at=0,"
+                "reviews='[]',"
+                "stage=CASE WHEN candidate IS NOT NULL AND base IS NOT NULL THEN 'review' ELSE stage END,"
+                "state=CASE WHEN candidate IS NOT NULL AND base IS NOT NULL AND state NOT IN ('accepted','cancelled','blocked') THEN 'ready' ELSE state END "
+                "WHERE state NOT IN ('accepted','cancelled','blocked')",
+                (time.time(),))
             store.event(cx, "workflow.changed", {"old": model.digest(oldcfg), "new": model.digest(cfg)})
     if not store.meta("policy_base_sha"):
         store.meta("policy_base_sha", git.head(cfg["branch"]))

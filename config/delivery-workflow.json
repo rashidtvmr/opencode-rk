@@ -19,26 +19,30 @@
   },
   "routes": [
     {
-      "agent": "vyce-deepseek-v41",
-      "max_parallel": 8
+      "agent": "opencode-go-crouton-alpha-free",
+      "max_parallel": 1
     },
     {
-      "agent": "9router-river-glm-5-3-flash",
-      "max_parallel": 40
+      "agent": "opencode-go-iceman-contributor-free",
+      "max_parallel": 1
     },
     {
-      "agent": "9router-vyce-deepseek-v4.1-free-combined",
-      "max_parallel": 40
+      "agent": "xkiro-gpt-6-luna",
+      "max_parallel": 1
     },
     {
-      "agent": "9router-th-free",
-      "max_parallel": 40
-    },
-    {
-      "agent": "xkiro-mimo-v2-6-flash",
-      "max_parallel": 40
+      "agent": "tokenharbor-glm-5.3-flash",
+      "max_parallel": 1
     }
   ],
+  "workspaces": {
+    "root": "/Users/mymac/Projects/opencode-rk-recovery-lanes/workspaces",
+    "allowed_refs": [
+      "refs/heads/main-v2",
+      "refs/heads/recovery/core"
+    ],
+    "author_ref": "refs/heads/recovery/core"
+  },
   "use_recovery_capability": true,
   "guard_checks": [],
   "full_checks": [

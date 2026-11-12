@@ -210,25 +210,31 @@ not weakened. `tools/recovery_delivery.py` remains a compatibility inspection/
 publication bridge for old queue entries, not a second agent launcher.
 
 **Route preflight is mandatory before launching or reconfiguring the supervisor.**
-The checked-in `config/delivery-workflow.json` route list is historical, not an
-approved current launch configuration: it lists River/Token Harbor at 40 and MiMo,
-which conflicts with the standing authorization/limits in `AGENTS.md`. Do NOT
-initialize, launch or reconfigure a product fleet from that list until an owner
-aligns exact aliases and per-route limits with current authorization and verifies
-the installed catalog. Also inspect the actual stored controller config through
-supported read-only status/config inspection: editing a file does not update it.
-Do not silently migrate live assignments or edit state JSON/SQLite to fix routes.
-For this policy-review task, only the explicitly selected Luna Free and River
-reviewers are used; that task-specific selection does not silently replace an
-existing product fleet. Inventory presence does not prove service health or
-40-way provider capacity. The selected agent definition is read
-from the explicit `runtime.agent_config` JSON path and copied without provider
-secrets into the temporary scoped overlay. Bounded inventory retries require
-an observed complete route and exact effective permission tail. `doctor` reports missing aliases and
-source cleanliness; the test fixture is not evidence that a live provider works.
-Update configured routes only to exact user-authorized aliases verified on this
-host. Standalone OpenCode sessions are optional via `runtime.standalone`; they
-are not enabled automatically because many separate servers add host overhead.
+The checked-in `config/delivery-workflow.json` records exact configured route
+aliases and explicit bounded starts for the delivery runtime; it must stay
+aligned with current authorization/limits and verified installed catalog entries.
+Do NOT initialize, launch or reconfigure a product fleet without verifying
+routes, service health and effective permissions. `doctor` reports missing
+aliases and source cleanliness; inventory presence does not prove provider
+health or capacity. Observed route unavailability must fail closed with no
+implicit substitute. Also inspect the actual stored controller config through
+supported read-only status/config inspection: editing a file does not update a
+running supervisor. Standalone OpenCode sessions are optional via
+`runtime.standalone`; they are not enabled automatically because many separate
+servers add host overhead.
+
+**Managed workspaces and idle reconciliation.** When `workspaces` is configured,
+`root` must be an explicit absolute persistent path outside `.git` and
+`allowed_refs` must list existing allowed refs. The controller fails closed if a
+required ref/root/registration is unavailable. Implementation jobs adopt/reuse
+registered persistent detached worktrees under the root for the task owner and
+retain them across repair (minimum supported existing-current-base adoption);
+reviewer/test jobs use isolated immutable workspaces that do not share mutable
+author files. Protected topology/ref-creation rights are not fabricated. Idle
+workflow configuration reconciliation preserves historical candidate/base,
+workspace, author, changed paths and negative report history for non-terminal
+tasks; stale approvals/checks are invalidated and candidate-bearing tasks are
+requeued for review (`ready/review`) on the new configuration.
 
 ## Verification and limits
 

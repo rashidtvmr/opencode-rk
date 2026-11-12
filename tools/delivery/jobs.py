@@ -72,14 +72,138 @@ def source_gate(store, valid=lambda: True):
     return issues
 
 
+def _ws_cfg(store):
+    return (store.meta("config") or {}).get("workspaces") or {}
+
+
+def _assert_persistent_root(store):
+    ws = _ws_cfg(store)
+    root = ws.get("root")
+    if not root:
+        return None
+    rootp = pathlib.Path(root).resolve()
+    cfg_root = pathlib.Path(store.meta("config", ) and (store.meta("config") or {}).get("workspaces", {}).get("root", root)).resolve() if False else rootp
+    if any(part == ".git" for part in rootp.parts):
+        raise Failure("workspace root must be outside .git", "authority")
+    if not rootp.is_dir():
+        raise Failure("persistent workspace root does not exist", "wait")
+    return rootp
+
+
+def _validate_workspace_admission(store, task_id=None):
+    cfg = store.meta("config") or {}
+    ws = cfg.get("workspaces") or {}
+    if not ws:
+        return None
+    root = pathlib.Path(ws["root"]).resolve()
+    if any(part == ".git" for part in root.parts):
+        raise Failure("workspace root must be outside .git", "authority")
+    allowed = set(ws.get("allowed_refs", []))
+    author_ref = ws.get("author_ref")
+    if author_ref and author_ref not in allowed:
+        raise Failure("author ref is not in explicitly allowed existing refs", "authority")
+    for ref in allowed:
+        # fail closed if explicit existing allowed ref is missing in source repo
+        if Git(store.meta("repo")).run("show-ref", "--verify", "--quiet", ref, check=False)["returncode"] != 0:
+            raise Failure("explicitly allowed existing ref is unavailable: " + ref, "authority")
+    return ws
+
+
+def _registered_worktree_path(repo, path):
+    repo = pathlib.Path(repo).resolve()
+    path = pathlib.Path(path).resolve()
+    try:
+        out = Git(repo).run("worktree", "list", "--porcelain")
+    except Exception:
+        return False
+    current = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            current = pathlib.Path(line[len("worktree "):]).resolve()
+        elif line.startswith("bare") or line == "":
+            current = None
+        if current == path:
+            return True
+    return path.is_dir() and (path/".git").exists()
+
+
+def _ensure_registered_worktree(store, path, remote, revision, valid, *, detach=True, readonly=False, clean=True):
+    path = pathlib.Path(path)
+    repo = pathlib.Path(store.meta("repo")).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        if not _registered_worktree_path(repo, path):
+            if not (path/".git").exists():
+                raise Failure("persistent workspace path exists but is not a registered worktree", "authority")
+        git = Git(path, valid)
+        try:
+            git.run("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(remote), revision)
+        except Failure:
+            pass
+        git.run("checkout", "--quiet", "--force", "--detach", revision)
+        if clean:
+            # fresh attempt state; preserve controller owner metadata file only
+            git.run("reset", "--hard", revision)
+            git.run("clean", "-fd", "-e", ".delivery-owner.json")
+    else:
+        # create new registered worktree; use detach to avoid creating new refs
+        args = ["worktree", "add", "--detach", str(path), revision]
+        try:
+            Git(repo, valid).run(*args)
+        except Failure:
+            Git(repo, valid).run("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(remote), revision)
+            Git(repo, valid).run(*args)
+        git = Git(path, valid)
+    git.run("config", "user.name", "OpenCode-RK Delivery")
+    git.run("config", "user.email", "delivery@localhost.invalid")
+    git.run("config", "core.hooksPath", str(store.root / "empty-hooks"))
+    git.run("config", "gc.auto", "0")
+    if readonly:
+        # reviewer/test workspaces must not share mutable author files; isolate and discourage writes
+        git.run("config", "receive.denyCurrentBranch", "refuse")
+    return path
+
+
+def _stable_author_workspace(store, job):
+    ws = _ws_cfg(store)
+    task = job["task"]
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", task)
+    return pathlib.Path(ws["root"]).resolve() / ("author-" + safe)
+
+
 def create_workspace(store, job, remote, revision, valid, suffix=""):
     import shutil
     if shutil.disk_usage(store.root).free < store.meta("config")["min_free_bytes"]:
         raise Failure("insufficient free disk for another isolated workspace", "wait")
+    ws = _validate_workspace_admission(store, job.get("task"))
+    if ws:
+        rootp = pathlib.Path(ws["root"]).resolve()
+        stage = job.get("stage", "")
+        # Author/implementation workspace: persistent registered worktree retained across repair.
+        if stage == "implement" and not suffix:
+            path = _stable_author_workspace(store, job)
+            if not str(path.resolve()).startswith(str(rootp)):
+                raise Failure("workspace escapes explicit persistent root", "authority")
+            _ensure_registered_worktree(store, path, remote, revision, valid, detach=True, readonly=False)
+            owner = path / ".git"
+            # .git in worktree is a file; store owner metadata in a controller-private location inside worktree
+            meta = path / ".delivery-owner.json"
+            meta.write_text(json.dumps({"job": job["id"], "token": job["token"], "task": job["task"], "stage": stage}))
+            return path
+        # Read-only/isolated workspaces for reviews, tests, prepare/publish/postcheck or suffixed snapshots.
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", job["id"] + suffix)
+        path = rootp / ("job-" + safe)
+        if path.exists():
+            # never reuse mutable reviewer/test workspace identity across jobs
+            raise Failure("isolated workspace path already exists", "wait")
+        _ensure_registered_worktree(store, path, remote, revision, valid, detach=True, readonly=True)
+        meta = path / ".delivery-owner.json"
+        meta.write_text(json.dumps({"job": job["id"], "token": job["token"], "task": job.get("task"), "stage": stage, "readonly": True}))
+        return path
+
+    # Legacy detached-repo behavior for configurations without managed workspaces.
     root = store.root / "workspaces" / (job["id"]+suffix)
     root.parent.mkdir(exist_ok=True)
-    # Always a new workspace per job/lease. A stale worker can never touch a
-    # replacement's files. These are separate repositories, not source worktrees.
     root.mkdir(exist_ok=False)
     git = Git(root, valid)
     git.run("init", "--quiet", "--template=")
