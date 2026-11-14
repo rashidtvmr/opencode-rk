@@ -20,8 +20,9 @@ def git(root, *args):
 
 class ManagedWorktreeTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="managed-wt-")
-        self.root = pathlib.Path(self.temp.name)
+        self.root = pathlib.Path(os.environ.get("R8_TEST_ROOT", "/Users/mymac/Projects/.oc2-features-20261103/artifacts/parity-20261112/bootstrap-repair/r8/resume-42/managed-wt-fixture")) / __import__("uuid").uuid4().hex
+        self.root.mkdir(parents=True, exist_ok=False)
+        self.temp = None
         self.repo = self.root / "repo"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main-v2")
@@ -35,6 +36,8 @@ class ManagedWorktreeTests(unittest.TestCase):
         git(self.repo, "branch", "recovery/core", self.base)
         self.persistent = self.root / "persistent-worktrees"
         self.persistent.mkdir()
+        self.evidence_root = self.root / "evidence-root"; self.evidence_root.mkdir()
+        self.build_root = self.root / "build-root"; self.build_root.mkdir()
         checks = [{"id": "suite", "argv": [sys.executable, "check.py"], "required_output": ["CHECKED"]}]
         self.cfg = {
             "branch": "main-v2", "workers": 4, "lease_seconds": 10, "stage_timeout": 30,
@@ -45,19 +48,34 @@ class ManagedWorktreeTests(unittest.TestCase):
                 "root": str(self.persistent),
                 "allowed_refs": ["refs/heads/main-v2", "refs/heads/recovery/core"],
                 "author_ref": "refs/heads/recovery/core",
+                "feature_refs": ["refs/heads/recovery/core"],
+                "evidence_root": str(self.evidence_root), "build_root": str(self.build_root),
             },
         }
         self.store = engine.setup(self.repo, self.root / "state", self.cfg)
 
     def tearDown(self):
-        self.temp.cleanup()
+        return
 
     def task(self, tid="A"):
         return {"id": tid, "goal": "Implement observable behavior " + tid,
                 "source": "managed worktree fixture",
                 "paths": ["features/" + tid + ".txt"], "dependencies": [],
                 "checks": [{"id": "feature", "argv": [sys.executable, "-c", "print('1 assertion passed')"],
-                            "required_output": ["1 assertion passed"]}]}
+                             "required_output": ["1 assertion passed"]}]}
+
+    def test_retained_package_authorization_is_exact_and_bounded(self):
+        scoped = {"task_id": "RET", "paths": ["tools/delivery/jobs.py"], "workspace": str(self.repo), "common_git_dir": str(self.repo / ".git"), "base": self.base, "source_head": self.base, "feature_ref": "refs/heads/recovery/core", "files": {"tools/delivery/jobs.py": "0" * 64}}
+        cfg = dict(self.cfg, retained_package_authorization=scoped)
+        parsed = model.config(cfg)
+        self.assertEqual(parsed["retained_package_authorization"], scoped)
+        allowed = dict(self.task("RET"), paths=["tools/delivery/jobs.py"],
+                       retained_package={"workspace": str(self.repo), "base": self.base,
+                                         "source_head": self.base, "files": {"tools/delivery/jobs.py": "0" * 64},
+                                         "feature_ref": "refs/heads/recovery/core"})
+        with self.assertRaises(ValueError):
+            model.task(dict(allowed, retained_package={"workspace": "/tmp", "base": self.base,
+                                                      "source_head": self.base, "files": {"x": "bad"}}))
 
     def job(self, tid="A", stage="implement"):
         self.store.admit([self.task(tid)], self.store.meta("config"))

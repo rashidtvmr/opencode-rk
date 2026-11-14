@@ -130,9 +130,13 @@ def consume(store):
         if task["state"] == "cancelled":
             values = {"state": "cancelled", "report": "result ignored after cancellation"}
         elif kind in {"candidate", "prepared"}:
-            values = {"state": "ready", "stage": "review", "base": result["base"], "candidate": result["candidate"],
-                      "workspace": result["workspace"], "reviews": "[]", "changed_paths": json.dumps(result["changed_paths"]),
-                      "author": result.get("author", task["author"]), "eligible_at": 0}
+            required = ("base", "candidate", "workspace", "changed_paths")
+            if any(key not in result for key in required):
+                values = {"state": "blocked", "report": "malformed candidate result: missing " + ",".join(k for k in required if k not in result), "reviews": "[]"}
+            else:
+                values = {"state": "ready", "stage": "review", "base": result["base"], "candidate": result["candidate"],
+                          "workspace": result["workspace"], "reviews": "[]", "changed_paths": json.dumps(result["changed_paths"]),
+                          "author": result.get("author", task["author"]), "eligible_at": 0}
         elif kind == "review":
             if result.get("candidate") != task["candidate"] or result.get("reviewer") == task["author"]:
                 values = {"state": "blocked", "report": "review identity/candidate mismatch"}

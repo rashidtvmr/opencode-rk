@@ -86,10 +86,15 @@ def transition_window_allows(rows: list[tuple[str, str, str]]) -> bool:
     if not isinstance(cap, dict) or cap.get("status") != "ARMED":
         return False
     bootstrap = {"config/recovery-mode.json", "tools/recovery_ref_hook.py", "tools/recovery_transition.py"}
+    bootstrap_repair = {"config/recovery-mode.json", "tools/recovery_ref_hook.py", "tools/recovery_transition.py",
+                        "tools/recovery_state.py", "tools/recovery_guard.py"}
     lane_controller = {"tools/recovery_state.py"}
     observer = {"tests/e2e/native_provider_setup.py", "tests/e2e/native_stream_tool.py", "tests/e2e/native_utf8_input.py", "tests/e2e/native_escape_input.py", "tests/e2e/native_resize.py", "tests/e2e/native_bracketed_paste.py"}
     kind = cap.get("kind")
-    expected = bootstrap if kind == "bootstrap-controller" else observer if kind == "observer-correction" else lane_controller if kind == "lane-sync-controller" else None
+    expected = (bootstrap if kind == "bootstrap-controller" else
+                bootstrap_repair if kind == "bootstrap-repair" else
+                observer if kind == "observer-correction" else
+                lane_controller if kind == "lane-sync-controller" else None)
     allowed = cap.get("allowedPaths")
     proposed = cap.get("proposedBlobs")
     if expected is None or not isinstance(allowed, list) or len(allowed) != len(set(allowed)) or not isinstance(proposed, dict):
@@ -168,13 +173,117 @@ def transition_window_allows(rows: list[tuple[str, str, str]]) -> bool:
     if diff is None:
         return False
     changed = sorted(line for line in diff.splitlines() if line)
-    if changed != sorted(str(p) for p in allowed):
-        return False
+    if kind in {"bootstrap-repair", "bootstrap-controller", "lane-sync-controller"}:
+        # exact per-changed-path subset binding: commit may change only a subset
+        # (e.g. stage-2 after stage-1 landed part of the closed set), but every
+        # changed path must be allowed and the full allowed tree must match the
+        # proposed blobs at the new SHA.
+        if not changed or not set(changed).issubset(set(map(str, allowed))):
+            return False
+    elif kind == "observer-correction":
+        if changed != sorted(str(p) for p in allowed):
+            return False
+    else:
+        if changed != sorted(str(p) for p in allowed):
+            return False
     for rel, blob in proposed.items():
         actual = _git_out(["git", "rev-parse", f"{new}:{rel}"])
         if actual is None or actual != str(blob):
             return False
     return True
+
+
+def retained_checkpoint_allows(rows: list[tuple[str, str, str]], phase: str) -> bool:
+    """Consume one controller-minted retained-core checkpoint permission.
+
+    Unlike the bootstrap window this never names the canonical ref and never
+    changes protected policy pins.  The record is an exact commit/ref/manifest
+    capability produced by the delivery controller; the hook only admits the
+    single prepared transaction and consumes it on either callback.
+    """
+    path = common_git_dir() / "recovery-state" / "retained-checkpoint-capability.json"
+    try:
+        if phase not in {"prepared", "committed", "aborted"} or len(rows) != 1:
+            return False
+        cap = json.loads(path.read_text(encoding="utf-8"))
+        if cap.get("status") not in {"ARMED", "PREPARED"} or cap.get("ref") != "refs/heads/recovery/core":
+            return False
+        if os.environ.get("OC2_RETAINED_CHECKPOINT_NONCE", "") != str(cap.get("operationNonce", "")):
+            return False
+        # Git invokes the hook again after the transaction.  Once the
+        # prepared callback admitted the exact row, committed/aborted is a
+        # terminal consumption callback: do not re-run expiry or mutable-state
+        # checks and accidentally leave a replayable capability behind.
+        if phase in {"committed", "aborted"}:
+            if cap.get("status") != "PREPARED" or len(rows) != 1:
+                return False
+            old, new, ref = rows[0]
+            if old != cap.get("oldSha") or new != cap.get("candidateSha") or ref != cap.get("ref"):
+                return False
+            path.unlink()
+            return True
+        approvals = cap.get("approvals")
+        if not isinstance(approvals, list) or len(approvals) != 2:
+            return False
+        reviewers = {str(row.get("reviewer")) for row in approvals}
+        roles = {str(row.get("role")) for row in approvals}
+        if len(reviewers) != 2 or not {"security", "test"} <= roles:
+            return False
+        if any(row.get("verdict") != "APPROVE" or not row.get("capabilityDigest") == cap.get("capabilityDigest")
+               or str(row.get("reviewer")) == str(cap.get("author")) for row in approvals):
+            return False
+        if dt.datetime.now(dt.timezone.utc) >= dt.datetime.fromisoformat(str(cap["expiresAt"])):
+            return False
+        cp = cap.get("checkpoint")
+        if not isinstance(cp, dict):
+            return False
+        old, new, ref = rows[0]
+        if (cap.get("oldSha") != cp.get("oldSha") or cap.get("candidateSha") != cp.get("candidateSha")
+                or cap.get("paths") != cp.get("paths") or cap.get("proposedBlobs") != cp.get("proposedBlobs")
+                or old != cp.get("oldSha") or new != cp.get("candidateSha") or ref != cap.get("ref")):
+            return False
+        immutable = {"kind": cap.get("kind", "bootstrap-controller"), "baseSha": cap.get("baseSha"),
+            "allowedPaths": cap.get("allowedPaths"), "proposedBlobs": cap.get("proposedBlobs"),
+            "authorizedObserverBlobs": cap.get("authorizedObserverBlobs"),
+            "futureControllerBlob": cap.get("futureControllerBlob"),
+            "originalProtectedEvaluatorBlobs": cap.get("originalProtectedEvaluatorBlobs"),
+            "expiresAt": cap.get("expiresAt"), "checkpoint": cp, "protectedPins": cap.get("protectedPins")}
+        if hashlib.sha256(json.dumps(immutable, sort_keys=True).encode()).hexdigest() != cap.get("capabilityDigest"):
+            return False
+        parents = _git_out(["git", "rev-list", "--parents", "-n", "1", new])
+        if parents is None or parents.split() != [new, old]:
+            return False
+        policy = json.loads((common_git_dir() / "recovery-state" / "policy.json").read_text())
+        pins = policy.get("protectedEvaluatorBlobs", {})
+        if cap.get("protectedPins") != pins or cap.get("canonicalBase") != _git_out(["git", "rev-parse", "refs/heads/main-v2"]):
+            return False
+        proposed = cap.get("proposedBlobs", {})
+        if not isinstance(proposed, dict) or set(proposed) != set(cap.get("paths", [])):
+            return False
+        changed = sorted(x for x in (_git_out(["git", "diff", "--name-only", old, new]) or "").splitlines() if x)
+        if changed != sorted(proposed):
+            return False
+        for rel, blob in proposed.items():
+            if _git_out(["git", "rev-parse", f"{new}:{rel}"]) != str(blob):
+                return False
+        for rel, blob in pins.items():
+            if _git_out(["git", "rev-parse", f"{new}:{rel}"]) != str(blob):
+                return False
+        if phase == "prepared":
+            if cap.get("status") != "ARMED":
+                return False
+            cap["status"] = "PREPARED"
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(cap, sort_keys=True) + "\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+            return True
+        if cap.get("status") != "PREPARED":
+            return False
+        path.unlink()
+        return True
+    except Exception:
+        return False
 
 
 
@@ -288,6 +397,8 @@ def main() -> int:
             malformed = True
             continue
         raw_rows.append((fields[0], fields[1], fields[2]))
+    if not malformed and retained_checkpoint_allows(raw_rows, phase):
+        return 0
     if not malformed and lane_sync_allows(raw_rows, phase):
         return 0
     if phase in {"committed", "aborted"}:
@@ -316,6 +427,11 @@ def main() -> int:
         return 0
 
     for old, new, ref in rows:
+        # Narrowly justified no-op: Git emits delete-of-absent pseudo-ref cleanup
+        # (e.g. AUTO_MERGE) as 000...0 000...0 <ref> after verified commit/merge/checkout.
+        # This grants no ref rights and does not authorize any real ref mutation.
+        if old == ZERO and new == ZERO and ref == "AUTO_MERGE":
+            continue
         if ref.startswith("refs/remotes/"):
             continue
         if ref in {

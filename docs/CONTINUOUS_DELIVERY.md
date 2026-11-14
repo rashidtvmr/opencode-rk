@@ -17,14 +17,21 @@ worker lease. Ordinary work is admitted from an owner-controlled task manifest.
 registered Git feature worktree on persistent disk outside `.git`/temp/RAM storage
 across author repairs, deliver mergeable revisions and send conflict/
 test failures back to its owner. Main must not reconstruct fragment-only handoffs.
-The current implementation below still uses per-job repositories; it does not yet
-provide that persistent lifecycle. `runtime.py:prompt_for` denies worker commits,
-so the controller must checkpoint exact worker changes, not manually rewrite them.
-Do not promise worker branch/commit rights unless explicitly provisioned. See
-`AGENT_STRATEGY_V2.md` section 2 for the complete-feature contract and pilot.
-Do not launch implementation jobs using its detached-clone fallback under the
-new worktree contract. Provisioning/admission must first verify worktree identity,
-ownership and durable backing. This is not permission to bypass protected topology.
+`tools/delivery/jobs.py` now provisions registered persistent author worktrees
+when `config/delivery-workflow.json` supplies `workspaces` (root, explicit allowed
+refs, and enumerated `feature_refs` where applicable), enforcing exact
+`git worktree list --porcelain` registration/common-repo identity, physical root
+exclusion from canonical/common Git/temp/cache/RAM, task/owner/lease fencing,
+dirty-byte preservation (no unconditional checkout/reset/clean on retained author
+state), and fail-closed admission for missing/unauthorized refs or topology.
+Review/prepare/test/postcheck workspaces are isolated registered worktrees using
+shared Git object storage (not per-job independent `git init` repositories);
+prepare/checkpoint paths must not depend on fetching from the author workspace as
+a self-remote when the commit already exists in shared storage.
+New implementation dispatch fails closed without managed durable workspace config.
+Protected topology activation (feature branch creation/policy sync, guard/hook
+transition, live ref provisioning) remains a separately reviewed/authorized step;
+proposed refs/slots are not live capability until activated.
 
 ```
 admit task -> independent implementation workspace -> independent review
