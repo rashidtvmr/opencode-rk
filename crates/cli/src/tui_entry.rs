@@ -18,7 +18,7 @@
 use crate::daemon_client;
 #[cfg(feature = "native")]
 #[path = "native_input_decoder.rs"]
-mod native_input_decoder;
+pub(crate) mod native_input_decoder;
 #[cfg(feature = "native")]
 #[path = "native_setup.rs"]
 mod native_setup;
@@ -312,6 +312,33 @@ const fn native_composer_keymap(keymap: SubmitKeymap) -> crate::native_composer:
     }
 }
 
+/// CP-28: the boolean form of the keymap check, retained for the resolver
+/// tests. The live arms use [`cp28_event_action`] instead so a remapped chord,
+/// not just a disablement, changes their behavior. A `false`/`"none"` binding
+/// still means no component may synthesize the action as a fallback.
+#[cfg(all(test, feature = "native"))]
+fn cp28_action_enabled(
+    defaults: &crate::native_composer::KeymapDefaults,
+    action: crate::native_composer::KeymapAction,
+) -> bool {
+    defaults.binding(action) != Some(crate::native_composer::Binding::Disabled)
+}
+
+/// CP-28: the single live-arm decision. Map the physical event to its
+/// canonical chord, then ask the ONE startup keymap what that chord means.
+/// An arm fires only when its own configured chord dispatches to its action:
+/// disabling a command makes dispatch return `None` (no component fallback),
+/// and remapping a command moves the behavior to the new chord because the
+/// old hard-coded byte is never consulted here.
+#[cfg(feature = "native")]
+fn cp28_event_action(
+    event: &native_input_decoder::InputEvent,
+    defaults: &crate::native_composer::KeymapDefaults,
+) -> Option<crate::native_composer::KeymapAction> {
+    let chord = crate::native_ui_preferences::event_canonical_chord(event)?;
+    defaults.dispatch(&chord)
+}
+
 #[cfg(feature = "native")]
 fn normalize_modified_return(
     event: native_input_decoder::InputEvent,
@@ -397,6 +424,251 @@ mod tab23_leader_followup_tests {
         );
         assert_eq!(leader_followup_pane_event(&InputEvent::ArrowUp), None);
         assert_eq!(leader_followup_pane_event(&InputEvent::Byte(b'x')), None);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod cp28_keymap_defaults_tests {
+    use super::cp28_action_enabled;
+    use super::cp28_event_action;
+    use crate::native_composer::{Binding, KeymapAction, KeymapDefaults};
+    use super::native_input_decoder::InputEvent;
+    use crate::native_ui_preferences::{keymap_defaults_for_submit, keymap_defaults_from_keybinds};
+    use serde_json::Value;
+
+    fn from_json(value: Value) -> KeymapDefaults {
+        keymap_defaults_from_keybinds(Some(&value))
+    }
+
+    fn disabled(key: &str) -> KeymapDefaults {
+        let mut map = serde_json::Map::new();
+        map.insert(key.to_owned(), Value::Bool(false));
+        from_json(Value::Object(map))
+    }
+
+    /// CP-28 observable: the live Enter arm consults `input.submit`. With no
+    /// config all four arms are enabled (frozen defaults); with
+    /// `input_submit:false` only submit is disabled, no component fallback.
+    #[test]
+    fn tab_28_keybind_enter_submit_respects_input_submit_override() {
+        let defaults = keymap_defaults_from_keybinds(None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("return"), Some(KeymapAction::InputSubmit));
+
+        let defaults = disabled("input_submit");
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+        assert_eq!(defaults.binding(KeymapAction::InputSubmit), Some(Binding::Disabled));
+        // No component fallback: no chord dispatches to submit any more.
+        assert_eq!(defaults.dispatch("return"), None);
+        for chord in ["return", "ctrl+j", "shift+return", "<leader>return"] {
+            assert_ne!(
+                defaults.dispatch(chord),
+                Some(KeymapAction::InputSubmit),
+                "{chord} must not synthesize submit once disabled"
+            );
+        }
+        // The other live arms stay enabled.
+        assert!(cp28_action_enabled(&defaults, KeymapAction::Complete));
+        assert!(cp28_action_enabled(&defaults, KeymapAction::CycleAgent));
+        assert!(cp28_action_enabled(&defaults, KeymapAction::Clear));
+    }
+
+    /// CP-28: the live Tab completion arm consults `input.complete` from the
+    /// same keymap; disabling it removes the Tab binding without touching the
+    /// submit or agent-cycle bindings.
+    #[test]
+    fn tab_28_keybind_tab_complete_respects_input_complete_override() {
+        let defaults = keymap_defaults_from_keybinds(None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::Complete));
+        assert_eq!(defaults.dispatch("tab"), Some(KeymapAction::Complete));
+
+        let defaults = disabled("input_complete");
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::Complete));
+        assert_eq!(defaults.dispatch("tab"), None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+    }
+
+    /// CP-28: the live shift+tab agent-cycle arm consults `agent.cycle`.
+    #[test]
+    fn tab_28_keybind_shift_tab_cycle_respects_agent_cycle_override() {
+        let defaults = keymap_defaults_from_keybinds(None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::CycleAgent));
+        assert_eq!(defaults.dispatch("shift+tab"), Some(KeymapAction::CycleAgent));
+
+        let defaults = disabled("agent_cycle");
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::CycleAgent));
+        assert_eq!(defaults.dispatch("shift+tab"), None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+    }
+
+    /// CP-28: the live Ctrl+C arm consults `input.clear`.
+    #[test]
+    fn tab_28_keybind_ctrl_c_clear_respects_input_clear_override() {
+        let defaults = keymap_defaults_from_keybinds(None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::Clear));
+        assert_eq!(defaults.dispatch("ctrl+c"), Some(KeymapAction::Clear));
+
+        let defaults = disabled("input_clear");
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::Clear));
+        assert_eq!(defaults.dispatch("ctrl+c"), None);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+    }
+
+    /// CP-28: the keymap consulted by the live arms is the one built from the
+    /// loaded preferences, so a config override reaches the real decision.
+    #[test]
+    fn tab_28_keybind_preferences_reach_the_live_arm_decision() {
+        let overrides = serde_json::json!({"input_submit": false, "agent_cycle": false});
+        let defaults = from_json(overrides);
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::CycleAgent));
+        assert!(cp28_action_enabled(&defaults, KeymapAction::Complete));
+        assert!(cp28_action_enabled(&defaults, KeymapAction::Clear));
+    }
+
+    /// CP-28: object-form overrides reach the same live-arm decision as
+    /// scalar ones. Modifier booleans are honored (both the native `key` and
+    /// the pinned `name` KeyStroke spelling), `super` drops the binding so the
+    /// live arm is gated off, and a value outside the schema keeps the default
+    /// arm enabled.
+    #[test]
+    fn tab_28_keybind_object_override_reaches_live_arm() {
+        let ctrl_j = serde_json::json!({ "input_submit": { "name": "j", "ctrl": true } });
+        let defaults = from_json(ctrl_j);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("ctrl+j"), Some(KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("return"), None, "default chord replaced");
+
+        let key_spelling = serde_json::json!({ "input_submit": { "key": "j", "ctrl": true } });
+        let defaults = from_json(key_spelling);
+        assert_eq!(defaults.dispatch("ctrl+j"), Some(KeymapAction::InputSubmit));
+
+        // An unrepresentable `super` stroke is a recognized override that
+        // disables the command: the live submit arm is gated off with no
+        // component fallback.
+        let super_j = serde_json::json!({ "input_submit": { "name": "j", "super": true } });
+        let defaults = from_json(super_j);
+        assert!(!cp28_action_enabled(&defaults, KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("j"), None);
+
+        // A value outside BindingValueSchema keeps the upstream default, so
+        // the live arm stays enabled.
+        let invalid = serde_json::json!({ "agent_cycle": 7 });
+        let defaults = from_json(invalid);
+        assert!(cp28_action_enabled(&defaults, KeymapAction::CycleAgent));
+        assert_eq!(defaults.dispatch("shift+tab"), Some(KeymapAction::CycleAgent));
+    }
+
+    /// CP-28 repair: the physical event->chord vocabulary is canonical and
+    /// bounded. Every C0 control is a `ctrl+<letter>` chord, so a remap to a
+    /// non-default letter actually reaches the live arm.
+    #[test]
+    fn tab_28_keybind_event_chords_are_canonical() {
+        use crate::native_ui_preferences::event_canonical_chord;
+        assert_eq!(event_canonical_chord(&InputEvent::Byte(13)).as_deref(), Some("return"));
+        assert_eq!(event_canonical_chord(&InputEvent::Byte(10)).as_deref(), Some("ctrl+j"));
+        assert_eq!(event_canonical_chord(&InputEvent::Byte(9)).as_deref(), Some("tab"));
+        assert_eq!(event_canonical_chord(&InputEvent::Byte(3)).as_deref(), Some("ctrl+c"));
+        assert_eq!(event_canonical_chord(&InputEvent::Byte(5)).as_deref(), Some("ctrl+e"));
+        assert_eq!(event_canonical_chord(&InputEvent::AgentCycle).as_deref(), Some("shift+tab"));
+        assert_eq!(event_canonical_chord(&InputEvent::ShiftEnter).as_deref(), Some("shift+return"));
+        assert_eq!(event_canonical_chord(&InputEvent::CtrlJ).as_deref(), Some("ctrl+j"));
+        assert_eq!(event_canonical_chord(&InputEvent::AltEnter).as_deref(), Some("alt+return"));
+        assert_eq!(event_canonical_chord(&InputEvent::Escape).as_deref(), None);
+    }
+
+    /// CP-28 repair: a remapped submit chord changes the LIVE arm decision,
+    /// not just the resolver's chord table. Enter no longer submits, Ctrl+J
+    /// does. This is the same `cp28_event_action` the live Enter arm calls,
+    /// so it proves the arm no longer relies on `decide_byte`'s hard-coded key.
+    #[test]
+    fn tab_28_keybind_remapped_submit_chord_changes_live_arm() {
+        let base = keymap_defaults_from_keybinds(None);
+        assert_eq!(cp28_event_action(&InputEvent::Byte(13), &base), Some(KeymapAction::InputSubmit));
+        assert_ne!(cp28_event_action(&InputEvent::Byte(10), &base), Some(KeymapAction::InputSubmit));
+
+        let remapped = from_json(serde_json::json!({ "input_submit": "ctrl+j" }));
+        assert_ne!(
+            cp28_event_action(&InputEvent::Byte(13), &remapped),
+            Some(KeymapAction::InputSubmit),
+            "Enter must not submit once input_submit is remapped"
+        );
+        assert_eq!(
+            cp28_event_action(&InputEvent::Byte(10), &remapped),
+            Some(KeymapAction::InputSubmit),
+            "the configured Ctrl+J chord now drives the live submit arm"
+        );
+
+        let object = from_json(serde_json::json!({ "input_submit": { "key": "j", "ctrl": true } }));
+        assert_eq!(cp28_event_action(&InputEvent::Byte(10), &object), Some(KeymapAction::InputSubmit));
+        assert_ne!(cp28_event_action(&InputEvent::Byte(13), &object), Some(KeymapAction::InputSubmit));
+    }
+
+    /// CP-28 repair: disabling each command makes every physical event map to
+    /// nothing at the live arm, so no component can synthesize a fallback.
+    #[test]
+    fn tab_28_keybind_disabled_chords_have_no_live_arm_fallback() {
+        let defaults = from_json(serde_json::json!({
+            "input_submit": false,
+            "input_complete": false,
+            "agent_cycle": false,
+            "input_clear": false
+        }));
+        for event in [
+            InputEvent::Byte(13),
+            InputEvent::Byte(10),
+            InputEvent::Byte(9),
+            InputEvent::Byte(3),
+            InputEvent::AgentCycle,
+            InputEvent::ShiftEnter,
+            InputEvent::CtrlJ,
+            InputEvent::AltEnter,
+        ] {
+            assert_ne!(cp28_event_action(&event, &defaults), Some(KeymapAction::InputSubmit));
+            assert_ne!(cp28_event_action(&event, &defaults), Some(KeymapAction::Complete));
+            assert_ne!(cp28_event_action(&event, &defaults), Some(KeymapAction::CycleAgent));
+            assert_ne!(cp28_event_action(&event, &defaults), Some(KeymapAction::Clear));
+        }
+    }
+
+    /// CP-28 repair: Complete / CycleAgent / Clear remaps move each live arm
+    /// to the configured chord and away from its old hard-coded byte.
+    #[test]
+    fn tab_28_keybind_remapped_action_chords_change_live_arms() {
+        let complete = from_json(serde_json::json!({ "input_complete": "ctrl+e" }));
+        assert_eq!(cp28_event_action(&InputEvent::Byte(5), &complete), Some(KeymapAction::Complete));
+        assert_ne!(cp28_event_action(&InputEvent::Byte(9), &complete), Some(KeymapAction::Complete));
+
+        let cycle = from_json(serde_json::json!({ "agent_cycle": "ctrl+g" }));
+        assert_eq!(cp28_event_action(&InputEvent::Byte(7), &cycle), Some(KeymapAction::CycleAgent));
+        assert_ne!(cp28_event_action(&InputEvent::AgentCycle, &cycle), Some(KeymapAction::CycleAgent));
+
+        let clear = from_json(serde_json::json!({ "input_clear": "ctrl+d" }));
+        assert_eq!(cp28_event_action(&InputEvent::Byte(4), &clear), Some(KeymapAction::Clear));
+        assert_ne!(cp28_event_action(&InputEvent::Byte(3), &clear), Some(KeymapAction::Clear));
+    }
+
+    /// CP-28 repair: the legacy submit flag/env is folded into the ONE startup
+    /// keymap as initial chords (no parallel keymap), and an explicit keybind
+    /// still wins over it.
+    #[test]
+    fn tab_28_keybind_legacy_ctrl_j_submit_folded_into_live_keymap() {
+        let legacy = keymap_defaults_for_submit(None, true);
+        assert_eq!(cp28_event_action(&InputEvent::Byte(10), &legacy), Some(KeymapAction::InputSubmit));
+        assert_eq!(cp28_event_action(&InputEvent::Byte(13), &legacy), Some(KeymapAction::Newline));
+
+        let defaults = keymap_defaults_from_keybinds(None);
+        assert_eq!(cp28_event_action(&InputEvent::Byte(13), &defaults), Some(KeymapAction::InputSubmit));
+
+        let overridden = keymap_defaults_for_submit(
+            Some(&serde_json::json!({ "input_submit": false })),
+            true,
+        );
+        assert_ne!(
+            cp28_event_action(&InputEvent::Byte(10), &overridden),
+            Some(KeymapAction::InputSubmit),
+            "an explicit keybind override wins over the legacy folded chord"
+        );
     }
 }
 
@@ -10715,6 +10987,18 @@ fn native_loop(
         .iter()
         .map(|(binding, name)| (binding.as_str(), name.as_str()))
         .collect();
+    // CP-28: build ONE composer keymap from the same merged `keybinds` object
+    // (with the legacy submit flag/env folded in as the initial chords) and
+    // consult its chord dispatch, never hard-coded bytes, at the live Enter /
+    // Tab / shift+tab / Ctrl+C arms below. With no config these are exactly
+    // the frozen upstream defaults, so existing behavior is unchanged; a
+    // command configured to `false` (e.g.
+    // `{"keybinds":{"input_submit":false}}`) dispatches to nothing and has no
+    // component fallback, and a remapped chord moves the behavior to that key.
+    let keymap_defaults = crate::native_ui_preferences::keymap_defaults_for_submit(
+        preferences.keybinds.as_ref(),
+        matches!(keymap, SubmitKeymap::CtrlJ),
+    );
     // SIDE-12: the getting-started box shows only while the connection list
     // is known AND no provider is connected (`footer.tsx:18-23`). The bounded
     // native credential store (`auth.json`, the document the daemon's
@@ -13994,7 +14278,11 @@ fn native_loop(
         // selected main agent (`local.agent.move(1)`, `app.tsx:974`). Like the
         // tab chords it only fires while the composer owns focus; dialogs and
         // pages keep their own key handling.
-        if matches!(&event, native_input_decoder::InputEvent::AgentCycle)
+        // CP-28: the live keymap decides what `shift+tab` means. A remapped
+        // `agent.cycle` chord fires here and the old byte no longer does; a
+        // disablement dispatches to nothing, with no component fallback.
+        if cp28_event_action(&event, &keymap_defaults)
+            == Some(crate::native_composer::KeymapAction::CycleAgent)
             && matches!(dialog, native_setup::Dialog::None)
             && !page_open
             && !help_open
@@ -14348,6 +14636,14 @@ fn native_loop(
             && matches!(dialog, native_setup::Dialog::None)
             && import_dialog.as_ref().is_none_or(|import| !import.is_open())
             && view.composer_region(&draft).and_then(|anchor| completion.panel_at(&draft, draft_cursor, anchor)).is_some()
+            // CP-28: the physical Tab chord is consulted from the live keymap,
+            // not a hard-coded byte. When it no longer dispatches to
+            // `input.complete` (disabled or remapped) the panel keeps its
+            // separate arrow/Enter/Escape duties but the Tab falls through
+            // inertly, with no component fallback.
+            && !(crate::native_ui_preferences::event_canonical_chord(&event).as_deref() == Some("tab")
+                && cp28_event_action(&event, &keymap_defaults)
+                    != Some(crate::native_composer::KeymapAction::Complete))
         {
             match &event {
                 native_input_decoder::InputEvent::ArrowUp => { completion.navigate_at(&draft, draft_cursor, false); needs_paint = true; continue; }
@@ -17349,8 +17645,32 @@ fn native_loop(
                 _ => {}
             }
         }
+        // CP-28: the live keymap is the single source of truth for `clear`:
+        // any chord configured to `input.clear` fires here, not only the
+        // physical Ctrl+C byte. A disablement dispatches to nothing and is
+        // consumed inertly with no component fallback; Ctrl+D keeps its own
+        // exit priority below.
+        if cp28_event_action(
+            &native_input_decoder::InputEvent::Byte(byte),
+            &keymap_defaults,
+        ) == Some(crate::native_composer::KeymapAction::Clear)
+        {
+            break;
+        }
         match byte {
-            3 | 4 => break,
+            // CP-28: the live keymap decides what the Ctrl+C chord means. A
+            // configured disablement dispatches to nothing and is consumed
+            // inertly with no component fallback; Ctrl+D keeps exit priority.
+            3 => {
+                if cp28_event_action(
+                    &native_input_decoder::InputEvent::Byte(byte),
+                    &keymap_defaults,
+                ) == Some(crate::native_composer::KeymapAction::Clear)
+                {
+                    break;
+                }
+            }
+            4 => break,
             27 if help_open => {
                 // Close Help only: draft/dialog/model/session are unchanged.
                 help_open = false;
@@ -17665,7 +17985,10 @@ fn native_loop(
                 if palette_route.is_none()
                     && !page_open
                     && matches!(dialog, native_setup::Dialog::None)
-                    && matches!(crate::native_composer::decide_byte(byte, native_composer_keymap(keymap)), Some(crate::native_composer::KeyAction::Newline)) =>
+                    && cp28_event_action(
+                        &native_input_decoder::InputEvent::Byte(byte),
+                        &keymap_defaults,
+                    ) == Some(crate::native_composer::KeymapAction::Newline) =>
             {
                 utf8.reset();
                 if draft.len() < MAX_NATIVE_DRAFT_BYTES {
@@ -17683,7 +18006,15 @@ fn native_loop(
                 }
             }
             b'\r' | b'\n'
-                if matches!(crate::native_composer::decide_byte(byte, native_composer_keymap(keymap)), Some(crate::native_composer::KeyAction::Submit)) => {
+                // CP-28: submit fires only when this chord dispatches to the
+                // live `input.submit` action. A disablement makes the arm
+                // unreachable (no component fallback) and a remap moves the
+                // behavior to the configured chord, e.g. `input_submit:
+                // "ctrl+j"`, without a hard-coded Enter byte.
+                if cp28_event_action(
+                    &native_input_decoder::InputEvent::Byte(byte),
+                    &keymap_defaults,
+                ) == Some(crate::native_composer::KeymapAction::InputSubmit) => {
                 let Some(_submit_permit) = submit_gate.enter() else { continue };
                 crate::native_debug::event(
                     "input.enter",

@@ -4,6 +4,7 @@
 //! Paths are supplied by the caller so this module never guesses a home/config
 //! directory or reads a user's files as a side effect of construction.
 
+use crate::native_composer::{Binding, KeymapAction, KeymapDefaults};
 use rustix::{fs as rfs, process::getuid};
 use serde_json::{Map, Value};
 use std::{
@@ -968,6 +969,260 @@ impl UiPreferences {
         !value.is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
     }
 
+    /// CP-28: build the single live composer keymap from the merged TUI config's
+    /// raw `keybinds` object (`config/index.tsx:78`,
+    /// `packages/tui/src/config/keybind.ts`). This is the one `KeymapDefaults`
+    /// the native loop consults at its Enter / Tab / shift+tab / Ctrl+C arms;
+    /// a command configured to `false`/`"none"` becomes [`Binding::Disabled`],
+    /// so no component may synthesize the action as a fallback.
+    #[must_use]
+    pub fn keymap_defaults(&self) -> KeymapDefaults {
+        keymap_defaults_from_keybinds(self.keybinds.as_ref())
+    }
+
+}
+
+/// CP-28: resolve the raw TUI `keybinds` object into the composer
+/// [`KeymapDefaults`] actually consulted by the live loop. Upstream defaults
+/// are kept for every command the config does not override; an override of
+/// `false`, `"none"`, or an empty array disables that command with no component
+/// fallback, and a string/array/KeyStroke override sets its chord(s).
+/// Unknown command keys are ignorable here (upstream `keybind.ts` throws on
+/// them) so a newer config cannot disable the native client.
+pub(crate) fn keymap_defaults_from_keybinds(overrides: Option<&Value>) -> KeymapDefaults {
+    let mut defaults = KeymapDefaults::upstream();
+    apply_keybinds(&mut defaults, overrides);
+    defaults
+}
+
+/// CP-28: build the ONE keymap the live composer arms consult. The legacy
+/// `--submit-keymap` / `OPENCODE_RK_TUI_SUBMIT_KEY` choice contributes only
+/// the initial Enter/Ctrl-J chords; an explicit `keybinds` override wins, so
+/// the config remains the single authority. With no overrides and the default
+/// submit setting this is exactly the frozen upstream keymap, so existing
+/// behavior is unchanged.
+pub(crate) fn keymap_defaults_for_submit(
+    overrides: Option<&Value>,
+    ctrl_j_submit: bool,
+) -> KeymapDefaults {
+    let mut defaults = KeymapDefaults::upstream();
+    if ctrl_j_submit {
+        defaults.configure(KeymapAction::InputSubmit, Binding::Chord("ctrl+j"));
+        defaults.configure(
+            KeymapAction::Newline,
+            Binding::Chord("shift+return,ctrl+return,alt+return,return"),
+        );
+    }
+    apply_keybinds(&mut defaults, overrides);
+    defaults
+}
+
+/// Apply the bounded TUI `keybinds` object on top of any base keymap. Shared
+/// by the plain resolver and [`keymap_defaults_for_submit`] so both paths parse
+/// overrides identically.
+fn apply_keybinds(defaults: &mut KeymapDefaults, overrides: Option<&Value>) {
+    let Some(object) = overrides.and_then(Value::as_object) else {
+        return;
+    };
+    for (key, value) in object {
+        let Some(action) = keymap_action_for_key(key) else {
+            continue;
+        };
+        if let Some(binding) = keymap_binding_from_value(value) {
+            defaults.configure(action, binding);
+        }
+    }
+}
+
+/// Map both the dotted upstream command ids and their underscore config
+/// spellings (`session_tab_next`/`session.tab.next` precedent,
+/// `native_navigation::tab_overridden_command`) to the composer action they
+/// gate. Only actions the live loop consults need to be represented.
+fn keymap_action_for_key(key: &str) -> Option<KeymapAction> {
+    Some(match key {
+        "input_submit" | "input.submit" => KeymapAction::InputSubmit,
+        "prompt_submit" | "prompt.submit" => KeymapAction::PromptSubmit,
+        "input_queue" | "input.queue" => KeymapAction::Queue,
+        "input_newline" | "input.newline" => KeymapAction::Newline,
+        "input_complete" | "input.complete" => KeymapAction::Complete,
+        "input_autocomplete_previous" | "input.autocomplete.previous" => {
+            KeymapAction::AutocompletePrevious
+        }
+        "input_autocomplete_next" | "input.autocomplete.next" => KeymapAction::AutocompleteNext,
+        "input_autocomplete_hide" | "input.autocomplete.hide" => KeymapAction::AutocompleteHide,
+        "agent_cycle" | "agent.cycle" => KeymapAction::CycleAgent,
+        "agent_cycle_reverse" | "agent.cycle.reverse" => KeymapAction::CycleAgentReverse,
+        "input_clear" | "input.clear" => KeymapAction::Clear,
+        _ => return None,
+    })
+}
+
+/// One `BindingValueSchema` override (`config/v1/keybind.ts:36-41`):
+/// `false`, `"none"`, an empty array or an array of only unrepresentable items
+/// disable the command with no component fallback. A string, a single
+/// `KeyStroke`/`BindingObject`, or an array concatenates its chord(s). Value
+/// shapes outside the schema (`true`, numbers, `null`) are left to the
+/// upstream default (`None` = no override).
+fn keymap_binding_from_value(value: &Value) -> Option<Binding> {
+    let chords: Vec<String> = match value {
+        Value::Bool(false) => Vec::new(),
+        Value::Bool(true) => return None,
+        Value::String(text) if text.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Value::String(text) => keymap_chord(text).into_iter().collect(),
+        Value::Array(items) => items.iter().filter_map(keymap_binding_item).collect(),
+        // A direct object is a valid schema value (one KeyStroke/BindingObject),
+        // not something to silently skip. Previously this fell through to the
+        // default, ignoring e.g. `{"input_submit":{"key":"j","ctrl":true}}`.
+        Value::Object(_) => keymap_binding_item(value).into_iter().collect(),
+        _ => return None,
+    };
+    if chords.is_empty() {
+        Some(Binding::Disabled)
+    } else {
+        Some(Binding::Chord(leak_chord(chords.join(","))))
+    }
+}
+
+/// One `BindingValueSchema` element (`config/v1/keybind.ts:31-38`): a chord
+/// string, a `KeyStroke` object (`name` + modifier booleans) or a
+/// `BindingObject` (`key` chord, the established native spelling accepted by
+/// `native_navigation::normalize_binding_item`). Both object spellings are
+/// honored; `super`/`hyper` have no native chord representation and drop the
+/// element. This mirrors the tested navigation parser and additionally accepts
+/// the pinned upstream `name`-keyed `KeyStroke` field.
+fn keymap_binding_item(item: &Value) -> Option<String> {
+    match item {
+        Value::String(text) => keymap_chord(text),
+        Value::Object(object) => {
+            if object.get("super").and_then(Value::as_bool).unwrap_or(false)
+                || object.get("hyper").and_then(Value::as_bool).unwrap_or(false)
+            {
+                return None;
+            }
+            let raw = object
+                .get("key")
+                .or_else(|| object.get("name"))
+                .and_then(Value::as_str)?;
+            let base = keymap_chord(raw)?;
+            let mut mods = Vec::new();
+            if object.get("ctrl").and_then(Value::as_bool).unwrap_or(false) {
+                mods.push("ctrl");
+            }
+            if object.get("shift").and_then(Value::as_bool).unwrap_or(false) {
+                mods.push("shift");
+            }
+            if object.get("alt").and_then(Value::as_bool).unwrap_or(false)
+                || object.get("meta").and_then(Value::as_bool).unwrap_or(false)
+            {
+                mods.push("alt");
+            }
+            if mods.is_empty() {
+                Some(base)
+            } else {
+                let mut chord = mods.join("+");
+                chord.push('+');
+                chord.push_str(&base);
+                // Re-normalize so a chord that already carries a modifier
+                // (e.g. `{"key":"ctrl+j","ctrl":true}`) is not duplicated.
+                keymap_chord(&chord)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Bounded, canonical chord text in the resolver grammar used by
+/// [`KeymapDefaults::dispatch`]: lower-case key names with modifier order
+/// `ctrl`, `shift`, `alt`. This mirrors the tested
+/// `native_navigation::normalize_chord`: `meta`/`option` map to `alt`,
+/// `super`/`hyper`/`command`/`cmd` have no native representation and drop the
+/// binding, and `<leader>` sequences stay verbatim. Empty/`none`/oversized
+/// values resolve to no chord.
+fn keymap_chord(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.len() > 64 {
+        return None;
+    }
+    let mut leader = false;
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut keys: Vec<String> = Vec::new();
+    for part in trimmed.split('+') {
+        let lowered = part.trim().to_ascii_lowercase();
+        match lowered.as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "meta" | "option" => alt = true,
+            "super" | "hyper" | "command" | "cmd" => return None,
+            "" => {}
+            "<leader>" if keys.is_empty() => leader = true,
+            key => keys.push(key.to_owned()),
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if leader {
+        out.push_str("<leader>");
+    }
+    if ctrl {
+        out.push_str("ctrl+");
+    }
+    if shift {
+        out.push_str("shift+");
+    }
+    if alt {
+        out.push_str("alt+");
+    }
+    out.push_str(&keys.join("+"));
+    Some(out)
+}
+
+/// `Binding::Chord` stores a `&'static str`. A keymap is built once at startup
+/// from a bounded config string; leaking that small owned chord is the only
+/// way to hand it to the existing immutable type. Each chord is bounded by
+/// [`keymap_chord`], so this is a bounded one-time leak.
+fn leak_chord(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// CP-28: map one raw decoder event to the canonical chord understood by
+/// [`KeymapDefaults::dispatch`]. This is the single physical-key vocabulary of
+/// the live Enter / Tab / shift+tab / Ctrl+C arms: an arm asks the startup
+/// keymap what its chord means instead of matching hard-coded bytes. Modified
+/// Return events are normally normalized to `Byte('\r')`/`Byte('\n')` before
+/// the live arms run (see `native_input_decoder::decode_kitty`), but mapping
+/// them here too keeps the single decision usable from tests and from any arm
+/// that observes the raw event.
+///
+/// C0 control bytes map to `ctrl+<letter>` (`ctrl+c`, `ctrl+d`, ...); a chord
+/// that is not representable in this grammar yields `None` and dispatches no
+/// action, so a physical key the keymap never mentions can never fire an arm.
+pub(crate) fn event_canonical_chord(
+    event: &crate::tui_entry::native_input_decoder::InputEvent,
+) -> Option<std::borrow::Cow<'static, str>> {
+    use crate::tui_entry::native_input_decoder::InputEvent;
+    use std::borrow::Cow;
+    Some(match event {
+        // Bare Return / CR and LF (terminals disagree which one Enter sends).
+        InputEvent::Byte(13) => Cow::Borrowed("return"),
+        InputEvent::Byte(10) => Cow::Borrowed("ctrl+j"),
+        InputEvent::Byte(9) => Cow::Borrowed("tab"),
+        InputEvent::Byte(byte) if (1u8..=26u8).contains(byte) => {
+            // Every other C0 control is a Ctrl+letter chord, so a remap to
+            // e.g. `ctrl+e` or `ctrl+p` reaches the live arm too.
+            Cow::Owned(format!("ctrl+{}", char::from(*byte + 0x60)))
+        }
+        InputEvent::AgentCycle => Cow::Borrowed("shift+tab"),
+        InputEvent::ShiftEnter => Cow::Borrowed("shift+return"),
+        InputEvent::CtrlJ => Cow::Borrowed("ctrl+j"),
+        InputEvent::AltEnter => Cow::Borrowed("alt+return"),
+        InputEvent::TabNext => Cow::Borrowed("ctrl+tab"),
+        InputEvent::TabPrevious => Cow::Borrowed("ctrl+shift+tab"),
+        _ => return None,
+    })
 }
 
 pub(crate) fn read_bounded(
@@ -1919,6 +2174,146 @@ mod tests {
         );
         let empty = UiPreferences::load(&[], &dir.join("missing-kv.json")).unwrap();
         assert_eq!(empty.keybinds, None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// CP-28: with no `keybinds` override the resolved keymap is exactly the
+    /// frozen upstream default, so existing behavior is unchanged.
+    #[test]
+    fn cp28_keybinds_absent_keeps_the_upstream_default_keymap() {
+        let defaults = keymap_defaults_from_keybinds(None);
+        assert_eq!(defaults.binding(KeymapAction::InputSubmit), Some(Binding::Chord("return")));
+        assert_eq!(defaults.dispatch("return"), Some(KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("tab"), Some(KeymapAction::Complete));
+        assert_eq!(defaults.dispatch("shift+tab"), Some(KeymapAction::CycleAgent));
+        assert_eq!(defaults.dispatch("ctrl+c"), Some(KeymapAction::Clear));
+    }
+
+    /// CP-28 observable: `{"keybinds":{"input_submit":false}}` disables submit
+    /// with no component fallback. Both the underscore config spelling and the
+    /// dotted upstream command id must disable Enter submission.
+    #[test]
+    fn cp28_keybinds_input_submit_false_disables_submit_without_fallback() {
+        for key in ["input_submit", "input.submit"] {
+            let mut map = serde_json::Map::new();
+            map.insert(key.to_owned(), Value::Bool(false));
+            let value = Value::Object(map);
+            let defaults = keymap_defaults_from_keybinds(Some(&value));
+            assert_eq!(
+                defaults.binding(KeymapAction::InputSubmit),
+                Some(Binding::Disabled),
+                "{key} = false disables input.submit"
+            );
+            assert_eq!(
+                defaults.dispatch("return"),
+                None,
+                "no component may synthesize submit once disabled ({key})"
+            );
+            // Other commands are untouched by an unrelated override.
+            assert_eq!(defaults.dispatch("tab"), Some(KeymapAction::Complete));
+            assert_eq!(defaults.dispatch("shift+tab"), Some(KeymapAction::CycleAgent));
+        }
+    }
+
+    /// CP-28: `false`, `"none"` and an empty array disable the command. A
+    /// string, a `KeyStroke` object (`key` or pinned `name` + modifier
+    /// booleans), a direct object value and an array of object items each set
+    /// the exact chord(s). `super`/`hyper` drop the binding and value shapes
+    /// outside the schema keep the upstream default.
+    #[test]
+    fn cp28_keybinds_disable_and_custom_chord_forms_are_honored() {
+        for value in [
+            serde_json::json!(false),
+            serde_json::json!("none"),
+            serde_json::json!([]),
+        ] {
+            let label = format!("{value}");
+            let overrides = serde_json::json!({ "agent_cycle": value });
+            let defaults = keymap_defaults_from_keybinds(Some(&overrides));
+            assert_eq!(
+                defaults.dispatch("shift+tab"),
+                None,
+                "agent.cycle disabled by {label}"
+            );
+        }
+        let custom = serde_json::json!({ "input_submit": "ctrl+j" });
+        let defaults = keymap_defaults_from_keybinds(Some(&custom));
+        assert_eq!(defaults.dispatch("ctrl+j"), Some(KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("return"), None, "override replaces the default chord");
+
+        // Object modifier booleans are honored for both the established `key`
+        // spelling and the pinned upstream `name`-keyed `KeyStroke`: the chord
+        // is `ctrl+j`, never bare `j`.
+        for stroke in [
+            serde_json::json!({ "key": "j", "ctrl": true }),
+            serde_json::json!({ "name": "j", "ctrl": true }),
+        ] {
+            let label = format!("{stroke}");
+            let overrides = serde_json::json!({ "input_submit": stroke });
+            let defaults = keymap_defaults_from_keybinds(Some(&overrides));
+            assert_eq!(
+                defaults.binding(KeymapAction::InputSubmit),
+                Some(Binding::Chord("ctrl+j")),
+                "object stroke {label} binds ctrl+j"
+            );
+            assert_eq!(defaults.dispatch("ctrl+j"), Some(KeymapAction::InputSubmit));
+            assert_eq!(defaults.dispatch("j"), None, "the modifier must not be dropped");
+            assert_eq!(defaults.dispatch("return"), None, "default chord is replaced");
+        }
+
+        // A *direct* object value is not silently ignored: multiple modifier
+        // booleans normalize into one chord.
+        let direct = serde_json::json!({ "input_submit": { "name": "j", "ctrl": true, "shift": true } });
+        let defaults = keymap_defaults_from_keybinds(Some(&direct));
+        assert_eq!(defaults.dispatch("ctrl+shift+j"), Some(KeymapAction::InputSubmit));
+
+        // An array of object items concatenates its chords.
+        let array = serde_json::json!({
+            "input_submit": [
+                { "key": "j", "ctrl": true },
+                { "name": "k", "shift": true }
+            ]
+        });
+        let defaults = keymap_defaults_from_keybinds(Some(&array));
+        assert_eq!(defaults.dispatch("ctrl+j"), Some(KeymapAction::InputSubmit));
+        assert_eq!(defaults.dispatch("shift+k"), Some(KeymapAction::InputSubmit));
+
+        // `super`/`hyper` have no native chord: the binding is dropped.
+        let unrepresentable = serde_json::json!({ "input_submit": { "name": "j", "super": true } });
+        let defaults = keymap_defaults_from_keybinds(Some(&unrepresentable));
+        assert_eq!(defaults.binding(KeymapAction::InputSubmit), Some(Binding::Disabled));
+        assert_eq!(defaults.dispatch("j"), None);
+
+        // Value shapes outside the schema keep the upstream default intact.
+        for value in [serde_json::json!(true), serde_json::json!(7), serde_json::json!(null)] {
+            let label = format!("{value}");
+            let overrides = serde_json::json!({ "input_submit": value });
+            let defaults = keymap_defaults_from_keybinds(Some(&overrides));
+            assert_eq!(
+                defaults.dispatch("return"),
+                Some(KeymapAction::InputSubmit),
+                "invalid {label} keeps the default chord"
+            );
+        }
+    }
+
+    /// CP-28: the keymap is built from the *loaded* preferences (the same call
+    /// the native loop makes at startup), not from a hand-built JSON value.
+    #[test]
+    fn cp28_keybinds_preferences_build_the_live_keymap() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "opencode-ui-cp28-keymap-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("tui.json");
+        fs::write(&config, r#"{"tui":{"keybinds":{"input_submit":false}}}"#).unwrap();
+        let prefs = UiPreferences::load(&[config], &dir.join("missing-kv.json")).unwrap();
+        let defaults = prefs.keymap_defaults();
+        assert_eq!(defaults.binding(KeymapAction::InputSubmit), Some(Binding::Disabled));
+        assert_eq!(defaults.dispatch("return"), None);
+        assert_eq!(defaults.dispatch("tab"), Some(KeymapAction::Complete));
         fs::remove_dir_all(dir).unwrap();
     }
 
