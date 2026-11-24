@@ -258,6 +258,14 @@ pub fn router_with_events_and_integration(
         .route("/api/sessions/{id}/revert/stage", post(stage_session_revert))
         .route("/api/sessions/{id}/view", post(view_session))
         .route("/api/sessions/{id}/compact", post(compact_session))
+        // STATE-003: an authorized caller records a GENUINE retry deadline it
+        // observed; the server never computes or invents one. This is the
+        // production call site that makes a real `message.retry` part reachable
+        // through `/messages` and `/history` and the live event stream.
+        .route(
+            "/api/sessions/{id}/retry-deadline",
+            post(record_retry_deadline).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/sessions/{id}/compaction/settings", get(compaction_settings::get).put(compaction_settings::put).layer(DefaultBodyLimit::max(4096)))
         .route("/api/sessions/{id}/context", get(context_http::get))
         .route("/api/sessions/{id}/context/exclude", post(context_http::exclude).layer(DefaultBodyLimit::max(1024)))
@@ -1606,7 +1614,15 @@ async fn list_messages(
         let mut parts = Vec::new();
         if message.role == MessageRole::Compaction {
             if let PayloadRef::Inline { text } = &message.body {
+                // STATE-002/003: the local marker role carries both compaction
+                // and retry markers, discriminated by body `kind`. The two
+                // projections are mutually exclusive (compaction requires a
+                // `status`, retry requires `kind:"retry"`), so at most one part
+                // is emitted per marker row.
                 if let Some(part) = compaction_wire_part(text) {
+                    parts.push(part);
+                }
+                if let Some(part) = retry_wire_part(text) {
                     parts.push(part);
                 }
             }
@@ -1654,6 +1670,277 @@ async fn list_messages(
     Ok(Json(json!({"messages":rows})))
 }
 
+/// Extract the real compaction summary from a provider's canonical compact
+/// window: the assistant `output_text` the `response.compaction` carries. This
+/// is provider output, never a fabricated placeholder. Ordered and bounded so
+/// a hostile/oversized window cannot smuggle unbounded text into the transcript
+/// (payload validation still applies on append).
+#[must_use]
+fn compaction_summary_text(output: &[Value]) -> Option<String> {
+    const MAX_SUMMARY_CHARS: usize = 8_192;
+    let mut text = String::new();
+    for item in output {
+        if item.get("type").and_then(Value::as_str) != Some("message")
+            || item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        for content in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+            if content.get("type").and_then(Value::as_str) != Some("output_text") {
+                continue;
+            }
+            if let Some(chunk) = content.get("text").and_then(Value::as_str) {
+                let room = MAX_SUMMARY_CHARS.saturating_sub(text.chars().count());
+                if room == 0 {
+                    break;
+                }
+                text.extend(chunk.chars().take(room));
+            }
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// STATE-002 live producer: build the typed compaction transcript `parts`
+/// entry for one status transition (`queued`/`running`/`completed`/`failed`/
+/// `cancelled`). This is the server-side producer the CLI projection and
+/// painter consume; it never fabricates facts — `summary` is the (possibly
+/// partial) compaction summary only when the producer has one, `cancelled`
+/// marks an aborted failure, and `usage` is the compaction REQUEST's own totals
+/// (never the resulting context size, `index.tsx:2182-2190`).
+#[must_use]
+fn compaction_live_part(
+    status: &str,
+    summary: Option<&str>,
+    provider_native: bool,
+    cancelled: bool,
+    usage: Option<&Value>,
+) -> Value {
+    // Upstream `CompactionMessage` (`index.tsx:2182-2190`) shows the compaction
+    // request's own usage, never the resulting context size. The provider's
+    // reported totals are already inclusive (`auto_compaction.rs:102`: input is
+    // inclusive of cached; output is inclusive of reasoning), so `input`/
+    // `output` are the authoritative measured totals. Both the wire form
+    // (`input_tokens`/`output_tokens`) and the already-reduced form are read.
+    let usage = usage.and_then(|usage| {
+        let input = usage
+            .get("input_tokens")
+            .or_else(|| usage.get("input"))
+            .and_then(Value::as_u64);
+        let output = usage
+            .get("output_tokens")
+            .or_else(|| usage.get("output"))
+            .and_then(Value::as_u64);
+        (input.is_some() || output.is_some()).then(|| {
+            json!({"input": input.unwrap_or(0), "output": output.unwrap_or(0)})
+        })
+    });
+    json!({
+        "type": "compaction",
+        "status": status,
+        "providerNative": provider_native,
+        "reason": summary.unwrap_or(""),
+        "cancelled": cancelled,
+        "usage": usage,
+    })
+}
+
+/// STATE-003 durable retry marker body. `deadline_unix_ms` is a REAL absolute
+/// Unix-millisecond deadline supplied by the caller (a provider/failover retry
+/// fact); the server never invents one. When there is no genuine deadline the
+/// body omits `at_ms`, and [`retry_wire_part`] accordingly publishes no part so
+/// an ordinary error line is never suppressed by a fabricated countdown
+/// (`native_progress.rs:318-328`).
+#[must_use]
+fn retry_marker_body(attempt: u64, message: &str, deadline_unix_ms: Option<u64>) -> String {
+    let mut body = serde_json::Map::new();
+    body.insert("kind".into(), json!("retry"));
+    body.insert("attempt".into(), json!(attempt));
+    body.insert("message".into(), json!(message));
+    if let Some(at_ms) = deadline_unix_ms {
+        body.insert("at_ms".into(), json!(at_ms));
+    }
+    Value::Object(body).to_string()
+}
+
+/// Bound and flatten untrusted retry text before it reaches any `/messages`
+/// consumer. The CLI repeats this sanitisation on ingestion, but hardening the
+/// server boundary means a raw control sequence can never be published in the
+/// typed part to begin with.
+#[must_use]
+fn sanitize_retry_message(raw: &str) -> String {
+    const MAX_RETRY_MESSAGE_CHARS: usize = 200;
+    let flat: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    flat.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_RETRY_MESSAGE_CHARS)
+        .collect()
+}
+
+/// STATE-003 live producer: parse a durable retry marker body into the typed
+/// `message.retry` transcript part the CLI footer consumes. Returns `None` for
+/// a non-retry marker or a marker with no genuine deadline — publishing a
+/// fabricated `now + n` would suppress the real error/free-limit line. The
+/// Unix-ms `at_ms` is translated to the footer's clock domain by the CLI when
+/// it ingests the part (`tui_entry::retry_deadline_elapsed`).
+#[must_use]
+fn retry_wire_part(body: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    if parsed.get("kind").and_then(Value::as_str) != Some("retry") {
+        return None;
+    }
+    let at_ms = parsed.get("at_ms").and_then(Value::as_u64)?;
+    if at_ms == 0 {
+        return None;
+    }
+    let attempt = parsed.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+    let message = parsed.get("message").and_then(Value::as_str).unwrap_or("");
+    Some(json!({
+        "type": "retry",
+        "attempt": attempt,
+        "message": sanitize_retry_message(message),
+        "at_ms": at_ms,
+    }))
+}
+
+/// Provider codes that represent a genuine transient retry, never an ordinary
+/// error. Only these may own a live retry countdown; an ordinary/free-limit
+/// error must keep its real error line (`native_progress.rs:318-328`).
+#[must_use]
+fn retryable_stream_code(code: &str) -> bool {
+    matches!(code, "rate_limited" | "service_unavailable" | "timeout")
+}
+
+/// Current wall-clock instant in Unix milliseconds (fails closed to 0).
+#[must_use]
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Read one numeric retry token (`key=<digits>` or `key:<digits>`) from an
+/// untrusted error message. Bounded and allocation-light; a missing/invalid
+/// token yields `None`, never a guessed value.
+fn retry_time_token(message: &str, key: &str) -> Option<u64> {
+    let mut offset = 0usize;
+    loop {
+        let tail = message.get(offset..)?;
+        let Some(relative) = tail.find(key) else { break };
+        let after_key = offset + relative + key.len();
+        let after = message.get(after_key..)?;
+        let trimmed = after.trim_start_matches(|c: char| c == '=' || c == ':' || c.is_whitespace());
+        let digit_count = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+        let digits = &trimmed[..digit_count];
+        // Reject a digit run that is part of a longer token (e.g. `9_000`
+        // must not be read as `9`), and a missing/zero value.
+        let continues = trimmed[digit_count..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !continues {
+            if let Ok(value) = digits.parse::<u64>() {
+                if value != 0 {
+                    return Some(value);
+                }
+            }
+        }
+        offset = after_key;
+        if offset >= message.len() {
+            break;
+        }
+    }
+    None
+}
+
+/// Extract a GENUINE retry deadline carried by a retryable provider error.
+/// Upstream/failover code surfaces the deadline it actually observed as either
+/// an absolute `retry_at_ms=<unix-ms>` token or an HTTP `Retry-After`-style
+/// relative `retry_after_ms=<ms>` token. A relative delay is anchored to the
+/// observation time supplied by the caller — it is a real schedule, not an
+/// invented countdown. A bare error carries neither token and yields `None`,
+/// so no `message.retry` part is published and the real error line stays
+/// visible (`native_progress.rs:318-328`).
+#[must_use]
+fn retry_deadline_from_error(message: &str, now_unix_ms: u64) -> Option<u64> {
+    retry_time_token(message, "retry_at_ms")
+        .or_else(|| retry_time_token(message, "retry_at"))
+        .or_else(|| {
+            retry_time_token(message, "retry_after_ms")
+                .and_then(|delay| now_unix_ms.checked_add(delay))
+        })
+        .filter(|deadline| *deadline != 0)
+}
+
+/// STATE-003 real producer: append a durable retry marker and publish its
+/// `MessageStored` event so `/messages` serialization emits a `message.retry`
+/// part and live subscribers are notified. No deadline is fabricated: the
+/// caller must supply the genuine Unix-ms deadline it observed.
+async fn append_retry_message(
+    state: &AppState,
+    events: &event_bus::EventBus,
+    id: SessionId,
+    attempt: u64,
+    message: &str,
+    deadline_unix_ms: u64,
+) -> Result<(), ApiFailure> {
+    let body = retry_marker_body(attempt, message, Some(deadline_unix_ms));
+    let record = state
+        .sessions
+        .append_text(id, MessageRole::Compaction, body)
+        .await
+        .map_err(ApiFailure::internal)?;
+    let _ = events.publish(event_bus::ServerEvent::MessageStored {
+        session: id,
+        message_id: record.id,
+    });
+    Ok(())
+}
+
+/// STATE-003 real producer endpoint. An authorized caller records a GENUINE
+/// retry deadline it observed; the server never computes or invents one. This
+/// is the production call site that makes `message.retry` parts reachable
+/// through `/messages` and the live event stream; with no recording, no retry
+/// part exists and the ordinary error/free-limit line stays visible.
+#[derive(Debug, Deserialize)]
+struct RetryDeadlineBody {
+    attempt: u64,
+    message: String,
+    /// Absolute Unix-millisecond deadline from the caller. Never synthesised.
+    at_ms: u64,
+}
+
+async fn record_retry_deadline(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Extension(events): Extension<event_bus::EventBus>,
+    Json(body): Json<RetryDeadlineBody>,
+) -> Result<Json<Value>, ApiFailure> {
+    let id = parse_session_id(&raw_id)?;
+    state.sessions.get(id).await.map_err(|error| {
+        if error.to_string().contains("session not found") {
+            ApiFailure::not_found(error.to_string())
+        } else {
+            ApiFailure::internal(error)
+        }
+    })?;
+    // Bound the untrusted message; a zero deadline is not a real instant.
+    if body.message.is_empty() || body.message.len() > 512 {
+        return Err(ApiFailure::bad_request("retry message must be 1..512 bytes"));
+    }
+    if body.at_ms == 0 {
+        return Err(ApiFailure::bad_request("retry deadline must be a real timestamp"));
+    }
+    append_retry_message(&state, &events, id, body.attempt, &body.message, body.at_ms).await?;
+    Ok(Json(json!({"recorded": true})))
+}
+
 /// Parse a durable compaction marker body into a public transcript `parts`
 /// entry. Returns `None` for non-compaction or unparseable bodies so callers
 /// omit (never fake) the row. Pure: no DB or state access.
@@ -1661,25 +1948,13 @@ async fn list_messages(
 fn compaction_wire_part(body: &str) -> Option<Value> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let status = parsed.get("status").and_then(Value::as_str)?;
-    // Upstream `CompactionMessage` (`index.tsx:2182-2190`) shows the compaction
-    // request's own usage, never the resulting context size. The provider's
-    // reported totals are already inclusive (`auto_compaction.rs:102`: input is
-    // inclusive of cached; output is inclusive of reasoning), so `input`/
-    // `output` are the authoritative measured totals.
-    let usage = parsed.get("usage").and_then(|usage| {
-        let input = usage.get("input_tokens").and_then(Value::as_u64);
-        let output = usage.get("output_tokens").and_then(Value::as_u64);
-        (input.is_some() || output.is_some()).then(|| {
-            json!({"input": input.unwrap_or(0), "output": output.unwrap_or(0)})
-        })
-    });
-    Some(json!({
-        "type": "compaction",
-        "status": status,
-        "providerNative": parsed.get("providerNative").and_then(Value::as_bool).unwrap_or(false),
-        "reason": parsed.get("summary").and_then(Value::as_str).unwrap_or(""),
-        "usage": usage,
-    }))
+    Some(compaction_live_part(
+        status,
+        parsed.get("summary").and_then(Value::as_str),
+        parsed.get("providerNative").and_then(Value::as_bool).unwrap_or(false),
+        parsed.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+        parsed.get("usage"),
+    ))
 }
 
 #[cfg(test)]
@@ -1728,6 +2003,485 @@ mod compaction_wire_part_tests {
     }
 }
 
+#[cfg(test)]
+mod compaction_live_part_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_part_live_statuses_carry_partial_summary_and_cancelled() {
+        // STATE-002 live producer: every status the route can publish is a
+        // typed part carrying the producer's own (possibly partial) summary,
+        // cancellation flag and request usage. Nothing is fabricated: absent
+        // summary/usage stay empty/null rather than invented zeros.
+        for status in ["queued", "running", "completed", "failed", "cancelled"] {
+            let part = compaction_live_part(
+                status,
+                Some("partial summary"),
+                true,
+                status == "cancelled",
+                Some(&json!({"input_tokens": 5, "output_tokens": 2})),
+            );
+            assert_eq!(part["type"], "compaction");
+            assert_eq!(part["status"], status);
+            assert_eq!(part["reason"], "partial summary");
+            assert_eq!(part["providerNative"], true);
+            assert_eq!(part["cancelled"], status == "cancelled");
+            assert_eq!(part["usage"]["input"], 5);
+            assert_eq!(part["usage"]["output"], 2);
+        }
+        let bare = compaction_live_part("queued", None, false, false, None);
+        assert_eq!(bare["reason"], "");
+        assert!(bare["usage"].is_null());
+        assert_eq!(bare["cancelled"], false);
+    }
+
+    #[test]
+    fn compaction_part_cancelled_survives_durable_round_trip() {
+        // The producer records cancellation in the durable body; the wire
+        // projection must carry it through to `ChatPart::Compaction.cancelled`.
+        let body = json!({
+            "status": "cancelled",
+            "summary": "",
+            "providerNative": false,
+            "cancelled": true,
+            "usage": null,
+        })
+        .to_string();
+        let part = compaction_wire_part(&body).expect("valid cancelled body");
+        assert_eq!(part["status"], "cancelled");
+        assert_eq!(part["cancelled"], true);
+    }
+
+    #[test]
+    fn compaction_part_summary_comes_from_real_provider_output() {
+        // STATE-002: the completed marker carries the provider's real summary,
+        // extracted from the canonical window's assistant output_text — never a
+        // fabricated placeholder. Non-message items and empty text are ignored.
+        let output = json!([
+            {"type":"compaction","id":"c1","encrypted_content":"opaque"},
+            {"type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"Objective: keep the build green."},
+                {"type":"output_text","text":" Work State: done."}
+            ]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"ignore me"}]}
+        ]);
+        let summary = compaction_summary_text(output.as_array().expect("array"))
+            .expect("real summary");
+        assert_eq!(summary, "Objective: keep the build green. Work State: done.");
+        assert!(compaction_summary_text(&[]).is_none());
+        assert!(compaction_summary_text(&[json!({"type":"compaction"})]).is_none());
+    }
+
+    #[test]
+    fn compaction_part_aborted_statuses_never_invent_a_summary() {
+        // STATE-002 truthfulness: queued/running/failed/cancelled have no
+        // provider summary (nor request usage) yet. The live producer carries
+        // an empty reason and null usage rather than fabricating one; only a
+        // completed compaction supplies the real assistant output_text.
+        for status in ["queued", "running", "failed", "cancelled"] {
+            let part = compaction_live_part(status, None, true, status == "cancelled", None);
+            assert_eq!(part["status"], status);
+            assert_eq!(part["reason"], "");
+            assert!(part["usage"].is_null());
+            assert_eq!(part["cancelled"], status == "cancelled");
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_producer_tests {
+    use super::*;
+
+    #[test]
+    fn retry_part_requires_a_real_deadline() {
+        // STATE-003: no deadline -> no part. A fabricated countdown would
+        // suppress the real error/free-limit line in the TUI footer.
+        assert!(retry_wire_part(&retry_marker_body(2, "boom", None)).is_none());
+        let part = retry_wire_part(&retry_marker_body(3, "boom", Some(10_000)))
+            .expect("real deadline");
+        assert_eq!(part["type"], "retry");
+        assert_eq!(part["at_ms"], 10_000);
+        assert_eq!(part["attempt"], 3);
+        assert_eq!(part["message"], "boom");
+    }
+
+    #[test]
+    fn retry_marker_round_trips_through_the_wire_projection() {
+        // The durable producer body must project to the exact typed part the
+        // CLI scans out of `/messages` — this is the production wiring, not a
+        // hand-crafted JSON fixture.
+        let body = retry_marker_body(4, "rate limited", Some(1_700_000_000_123));
+        let part = retry_wire_part(&body).expect("produced retry marker");
+        assert_eq!(part["type"], "retry");
+        assert_eq!(part["at_ms"], 1_700_000_000_123u64);
+        assert_eq!(part["attempt"], 4);
+        assert_eq!(part["message"], "rate limited");
+        // A compaction marker is never mistaken for a retry part and vice versa.
+        assert!(retry_wire_part(r#"{"status":"completed"}"#).is_none());
+        assert!(compaction_wire_part(&body).is_none());
+    }
+
+    #[test]
+    fn retry_deadline_comes_only_from_a_real_token() {
+        // STATE-003: a bare retryable error never yields a deadline — publishing
+        // one would suppress the real error/free-limit line. Only genuine
+        // absolute or Retry-After-relative deadlines are honoured.
+        assert_eq!(retry_deadline_from_error("rate limited", 1_000), None);
+        assert_eq!(retry_deadline_from_error("retry_at_ms=0", 1_000), None);
+        assert_eq!(
+            retry_deadline_from_error("rate limited retry_at_ms=9_000", 1_000),
+            None,
+            "underscores are not digits; only real numeric tokens count"
+        );
+        assert_eq!(
+            retry_deadline_from_error("rate limited retry_at_ms=9000", 1_000),
+            Some(9_000)
+        );
+        assert_eq!(
+            retry_deadline_from_error("rate limited retry_at: 8000", 1_000),
+            Some(8_000)
+        );
+        let relative = retry_deadline_from_error("retry_after_ms=5000", 1_000);
+        assert_eq!(relative, Some(6_000));
+        assert!(retryable_stream_code("rate_limited"));
+        assert!(retryable_stream_code("service_unavailable"));
+        assert!(retryable_stream_code("timeout"));
+        assert!(!retryable_stream_code("bad_request"));
+        assert!(!retryable_stream_code("provider.error"));
+    }
+
+    #[test]
+    fn retry_message_is_sanitized_at_the_server_boundary() {
+        // Untrusted retry text is flattened and bounded before it reaches ANY
+        // /messages consumer, not just the CLI footer.
+        let part = retry_wire_part(&retry_marker_body(
+            2,
+            "\u{1b}[31mred\u{1b}[0m\nnext\u{7}bell",
+            Some(10_000),
+        ))
+        .expect("real deadline");
+        let message = part["message"].as_str().expect("message");
+        assert!(!message.contains('\u{1b}'), "{message:?}");
+        assert!(!message.contains('\n'), "{message:?}");
+        assert!(!message.contains('\u{7}'), "{message:?}");
+        assert!(message.contains("red") && message.contains("next"), "{message:?}");
+        let long = retry_marker_body(1, &"x".repeat(5_000), Some(10_000));
+        assert!(retry_wire_part(&long).expect("deadline")["message"]
+            .as_str()
+            .expect("message")
+            .len()
+            <= 200);
+    }
+
+    /// STATE-003 end-to-end producer contract: the genuine absolute deadline a
+    /// retryable provider failure actually carries must flow, unchanged, from
+    /// `retry_deadline_from_error` through the durable marker body *this server
+    /// writes* to the typed `message.retry` part the live CLI footer consumes.
+    /// An ordinary failure (no real token) must produce no part at all so the
+    /// real error line is never hidden by a fabricated countdown.
+    #[test]
+    fn genuine_provider_deadline_flows_end_to_end_to_the_retry_wire_part() {
+        let now = 1_000u64;
+        let deadline = retry_deadline_from_error("rate limited retry_at_ms=20000", now)
+            .expect("a genuine absolute deadline on the error");
+        assert_eq!(deadline, 20_000);
+
+        let body = retry_marker_body(2, "rate limited", Some(deadline));
+        let part = retry_wire_part(&body).expect("real deadline publishes a part");
+        assert_eq!(part["type"], "retry");
+        assert_eq!(part["at_ms"], 20_000, "deadline is never rewritten");
+        assert_eq!(part["attempt"], 2);
+        assert_eq!(part["message"], "rate limited");
+
+        // No genuine token => no deadline => no marker part => no fabricated
+        // countdown that could suppress the real error line.
+        assert_eq!(retry_deadline_from_error("boom", now), None);
+        assert!(retry_wire_part(&retry_marker_body(2, "boom", None)).is_none());
+    }
+}
+
+/// STATE-002 wiring: the real producer (`append_compaction_message`, called by
+/// every `compact_session` transition) must durably append each typed status
+/// and publish a `MessageStored` event.
+#[cfg(test)]
+mod compaction_live_producer_wiring_tests {
+    use super::*;
+
+    fn part_for<'a>(parts: &'a [Value], status: &str) -> &'a Value {
+        parts
+            .iter()
+            .find(|part| part["status"] == status)
+            .unwrap_or_else(|| panic!("missing compaction status {status}"))
+    }
+
+    #[tokio::test]
+    async fn compaction_part_append_publishes_every_typed_status() {
+        let directory = tempfile::tempdir().expect("temporary server fixture");
+        let sessions = SessionService::new(Arc::new(
+            opencode_rk_storage::Storage::open_in_memory(directory.path().join("blobs"))
+                .expect("storage fixture"),
+        ));
+        let state = AppState {
+            sessions: sessions.clone(),
+            catalog: Arc::new(Catalog::default()),
+        };
+        let events = app_runtime::event_bus();
+        let mut subscription = events.subscribe(None);
+        let session = sessions.create("compaction producer").await.unwrap();
+
+        for (status, summary) in [
+            ("queued", None),
+            ("running", Some("partial")),
+            ("completed", Some("done")),
+            ("failed", None),
+            ("cancelled", None),
+        ] {
+            append_compaction_message(&state, &events, session.id, status, summary, true, None)
+                .await
+                .expect("compaction marker");
+            let published = subscription.try_recv().expect("MessageStored event");
+            assert!(
+                matches!(published, event_bus::ServerEvent::MessageStored { session: id, .. } if id == session.id),
+                "each transition publishes its durable identity: {published:?}"
+            );
+        }
+
+        let parts: Vec<Value> = sessions
+            .messages(session.id, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.role == MessageRole::Compaction)
+            .filter_map(|message| match &message.body {
+                PayloadRef::Inline { text } => compaction_wire_part(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(parts.len(), 5, "all five statuses are durably typed");
+        assert_eq!(part_for(&parts, "running")["reason"], "partial");
+        assert_eq!(part_for(&parts, "completed")["reason"], "done");
+        assert_eq!(part_for(&parts, "cancelled")["cancelled"], true);
+        assert_eq!(part_for(&parts, "queued")["cancelled"], false);
+        assert_eq!(part_for(&parts, "queued")["status"], "queued");
+    }
+
+    /// STATE-002: the producer's own (possibly partial) summary and the
+    /// compaction request's measured usage must survive the durable marker ->
+    /// wire part round trip unchanged. A wire drift (e.g. dropping `summary`
+    /// or emitting fabricated zero tokens) breaks the CLI projection, so this
+    /// locks the contract at the real producer seam.
+    #[tokio::test]
+    async fn compaction_part_live_usage_and_partial_summary_round_trip() {
+        let directory = tempfile::tempdir().expect("temporary server fixture");
+        let sessions = SessionService::new(Arc::new(
+            opencode_rk_storage::Storage::open_in_memory(directory.path().join("blobs"))
+                .expect("storage fixture"),
+        ));
+        let state = AppState {
+            sessions: sessions.clone(),
+            catalog: Arc::new(Catalog::default()),
+        };
+        let events = app_runtime::event_bus();
+        let session = sessions.create("compaction usage round trip").await.unwrap();
+
+        let usage = json!({"input_tokens": 420, "output_tokens": 17});
+        append_compaction_message(
+            &state,
+            &events,
+            session.id,
+            "completed",
+            Some("partial summary"),
+            true,
+            Some(usage),
+        )
+        .await
+        .expect("compaction marker");
+
+        let part = sessions
+            .messages(session.id, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.role == MessageRole::Compaction)
+            .filter_map(|message| match &message.body {
+                PayloadRef::Inline { text } => compaction_wire_part(text),
+                _ => None,
+            })
+            .next()
+            .expect("typed compaction part");
+        assert_eq!(part["status"], "completed");
+        assert_eq!(part["reason"], "partial summary");
+        assert_eq!(part["providerNative"], true);
+        assert_eq!(part["cancelled"], false);
+        assert_eq!(part["usage"]["input"], 420);
+        assert_eq!(part["usage"]["output"], 17);
+    }
+}
+
+/// STATE-003 wiring: POST the real production endpoint, then assert the
+/// `message.retry` part appears in `/messages` with the caller's genuine
+/// deadline. This drives the full producer chain (route -> durable append ->
+/// `MessageStored` -> `/messages` serialization), not a pure helper.
+#[cfg(test)]
+mod retry_endpoint_wiring_tests {
+    use super::*;
+    use axum::{body::to_bytes, http::Request};
+    use tower::ServiceExt;
+
+    async fn json_body(response: axum::response::Response) -> Value {
+        let bytes = to_bytes(response.into_body(), 128 * 1024)
+            .await
+            .expect("bounded response body");
+        serde_json::from_slice(&bytes).expect("json response")
+    }
+
+    fn fixture_app(dir: &std::path::Path) -> axum::Router {
+        let storage = opencode_rk_storage::Storage::open_in_memory(dir.join("blobs"))
+            .expect("storage fixture");
+        router(AppState {
+            sessions: SessionService::new(Arc::new(storage)),
+            catalog: Arc::new(Catalog::default()),
+        })
+    }
+
+    async fn create_session(app: &axum::Router) -> String {
+        let created = json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/sessions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"title":"retry wiring"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        created["session"]["id"].as_str().expect("session id").to_owned()
+    }
+
+    #[tokio::test]
+    async fn retry_deadline_endpoint_publishes_a_real_message_retry_part() {
+        let dir = tempfile::tempdir().expect("temporary server fixture");
+        let app = fixture_app(dir.path());
+        let session_id = create_session(&app).await;
+
+        let deadline = 1_700_000_123_456u64;
+        let recorded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{session_id}/retry-deadline"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"attempt":2,"message":"rate limited","at_ms":deadline}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded.status(), StatusCode::OK);
+        assert_eq!(json_body(recorded).await["recorded"], true);
+
+        let messages = json_body(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/sessions/{session_id}/messages?limit=50"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows = messages["messages"].as_array().expect("messages array");
+        let retry_part = rows
+            .iter()
+            .flat_map(|row| row["parts"].as_array().into_iter().flatten())
+            .find(|part| part["type"] == "retry")
+            .expect("message.retry part published to /messages");
+        assert_eq!(retry_part["at_ms"], deadline);
+        assert_eq!(retry_part["attempt"], 2);
+        assert_eq!(retry_part["message"], "rate limited");
+    }
+
+    #[tokio::test]
+    async fn retry_deadline_endpoint_rejects_a_fabricated_zero_deadline() {
+        let dir = tempfile::tempdir().expect("temporary server fixture");
+        let app = fixture_app(dir.path());
+        let session_id = create_session(&app).await;
+        let rejected = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{session_id}/retry-deadline"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"attempt":1,"message":"boom","at_ms":0}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The live CLI footer scans `/history` (`raw_history`), not `/messages`,
+    /// for a `message.retry` part. Lock that exact consumption path: a real
+    /// recorded deadline must reach `/history` too, otherwise the countdown
+    /// could never be observed in the running TUI even though `/messages`
+    /// carries it. No deadline is fabricated here — the caller supplies the
+    /// genuine `at_ms`.
+    #[tokio::test]
+    async fn retry_deadline_endpoint_publishes_a_real_part_to_history() {
+        let dir = tempfile::tempdir().expect("temporary server fixture");
+        let app = fixture_app(dir.path());
+        let session_id = create_session(&app).await;
+
+        let deadline = 1_700_000_222_333u64;
+        let recorded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/sessions/{session_id}/retry-deadline"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"attempt":4,"message":"rate limited","at_ms":deadline}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded.status(), StatusCode::OK);
+
+        let history = json_body(
+            app.oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{session_id}/history?limit=50"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let rows = history["messages"].as_array().expect("messages array");
+        let retry_part = rows
+            .iter()
+            .flat_map(|row| row["parts"].as_array().into_iter().flatten())
+            .find(|part| part["type"] == "retry")
+            .expect("message.retry part published to /history");
+        assert_eq!(retry_part["at_ms"], deadline);
+        assert_eq!(retry_part["attempt"], 4);
+        assert_eq!(retry_part["message"], "rate limited");
+    }
+}
+
 async fn list_history_page(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -1755,13 +2509,21 @@ async fn list_history_page(
         .iter()
         .map(|message| {
             let mut value = serde_json::to_value(message).map_err(ApiFailure::internal)?;
-            // STATE-002: the CLI transcript reads `/history`, so the durable
-            // compaction marker must surface its typed part here too (the same
-            // shape `/messages` emits). `role` serializes as `"compaction"`.
+            // STATE-002/003: the CLI transcript reads `/history`, so both
+            // durable marker kinds (compaction and retry) surface their typed
+            // part here too (the same shape `/messages` emits). `role`
+            // serializes as `"compaction"`.
             if message.role == MessageRole::Compaction {
                 if let PayloadRef::Inline { text } = &message.body {
+                    let mut marker_parts = Vec::new();
                     if let Some(part) = compaction_wire_part(text) {
-                        value["parts"] = json!([part]);
+                        marker_parts.push(part);
+                    }
+                    if let Some(part) = retry_wire_part(text) {
+                        marker_parts.push(part);
+                    }
+                    if !marker_parts.is_empty() {
+                        value["parts"] = json!(marker_parts);
                     }
                 }
             }
@@ -2186,33 +2948,66 @@ async fn compact_session(
     let boundary = state.sessions.history_page(id, None, 1).await
         .map_err(ApiFailure::internal)?.0.into_iter().last()
         .ok_or_else(|| ApiFailure::unprocessable("cannot compact an empty session"))?;
+    // STATE-002: publish the real production `queued` transition as a live
+    // `MessageStored` event. Emitted after the durable head is captured so the
+    // marker can never become the compaction boundary or enter provider replay
+    // (the `Compaction` role is filtered there). Marker failure never fails the
+    // compaction itself.
+    let _ = append_compaction_message(&state, &events, id, "queued", None, true, None).await;
     let (history, previous_window) = checkpoint_provider_history(
         &state.sessions, id, &body.model, MAX_RESPONSES_INPUT_MESSAGES, MAX_RESPONSES_INPUT_BYTES,
     ).await?;
     let client = responses_client(provider_id).await.map_err(provider_failure)?;
+    // STATE-002: the request is now in flight — a real `running` transition.
+    // No partial summary is fabricated: `compact` does not stream an interim
+    // summary, so `summary` stays absent here; the completed transition below
+    // carries the real returned summary.
+    let _ = append_compaction_message(&state, &events, id, "running", None, true, None).await;
     let mut cancelled = owner.cancellation_receiver();
     let window = tokio::select! {
         biased;
-        _ = cancelled.changed() => return Err(ApiFailure::bad_gateway("compaction cancelled")),
+        _ = cancelled.changed() => {
+            // STATE-002: publish a live typed `cancelled` marker so subscribers
+            // see the aborted compaction, not just a bare gateway error. No
+            // summary/usage is fabricated for an aborted request.
+            let _ = append_compaction_message(&state, &events, id, "cancelled", None, false, None).await;
+            return Err(ApiFailure::bad_gateway("compaction cancelled"));
+        },
         result = async {
             match previous_window.as_ref() {
                 Some(window) => client.compact_with_compaction_window(model_id, window, &history).await,
                 None => client.compact(model_id, &history).await,
             }
-        } => result.map_err(provider_failure)?,
+        } => match result {
+            Ok(window) => window,
+            Err(error) => {
+                // STATE-002: publish a live typed `failed` marker on provider
+                // failure; the summary stays absent (never invented).
+                let _ = append_compaction_message(&state, &events, id, "failed", None, strategy == "native", None).await;
+                return Err(provider_failure(error));
+            }
+        },
     };
-    if owner.is_cancelled() { return Err(ApiFailure::bad_gateway("compaction cancelled")); }
+    if owner.is_cancelled() {
+        let _ = append_compaction_message(&state, &events, id, "cancelled", None, false, None).await;
+        return Err(ApiFailure::bad_gateway("compaction cancelled"));
+    }
     let window_json = serde_json::to_string(&json!({"id": window.id.clone(), "object":"response.compaction", "created_at":window.created_at, "usage":window.usage.clone(), "output":window.output.clone()}))
         .map_err(ApiFailure::internal)?;
     commit_compaction_checkpoint(state.sessions.clone(), owner.clone(), CompactionCheckpoint {
         boundary_message_id: boundary.id, provider_id: provider_id.to_owned(), model_id: model_id.to_owned(), window_json: window_json.clone(),
     }).await?;
+    // STATE-002: the completed marker carries the REAL compaction summary the
+    // provider returned (the assistant `output_text` in the canonical window)
+    // and the compaction request's own usage. Nothing is invented: an absent
+    // summary stays absent rather than becoming a fabricated placeholder.
+    let summary = compaction_summary_text(&window.output);
     append_compaction_message(
         &state,
         &events,
         id,
         "completed",
-        None,
+        summary.as_deref(),
         true,
         window.usage.clone(),
     )
@@ -2241,6 +3036,10 @@ async fn append_compaction_message(
         "status": status,
         "summary": summary,
         "providerNative": provider_native,
+        // STATE-002: an aborted failure is recorded by the producer, never
+        // inferred by the renderer from text. The CLI projects this to
+        // `ChatPart::Compaction.cancelled` and paints `· cancelled`.
+        "cancelled": status == "cancelled",
         "usage": usage,
     });
     let message = state
@@ -3574,6 +4373,30 @@ pub(crate) fn create_turn_stream_with_message(
                             Err(error) => {
                                     let code = provider_stream_code(&error);
                                     let failure = provider_failure(error);
+                                // STATE-003 real producer: when a retryable
+                                // provider failure carries a GENUINE deadline,
+                                // record a durable `message.retry` and publish
+                                // `MessageStored` so `/messages` and live
+                                // subscribers see it. No deadline is invented:
+                                // a bare error yields None and keeps its real
+                                // error line. The marker role is filtered from
+                                // provider replay, so the next round is clean.
+                                if retryable_stream_code(code) {
+                                    if let Some(deadline) =
+                                        retry_deadline_from_error(&failure.message, unix_now_ms())
+                                    {
+                                        let attempt = state.round_ordinal.saturating_add(1) as u64;
+                                        let _ = append_retry_message(
+                                            &state.app,
+                                            &state.events,
+                                            state.session_id,
+                                            attempt,
+                                            &failure.message,
+                                            deadline,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 state.stage = TurnStreamStage::Done;
                                 return Some((
                                     Ok::<Bytes, Infallible>(stream_error(
@@ -3981,6 +4804,25 @@ pub(crate) fn create_turn_stream_with_message(
                                 state.stage = TurnStreamStage::Done;
                                 let code = provider_stream_code(&error);
                                 let failure = provider_failure(error);
+                                // STATE-003: same genuine-deadline-only retry
+                                // producer as the parallel provider-round error
+                                // branch. A bare error records nothing.
+                                if retryable_stream_code(code) {
+                                    if let Some(deadline) =
+                                        retry_deadline_from_error(&failure.message, unix_now_ms())
+                                    {
+                                        let attempt = state.round_ordinal.saturating_add(1) as u64;
+                                        let _ = append_retry_message(
+                                            &state.app,
+                                            &state.events,
+                                            state.session_id,
+                                            attempt,
+                                            &failure.message,
+                                            deadline,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 return Some((
                                     Ok::<Bytes, Infallible>(stream_error(
                                         code,

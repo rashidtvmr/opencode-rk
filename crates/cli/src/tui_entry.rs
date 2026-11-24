@@ -10220,6 +10220,196 @@ fn usage_context_window(
         .filter(|window| *window > 0)
 }
 
+// ---------- STATE-002/003 live footer producers ----------
+
+/// Identity of a genuine server `message.retry` deadline: the absolute
+/// Unix-millisecond deadline and the attempt ordinal. An error/settle edge
+/// moves the installed key here so durable history cannot relight a stale
+/// countdown over the real error line.
+#[cfg(feature = "native")]
+type RetryMarkerKey = (u64, u64);
+
+/// Current wall-clock instant in Unix milliseconds (fails closed to 0).
+#[cfg(feature = "native")]
+fn live_unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// STATE-003 live producer: scan the newest GENUINE `message.retry` part out of
+/// live `/history` rows and translate its Unix-ms deadline into the footer's
+/// monotonic clock domain. Nothing is fabricated:
+/// - a part without a nonzero `at_ms` is skipped (no countdown invented from an
+///   ordinary error);
+/// - a marker already consumed by an error/settle edge is skipped;
+/// - a past/zero deadline is durable history, never a live countdown.
+///
+/// Returns the footer-clock `RetryState` and the marker identity that produced
+/// it, so the frame loop can consume exactly that marker later.
+#[cfg(feature = "native")]
+fn live_retry_state_for_frame(
+    messages: &[serde_json::Value],
+    unix_now_ms: u64,
+    footer_now_ms: u64,
+    consumed: Option<RetryMarkerKey>,
+) -> Option<(crate::native_progress::RetryState, RetryMarkerKey)> {
+    use serde_json::Value;
+    for message in messages.iter().rev() {
+        let Some(parts) = message.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts.iter().rev() {
+            if part.get("type").and_then(Value::as_str) != Some("retry") {
+                continue;
+            }
+            let Some(at_ms) = part.get("at_ms").and_then(Value::as_u64).filter(|v| *v != 0)
+            else {
+                continue;
+            };
+            let attempt = part.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+            let key = (at_ms, attempt);
+            if consumed == Some(key) {
+                continue;
+            }
+            let Some(remaining) = at_ms.checked_sub(unix_now_ms) else {
+                continue;
+            };
+            if remaining == 0 {
+                continue;
+            }
+            let message = part
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            return Some((
+                crate::native_progress::RetryState {
+                    at_ms: footer_now_ms.saturating_add(remaining),
+                    attempt,
+                    message,
+                },
+                key,
+            ));
+        }
+    }
+    None
+}
+
+/// Pure deadline scan used by callers that only need to know whether a real
+/// `message.retry` fact is present on the wire (no wall-clock drift). The frame
+/// producer applies the real futurity and consumption checks.
+#[cfg(feature = "native")]
+#[allow(dead_code)] // consumed by the STATE-003 wire-shape tests
+fn live_retry_deadline(messages: &[serde_json::Value]) -> Option<crate::native_progress::RetryState> {
+    live_retry_state_for_frame(messages, 0, 0, None).map(|(state, _)| state)
+}
+
+/// STATE-003 live token diagnostics: derive the optional `Tokens:` summary from
+/// the real resolved usage fact and the real `config.debug.turn_tokens` flag.
+/// With no flag or no usage, no summary (and therefore no footer row) is
+/// produced — never an invented zero token row.
+#[cfg(feature = "native")]
+fn live_token_summary(
+    usage: Option<&crate::native_chat_projection::SessionUsage>,
+    enabled: bool,
+) -> Option<crate::native_progress::TokenSummary> {
+    let usage = usage?;
+    if !enabled {
+        return None;
+    }
+    let step = crate::native_progress::TokenStep {
+        usage: crate::native_progress::TokenUsage {
+            input: usage.input,
+            output: usage.output,
+            reasoning: usage.reasoning.unwrap_or(0),
+            cache_read: usage.cached.unwrap_or(0),
+            cache_write: 0,
+        },
+        provider: usage.provider.clone().unwrap_or_default(),
+        model: usage.model.clone().unwrap_or_default(),
+    };
+    crate::native_progress::token_diagnostics(std::slice::from_ref(&step), true)
+}
+
+/// Resolve `config.debug.turn_tokens` from the real CLI config document (disk
+/// first, inline override second, last valid value wins). Absent/invalid config
+/// is `false`, so the token row is never shown without the real flag.
+#[cfg(feature = "native")]
+fn live_turn_tokens_enabled(cli_path: Option<&Path>, inline: Option<&str>) -> bool {
+    const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+    fn strip_jsonc(input: &str) -> String {
+        let chars: Vec<char> = input.chars().collect();
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_string {
+                out.push(c);
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_string = true;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                i += 2;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+            out.push(c);
+            i += 1;
+        }
+        out
+    }
+
+    fn read(text: &str) -> Option<bool> {
+        let clean = strip_jsonc(text);
+        let value: serde_json::Value = serde_json::from_str(&clean).ok()?;
+        value.get("debug")?.get("turn_tokens")?.as_bool()
+    }
+
+    let mut selected: Option<bool> = None;
+    if let Some(path) = cli_path {
+        let mut budget = crate::native_ui_budget::ReadBudget::default();
+        if let Ok(Some(text)) = budget.read(path, MAX_CONFIG_BYTES, "CLI config") {
+            if let Some(value) = read(&text) {
+                selected = Some(value);
+            }
+        }
+    }
+    if let Some(text) = inline.filter(|text| !text.is_empty() && text.len() <= MAX_CONFIG_BYTES) {
+        if let Some(value) = read(text) {
+            selected = Some(value);
+        }
+    }
+    selected.unwrap_or(false)
+}
+
 fn native_loop(
     memory: &[MemoryFile],
     mut live: Option<LiveSnapshot>,
@@ -10782,10 +10972,14 @@ fn native_loop(
     // 40 ms scanner accrues delta only across consecutive frames.
     let mut footer_frame_id: u64 = 0;
     let mut footer_last_ms: u64 = 0;
-    // STATE-003: the live retry deadline (`message.retry`). The Rust server
-    // emits no retry event, so this stays `None` unless a REAL retry state
-    // arrives; no countdown is ever fabricated from an ordinary error.
+    // STATE-003: the live retry deadline (`message.retry`). It stays `None`
+    // unless a REAL, future, unconsumed retry marker from the server arrives;
+    // no countdown is ever fabricated from an ordinary error. `footer_retry_key`
+    // is the marker currently installed; an error/settle edge moves it into
+    // `footer_retry_consumed` so durable history cannot relight a stale marker.
     let mut footer_retry: Option<crate::native_progress::RetryState> = None;
+    let mut footer_retry_key: Option<RetryMarkerKey> = None;
+    let mut footer_retry_consumed: Option<RetryMarkerKey> = None;
     // STATE-004: stable start time per running-shell subject id. Set once when
     // a shell is first observed running and cleared when it completes, so the
     // 3 s hint delay counts from the real start, not the frame clock.
@@ -10845,6 +11039,9 @@ fn native_loop(
     let animations = preferences.animations.unwrap_or(true);
     let cli_path = native_cli_config_path();
     let inline_cli = env::var("OPENCODE_CLI_CONFIG_CONTENT").ok();
+    // STATE-003: resolved `config.debug.turn_tokens` flag. The live footer
+    // shows token diagnostics only when this real config flag is set.
+    let turn_tokens_enabled = live_turn_tokens_enabled(cli_path.as_deref(), inline_cli.as_deref());
     let (configured_markdown, markdown_diagnostics) = crate::native_ui_preferences::UiPreferences::markdown_mode(cli_path.as_deref(), inline_cli.as_deref());
     for diagnostic in markdown_diagnostics { append_transcript(&mut transcript, format!("error: {diagnostic}")); }
     view.set_markdown_mode(match configured_markdown.as_deref() { Some("source") => crate::markdown_runs::MarkdownMode::Source, _ => crate::markdown_runs::MarkdownMode::Rendered });
@@ -12045,6 +12242,11 @@ fn native_loop(
                             settled = true;
                             // STATE-003: a settled turn clears the live footer
                             // error/retry so the countdown and error rows end.
+                            // Consume the marker so durable history cannot
+                            // relight a stale countdown on the next frame.
+                            if let Some(key) = footer_retry_key.take() {
+                                footer_retry_consumed = Some(key);
+                            }
                             footer_retry = None;
                             view.shell_footer_mut().set_error(None);
                             view.shell_footer_mut().set_retry(None);
@@ -12095,9 +12297,15 @@ fn native_loop(
                             // error line is suppressed); a `provider.free-limit`
                             // code owns the free-limit notice; any other error
                             // is the ordinary `Error:` line. NO retry is
-                            // fabricated: the server emits no `message.retry`,
-                            // and a countdown would suppress the real line
-                            // (`native_progress.rs:318-328`).
+                            // fabricated here: this edge carries no deadline.
+                            // A genuine retry comes only from a recorded server
+                            // `message.retry` part scanned from live history on
+                            // the next frame. Consume the currently installed
+                            // marker so the scan cannot re-install it and hide
+                            // this real error line again.
+                            if let Some(key) = footer_retry_key.take() {
+                                footer_retry_consumed = Some(key);
+                            }
                             footer_retry = None;
                             view.feed_live_error(
                                 code.as_deref(),
@@ -13309,11 +13517,47 @@ fn native_loop(
         footer_frame_id = footer_frame_id.saturating_add(1);
         let footer_delta_ms = footer_now_ms.saturating_sub(footer_last_ms);
         footer_last_ms = footer_now_ms;
+        // STATE-003: the retry deadline is a REAL server `message.retry` fact,
+        // never a countdown fabricated from an ordinary error (that would
+        // suppress the real error/free-limit line). It is installed only while
+        // genuinely in the future and not already consumed by an error/settle
+        // edge, and translated into the footer's elapsed-ms clock in this frame.
+        let frame_retry = live.as_ref().and_then(|snapshot| {
+            live_retry_state_for_frame(
+                &snapshot.raw_history,
+                live_unix_now_ms(),
+                footer_now_ms,
+                footer_retry_consumed,
+            )
+        });
+        match frame_retry {
+            Some((state, key)) => {
+                footer_retry = Some(state);
+                footer_retry_key = Some(key);
+            }
+            None => {
+                footer_retry = None;
+                footer_retry_key = None;
+            }
+        }
+        // STATE-003: token diagnostics are gated by the resolved real config
+        // flag and derived from live usage; no flag/usage yields no row.
+        let live_usage = if turn_tokens_enabled {
+            live.as_ref().and_then(|snapshot| {
+                crate::native_chat_projection::last_assistant_usage(
+                    &snapshot.raw_history,
+                    snapshot.session_revert_boundary.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
         {
             let footer = view.shell_footer_mut();
             footer.set_running(busy_now);
             footer.set_animations(animations);
             footer.set_retry(footer_retry.clone());
+            footer.set_tokens(live_token_summary(live_usage.as_ref(), turn_tokens_enabled));
             // Resolved `session.background` shortcut (`keybind.ts:129` default
             // `ctrl+b`); same hardcoded-default convention as the rail
             // shortcuts above. An empty value hides the hint.
@@ -23837,5 +24081,193 @@ mod p11_usage_context_window_tests {
         let catalog = vec![m("gpt-3.5", "openai", Some(4096))];
         let producer_identity = mr("anthropic", "claude-3");
         assert_eq!(usage_context_window(&catalog, &Some(producer_identity)), None);
+    }
+}
+
+/// STATE-002/003 live producer contracts at the CLI consumption seam. These
+/// drive the exact helpers `native_loop` calls each footer frame, so removing
+/// the wiring breaks a check instead of silently hiding the countdown/token
+/// rows. No deadline is ever fabricated from an ordinary error.
+#[cfg(all(test, feature = "native"))]
+mod state002_003_live_producer_tests {
+    use super::*;
+
+    /// STATE-003: a genuine future `message.retry` deadline from live history
+    /// becomes a real footer countdown row, and the same gated token summary
+    /// reaches a real footer `Tokens:` row.
+    #[test]
+    fn live_retry_producer_paints_a_countdown_row() {
+        let now = 1_700_000_000_000u64;
+        let messages = [serde_json::json!({"parts":[
+            {"type":"retry","attempt":2,"message":"rate limited","at_ms":now + 5_000}
+        ]})];
+        let (state, key) = live_retry_state_for_frame(&messages, now, 0, None)
+            .expect("a real future deadline");
+        assert_eq!(key, (now + 5_000, 2));
+        assert_eq!(state.message, "rate limited");
+        assert_eq!(state.at_ms, 5_000, "translated into the footer clock");
+
+        let mut view = crate::native_view::NativeView::new(100, 24);
+        view.shell_footer_mut().set_retry(Some(state));
+        let rows = view.footer_diagnostic_rows(0, 100);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Retrying in") && row.contains("rate limited")),
+            "live retry producer paints a countdown row: {rows:?}"
+        );
+
+        // The same gated token summary reaches a real footer row.
+        let usage = crate::native_chat_projection::SessionUsage {
+            input: 1_200,
+            output: 30,
+            cached: Some(0),
+            reasoning: None,
+            provider: Some("p".into()),
+            model: Some("m".into()),
+        };
+        view.shell_footer_mut()
+            .set_tokens(live_token_summary(Some(&usage), true));
+        let rows = view.footer_diagnostic_rows(0, 100);
+        assert!(
+            rows.iter().any(|row| row.contains("Tokens:")),
+            "live token diagnostics paint a Tokens row: {rows:?}"
+        );
+    }
+
+    /// STATE-003 negative control: an ordinary error with NO genuine server
+    /// `message.retry` deadline must keep its real `Error:` line and never
+    /// paint a fabricated countdown. The producer scans only real parts and
+    /// installs nothing when no deadline exists, so the error line survives.
+    #[test]
+    fn retry_no_fabricated_deadline_keeps_the_real_error_line() {
+        let messages = [serde_json::json!({"role":"assistant","parts":[
+            {"type":"text","text":"the turn failed"},
+            {"type":"error","error":{"message":"boom","code":"provider.error"}}
+        ]})];
+        assert!(live_retry_deadline(&messages).is_none());
+        let now = 1_700_000_000_000u64;
+        assert!(live_retry_state_for_frame(&messages, now, 0, None).is_none());
+
+        let mut view = crate::native_view::NativeView::new(100, 24);
+        view.feed_live_error(Some("provider.error"), "boom", 0);
+        view.shell_footer_mut().set_retry(None);
+        let rows = view.footer_diagnostic_rows(0, 100);
+        assert!(rows.iter().any(|row| row.contains("Error: boom")), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.contains("Retrying in")), "{rows:?}");
+    }
+
+    /// STATE-003 negative control for token diagnostics: the `Tokens:` row is
+    /// gated by the REAL resolved flag AND by a real usage fact. With the flag
+    /// off, or with no usage, no summary (and therefore no footer row) is
+    /// produced — never an invented zero token row.
+    #[test]
+    fn live_token_summary_is_gated_by_real_flag_and_usage() {
+        let usage = crate::native_chat_projection::SessionUsage {
+            input: 900,
+            output: 10,
+            cached: None,
+            reasoning: None,
+            provider: None,
+            model: None,
+        };
+        assert!(live_token_summary(Some(&usage), false).is_none());
+        assert!(live_token_summary(None, true).is_none());
+        assert!(live_token_summary(None, false).is_none());
+        assert!(live_token_summary(Some(&usage), true).is_some());
+    }
+
+    /// STATE-003 stale-marker control: a retry marker whose absolute deadline
+    /// is already in the past (or zero) is durable history, never a live
+    /// countdown. Installing it would paint a fake `Retrying in` row and
+    /// suppress the real error line, so the frame producer must skip it.
+    #[test]
+    fn past_or_zero_retry_marker_is_never_installed() {
+        let now = 1_700_000_000_000u64;
+        let messages = [
+            serde_json::json!({"parts":[{"type":"retry","attempt":1,"message":"late","at_ms":now.saturating_sub(1)}]}),
+            serde_json::json!({"parts":[{"type":"retry","attempt":1,"message":"zero","at_ms":0}]}),
+        ];
+        assert!(live_retry_state_for_frame(&messages, now, 10_000, None).is_none());
+    }
+
+    /// STATE-003 consumption contract: an error/settle edge consumes exactly
+    /// the installed marker so durable history cannot relight a stale countdown
+    /// and suppress the real error line. A genuinely new deadline (a different
+    /// marker) is still installed after the old one is consumed.
+    #[test]
+    fn retry_consumed_marker_is_not_relit_but_a_new_deadline_is() {
+        let now = 1_700_000_000_000u64;
+        let messages = [serde_json::json!({"parts":[
+            {"type":"retry","attempt":1,"message":"first","at_ms":now + 5_000}
+        ]})];
+        let (state, key) = live_retry_state_for_frame(&messages, now, 0, None)
+            .expect("first genuine deadline");
+        assert_eq!(key, (now + 5_000, 1));
+        assert_eq!(state.message, "first");
+        // The settled/error edge consumed this marker: the same durable row
+        // must never re-install a countdown over the real error line.
+        assert!(live_retry_state_for_frame(&messages, now, 0, Some(key)).is_none());
+
+        // A new real deadline is a different marker and is still installed.
+        let newer = [serde_json::json!({"parts":[
+            {"type":"retry","attempt":2,"message":"second","at_ms":now + 9_000}
+        ]})];
+        let (state2, key2) = live_retry_state_for_frame(&newer, now, 0, Some(key))
+            .expect("new genuine deadline");
+        assert_eq!(key2, (now + 9_000, 2));
+        assert_eq!(state2.message, "second");
+    }
+
+    /// STATE-002 CLI-side producer contract: the exact typed compaction part
+    /// the server publishes (status, partial summary, `cancelled`, request
+    /// usage) must project into `ChatPart::Compaction`. Locking the shape here
+    /// means a server wire drift breaks a CLI check, so live compaction status
+    /// can never silently stop reaching the transcript. A bare retry marker is
+    /// NOT mis-projected as a compaction row (both share the `compaction` role
+    /// on the wire).
+    #[test]
+    fn compaction_part_live_wire_projects_every_status_and_cancelled() {
+        for status in ["queued", "running", "completed", "failed", "cancelled"] {
+            let part = serde_json::json!({
+                "type": "compaction",
+                "status": status,
+                "providerNative": true,
+                "reason": "partial summary",
+                "cancelled": status == "cancelled",
+                "usage": {"input": 120, "output": 30},
+            });
+            let projected = crate::native_chat_projection::project_message(&serde_json::json!({
+                "role": "compaction",
+                "parts": [part],
+            }))
+            .expect("compaction message projects");
+            assert_eq!(projected.role, crate::native_view_chat::ChatRole::Compaction);
+            assert_eq!(
+                projected.parts,
+                vec![crate::native_view_chat::ChatPart::Compaction {
+                    reason: "partial summary".to_owned(),
+                    status: status.to_owned(),
+                    provider_native: true,
+                    cancelled: status == "cancelled",
+                    usage: Some((120, 30)),
+                }]
+            );
+        }
+        // A server `message.retry` marker on the same role is ignored by the
+        // compaction projection (it is consumed by the retry producer above).
+        let retry_only = crate::native_chat_projection::project_message(&serde_json::json!({
+            "role": "compaction",
+            "parts": [{"type":"retry","attempt":2,"message":"rate limited","at_ms":10_000}],
+        }));
+        match retry_only {
+            Some(message) => assert!(
+                !message.parts.iter().any(|p| matches!(
+                    p,
+                    crate::native_view_chat::ChatPart::Compaction { .. }
+                )),
+                "retry marker must not project as a compaction row"
+            ),
+            None => {}
+        }
     }
 }
