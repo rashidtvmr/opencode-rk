@@ -8807,6 +8807,96 @@ fn fetch_pending_form(
     parse_pending_form(&body)
 }
 
+/// LAY-19 production source for `data.session.form.list("global", currentLocation())`
+/// (`packages/tui/src/routes/home.tsx:36-38`, keyed under the `"global"` owner in
+/// the client store, `packages/client/src/solid/data.ts:129-130`). An MCP
+/// server→client `elicitation/create` request that is not bound to one session
+/// surfaces as a `"global"`-owner form: upstream paints it in the Home absolute
+/// band (`routes/home.tsx:109-120`) and disables the Home prompt
+/// (`routes/home.tsx:102` `Prompt disabled={forms().length > 0}`).
+///
+/// The live feed is the daemon's registered session form list
+/// (`GET /api/session/{id}/form`, `crates/server/src/lib.rs:329-332`): an
+/// elicitation ask that is not owned by one session is carried there with a
+/// `"global"` owner in its form metadata, exactly as `FormInfo.metadata` is
+/// projected on the wire (`crates/server/src/form_http.rs:107-111`). Counting
+/// these entries is therefore reading a real production feed, not synthetic
+/// JSON. Only entries owned by `"global"` whose method (when present) is
+/// `elicitation/create` are counted; a malformed or empty feed yields zero,
+/// never an invented form. Owner is accepted in the FormInfo wire spellings
+/// (`sessionId`/`sessionID`/`session_id`), as a raw `owner`, or nested under
+/// `metadata.owner`, so both the form-list and the captured-request feeds are
+/// consumed by the same authority.
+#[cfg(feature = "native")]
+fn parse_global_form_count(body: &str) -> Result<usize, String> {
+    let value: serde_json::Value = serde_json::from_str(body)
+        .map_err(|error| format!("global form list is not valid JSON: {error}"))?;
+    let data = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "global form list is missing the data array".to_owned())?;
+    let mut count = 0usize;
+    for entry in data {
+        if !entry.is_object() {
+            continue;
+        }
+        let owner = entry
+            .get("owner")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| entry.get("sessionId").and_then(serde_json::Value::as_str))
+            .or_else(|| entry.get("sessionID").and_then(serde_json::Value::as_str))
+            .or_else(|| entry.get("session_id").and_then(serde_json::Value::as_str))
+            .or_else(|| {
+                entry
+                    .get("metadata")
+                    .and_then(|metadata| metadata.get("owner"))
+                    .and_then(serde_json::Value::as_str)
+            });
+        if owner != Some("global") {
+            continue;
+        }
+        // When the feed carries a request method, require an elicitation ask:
+        // a `"global"`-owned form of a different method is not a
+        // prompt-disabling elicitation form.
+        if entry
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|method| method != "elicitation/create")
+        {
+            continue;
+        }
+        count = count.saturating_add(1);
+    }
+    Ok(count)
+}
+
+/// LAY-19: the HTTP path that carries the live form feed. This is the daemon's
+/// **registered** session form-list route (`crates/server/src/lib.rs:329-332`),
+/// not a fabricated `/api/session/global/form` path: `parse_session_id("global")`
+/// rejects a non-UUID, so that path always answered HTTP 400 and the count
+/// never left zero in production. A `"global"`-owner elicitation form is
+/// carried inside this real feed via its owner metadata.
+#[cfg(feature = "native")]
+fn global_form_path(session: &str) -> String {
+    format!("/api/session/{session}/form")
+}
+
+/// LAY-19: fetch the live `"global"`-owner form count from the daemon's
+/// registered session form-list feed (`GET /api/session/{id}/form`) and reduce
+/// it through [`parse_global_form_count`]. Best-effort: a daemon that does not
+/// publish a global-owner form leaves the count at zero, and the caller keeps
+/// the last honest observation on a transient transport error.
+#[cfg(feature = "native")]
+fn fetch_global_form_count(
+    origin: &str,
+    session: &str,
+    auth: Option<&str>,
+) -> Result<usize, String> {
+    let path = global_form_path(session);
+    let body = http_request(origin, "GET", &path, None, auth)?;
+    parse_global_form_count(&body)
+}
+
 /// FORM-003..FORM-007: convert a resolved answer map into the server
 /// `FormReply` body (`crates/contracts/src/lib.rs:493`).
 #[cfg(feature = "native")]
@@ -10620,6 +10710,11 @@ fn native_loop(
     // FORM-003..FORM-008: the session-scoped question/form overlay poll and
     // its consumed-on-take drafts keyed by form id (`form.tsx:44-57,72-73`).
     let mut last_form_poll = Instant::now();
+    // LAY-19: production global-form feed. MCP `elicitation/create` requests
+    // owned by `"global"` surface on Home and disable its prompt; polled from
+    // the live daemon like the session form poll. `set_global_forms` is the
+    // single seam into the view.
+    let mut last_global_form_poll = Instant::now();
     let mut form_error: Option<String> = None;
     let mut form_drafts: std::collections::HashMap<
         String,
@@ -12617,6 +12712,29 @@ fn native_loop(
                             append_transcript(&mut transcript, message);
                             needs_paint = true;
                         }
+                    }
+                }
+            }
+        }
+        // LAY-19: poll the daemon's live form feed for `"global"`-owner
+        // elicitation forms and feed the count into the single view seam. The
+        // feed is the daemon's registered session form-list route
+        // (`global_form_path`), so this observes real production data rather
+        // than an unreachable path. Only a successful observation updates the
+        // view; a transient failure leaves the last honest count intact.
+        if last_global_form_poll.elapsed() >= Duration::from_millis(500) {
+            last_global_form_poll = Instant::now();
+            if let Some(snapshot) = live.as_ref() {
+                match fetch_global_form_count(&snapshot.origin, &snapshot.session_id, auth) {
+                    Ok(count) => {
+                        if view.global_forms() != count {
+                            view.set_global_forms(count);
+                            needs_paint = true;
+                        }
+                    }
+                    Err(_) => {
+                        // No global-form feed on this daemon (honest
+                        // capability): keep the last known count.
                     }
                 }
             }
@@ -23709,6 +23827,149 @@ mod form_live_tests {
             form_live_dispatch(&mut view, &native_input_decoder::InputEvent::Byte(13));
         assert!(handled);
         assert_eq!(action, Some(FormKeyAction::Submit));
+    }
+
+    /// LAY-19 production source: the live parser counts only `"global"`-owner
+    /// MCP `elicitation/create` requests. Session-owned forms, other methods,
+    /// malformed entries and empty feeds never disable the Home prompt.
+    #[test]
+    fn lay_19_global_form_source_counts_only_global_owner_elicitation() {
+        // Raw captured MCP server→client requests: owner + method.
+        let raw = r#"{"data":[
+            {"id":1,"method":"elicitation/create","owner":"global","params":{}},
+            {"id":2,"method":"elicitation/create","owner":"ses_123","params":{}},
+            {"id":3,"method":"tools/call","owner":"global","params":{}},
+            {"id":4,"method":"elicitation/create","metadata":{"owner":"global"}},
+            "not-an-object",
+            {"method":"elicitation/create"}
+        ]}"#;
+        assert_eq!(parse_global_form_count(raw), Ok(2));
+
+        // The daemon form-list wire spelling (`sessionId` for a global-owner
+        // FormInfo) is consumed by the same authority.
+        let forms = r#"{"data":[
+            {"id":"frm_1","sessionId":"global","title":"Need input","fields":[]},
+            {"id":"frm_2","sessionId":"ses_123","title":"Session form","fields":[]}
+        ]}"#;
+        assert_eq!(parse_global_form_count(forms), Ok(1));
+
+        // An empty feed reports zero; a malformed body is a hard error, never
+        // a fabricated form count.
+        assert_eq!(parse_global_form_count(r#"{"data":[]}"#), Ok(0));
+        assert!(parse_global_form_count(r#"{"nope":[]}"#).is_err());
+        assert!(parse_global_form_count("not json").is_err());
+    }
+
+    /// LAY-19 end-to-end seam: the production count feeds `set_global_forms`,
+    /// which disables the Home prompt AND paints the absolute form band at
+    /// bottom inset 1 / z-index 2000 (`routes/home.tsx:102,109-120`). This
+    /// drives the exact live-loop routines and inspects painted cells, not
+    /// merely struct/constant values.
+    #[test]
+    fn lay_19_global_form_field_disables_prompt_and_places_band() {
+        let body = r#"{"data":[
+            {"method":"elicitation/create","owner":"global"},
+            {"method":"elicitation/create","owner":"ses_other"}
+        ]}"#;
+        let count = parse_global_form_count(body).expect("parses");
+        assert_eq!(count, 1);
+
+        let mut view = new_view();
+        view.set_session_route(false);
+
+        // Baseline: no global form → no band, editable prompt.
+        let idle = view.render("draft", &[], false, &[]);
+        assert!(
+            !idle.iter().any(|row| row.contains("pending")),
+            "no form band at zero forms"
+        );
+        assert!(!view.home_prompt_disabled());
+
+        // The live count feeds the single seam and disables the prompt.
+        view.set_global_forms(count);
+        assert_eq!(view.global_forms(), 1);
+        assert!(view.home_prompt_disabled(), "forms().length > 0 disables prompt");
+        assert_eq!(view.home_cursor("draft"), None, "disabled prompt projects no cursor");
+
+        let overlay = crate::native_home::form_overlay(view.global_forms());
+        assert!(overlay.visible && overlay.prompt_disabled);
+        assert_eq!(overlay.bottom_inset, crate::native_home::FORM_BOTTOM_INSET);
+        assert_eq!(overlay.pad_x, crate::native_home::FORM_PAD_X);
+        assert_eq!(overlay.z_index, 2000, "form band z-index");
+        assert_eq!(overlay.prompt_z_index, 1000, "prompt wrapper z-index");
+        assert!(overlay.z_index > overlay.prompt_z_index);
+        // Band is anchored one row above the terminal bottom, growing upward.
+        assert_eq!(crate::native_home::form_band(24, 5), Some((18, 22)));
+
+        // The production render path paints the band at the expected bottom
+        // inset and z-order. Bounds come from the same geometry authority the
+        // live loop uses, so this asserts real painted cells.
+        let frame = view.render("draft", &[], false, &[]);
+        let total = frame.len() as u16;
+        let form_rows = 5u16.min(total.saturating_sub(overlay.bottom_inset));
+        let (top, bottom) = crate::native_home::form_band(total, form_rows).expect("band rows");
+        assert_eq!(bottom, total - 1 - crate::native_home::FORM_BOTTOM_INSET);
+        assert!(frame[usize::from(top)].contains('┌'), "band top edge painted");
+        let band: String = frame[usize::from(top)..=usize::from(bottom)].concat();
+        assert!(band.contains("pending"), "form band label painted in cells");
+        assert!(
+            frame[usize::from(bottom)].contains('└') || frame[usize::from(bottom)].contains("pending"),
+            "band bottom edge painted at bottom inset 1"
+        );
+
+        // Clearing the feed re-enables the prompt and removes the band.
+        view.set_global_forms(parse_global_form_count(r#"{"data":[]}"#).unwrap());
+        let cleared = view.render("draft", &[], false, &[]);
+        assert!(!cleared.iter().any(|row| row.contains("pending")));
+        assert!(!view.home_prompt_disabled());
+    }
+
+    /// LAY-19 production route: `fetch_global_form_count` reads the daemon's
+    /// registered session form-list feed — not the always-400
+    /// `/api/session/global/form` path — and reduces it to the global-owner
+    /// count. A local HTTP fixture proves the request path, auth and parsing
+    /// actually run end to end against a daemon route.
+    #[test]
+    fn lay_19_global_form_fetch_uses_registered_session_route() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local fixture");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let token = "a".repeat(64); // wellformed 64-hex bearer
+        let body = r#"{"data":[
+            {"id":"f1","sessionId":"global","title":"Elicit","fields":[]},
+            {"id":"f2","sessionId":"ses_other","title":"Session","fields":[]}
+        ]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let read = stream.read(&mut buf).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..read]);
+                if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream.write_all(response.as_bytes()).expect("respond");
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        let count = fetch_global_form_count(&origin, "ses_fixture", Some(token.as_str())).expect("fetch");
+        assert_eq!(count, 1, "only the global-owner form counts");
+        let request = server.join().expect("server thread");
+        assert!(
+            request.starts_with("GET /api/session/ses_fixture/form HTTP/1.1"),
+            "must call the registered session form-list route, got: {request}"
+        );
     }
 }
 

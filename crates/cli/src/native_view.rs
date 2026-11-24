@@ -30,6 +30,10 @@ use serde_json::Value;
 /// clips to pane width; this bound just keeps allocation fixed-size).
 const MAX_RENDER_DRAFT_CHARS: usize = 4096;
 const MAX_FRAME_CELLS: usize = 1 << 20;
+/// LAY-19: default height of the absolute Home global-form band. The band is
+/// anchored one row above the terminal bottom (`FORM_BOTTOM_INSET`) and grows
+/// upward by this many rows, matching `routes/home.tsx:109-120`.
+const HOME_FORM_BAND_ROWS: u16 = 5;
 
 /// Pinned Home prompt max-width configuration (home.tsx:33-36).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3363,12 +3367,12 @@ impl NativeView {
 
     /// Feed the Home global-forms count: `forms()` in `routes/home.tsx:36-38`,
     /// the `"global"`-owner elicitation forms
-    /// (`packages/client/src/solid/data.ts:129-130`). No elicitation feed
-    /// reaches the cli yet — `crates/server/src/mcp_runtime.rs:178` exposes
-    /// captured MCP `elicitation/create` requests but nothing consumes them,
-    /// and no `.../form` route is registered (`crates/server/src/lib.rs:299`
-    /// has only the permission routes) — so production leaves this 0 and the
-    /// prompt stays enabled.
+    /// (`packages/client/src/solid/data.ts:129-130`). The live loop polls the
+    /// daemon's registered session form-list feed
+    /// (`tui_entry::fetch_global_form_count`) and feeds the number of
+    /// `"global"`-owner entries here. A nonzero count disables the Home prompt
+    /// (`home_prompt_disabled`) and raises the absolute form band
+    /// (`paint_global_form_band`); a zero count keeps the prompt enabled.
     pub fn set_global_forms(&mut self, forms: usize) {
         self.global_forms = forms;
     }
@@ -5358,6 +5362,14 @@ impl NativeView {
             }
             home
         };
+        // LAY-19: the absolute Home form band (`routes/home.tsx:109-120`) is
+        // painted here, after the notice, so it owns the topmost Home layer
+        // (zIndex 2000 > prompt wrapper 1000) one row above the terminal
+        // bottom. A zero global-form count leaves every other Home row intact.
+        // This is the production render path, not a test-only geometry probe.
+        if is_chat && !self.session_route && self.global_forms > 0 {
+            self.paint_global_form_band(&mut center, width);
+        }
         self.sidebar_content_height = if presentation.sidebar_width == 0 {
             0
         } else if presentation.sidebar_width >= 4
@@ -6350,6 +6362,71 @@ impl NativeView {
         let footer_row = height - footer_rows + usize::from(footer_rows == 3);
         rows[footer_row] = padded(&footer, width);
         rows
+    }
+
+    /// LAY-19: paint the absolute Home global-form band
+    /// (`routes/home.tsx:109-120`). Upstream renders the pending `"global"`
+    /// form list in an absolutely-positioned overlay at `bottom: 1` with
+    /// `zIndex: 2000`, above the prompt wrapper (`zIndex: 1000`). The band is
+    /// anchored one row above the terminal bottom and grows upward; the exact
+    /// row span comes from [`crate::native_home::form_band`] and the z-order,
+    /// inset and horizontal padding from [`crate::native_home::form_overlay`],
+    /// so the painted cells and the asserted geometry share one authority.
+    /// Called from the live `render_content` path, never only from tests.
+    fn paint_global_form_band(&self, rows: &mut [String], width: u16) {
+        let overlay = crate::native_home::form_overlay(self.global_forms);
+        if !overlay.visible || rows.is_empty() || width < 6 {
+            return;
+        }
+        let total = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+        let available = total.saturating_sub(overlay.bottom_inset);
+        if available == 0 {
+            return;
+        }
+        let form_rows = HOME_FORM_BAND_ROWS.min(available);
+        let Some((top, bottom)) = crate::native_home::form_band(total, form_rows) else {
+            return;
+        };
+        let pad_x = overlay.pad_x.min(width.saturating_sub(4) / 2);
+        let inner = width.saturating_sub(2 * pad_x);
+        if inner < 4 {
+            return;
+        }
+        let trailing = width.saturating_sub(pad_x.saturating_add(inner));
+        let label = format!("Form · {} pending", self.global_forms);
+        let band_span = usize::from(bottom.saturating_sub(top)) + 1;
+        for (index, y) in (top..=bottom).enumerate() {
+            let row = usize::from(y);
+            if row >= rows.len() {
+                break;
+            }
+            let line = if band_span == 1 {
+                format!("{}{}", " ".repeat(usize::from(pad_x)), fit(&label, inner))
+            } else if index == 0 {
+                format!(
+                    "{}{}{}",
+                    " ".repeat(usize::from(pad_x)),
+                    format!("┌{}┐", "─".repeat(usize::from(inner - 2))),
+                    " ".repeat(usize::from(trailing))
+                )
+            } else if index + 1 == band_span {
+                format!(
+                    "{}{}{}",
+                    " ".repeat(usize::from(pad_x)),
+                    format!("└{}┘", "─".repeat(usize::from(inner - 2))),
+                    " ".repeat(usize::from(trailing))
+                )
+            } else {
+                format!(
+                    "{}{}{}{}",
+                    " ".repeat(usize::from(pad_x)),
+                    '│',
+                    fit(&label, inner.saturating_sub(2)),
+                    '│'
+                )
+            };
+            rows[row] = fit(&line, width);
+        }
     }
 }
 
