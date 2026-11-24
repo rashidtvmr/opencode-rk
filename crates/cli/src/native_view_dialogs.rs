@@ -128,39 +128,128 @@ const MAX_BLOCK_LINES: usize = 16;
 /// the paint unbounded).
 const MAX_EXECUTE_BODY_ROWS: usize = 400;
 
-/// TOOL-011: the execute dialog's body rows (`dialog-execute.tsx:222-282`):
-/// gutter-numbered code rows and JSON-highlighted output as [`Role::Item`],
-/// the `Warnings:`/`Logs:` tail as [`Role::Description`]. Bounded by
-/// [`MAX_EXECUTE_BODY_ROWS`].
+/// One painted execute dialog body row with its classifier spans.
+struct ExecutePaintRow {
+    text: String,
+    role: crate::native_ui_style::Role,
+    spans: Vec<crate::tui_entry::native_turn::native_tool_rows::ExecuteSyntaxSpan>,
+}
+
+fn push_execute_paint_row(
+    rows: &mut Vec<ExecutePaintRow>,
+    text: String,
+    role: crate::native_ui_style::Role,
+    spans: Vec<crate::tui_entry::native_turn::native_tool_rows::ExecuteSyntaxSpan>,
+) {
+    if rows.len() < MAX_EXECUTE_BODY_ROWS {
+        rows.push(ExecutePaintRow { text, role, spans });
+    }
+}
+
+/// TOOL-011: the execute dialog's body rows (`dialog-execute.tsx:175-282`):
+/// bold `Code` / `Output` headings, gutter-numbered code and JSON output as
+/// [`crate::native_ui_style::Role::Item`], the `Warnings:`/`Logs:` tail as
+/// [`crate::native_ui_style::Role::Description`], and the upstream fallbacks
+/// (`Waiting for code...`, `Waiting for output...`, `No output`) when a block is
+/// empty. Code/JSON rows carry token spans routed through
+/// `markdown_runs::code_token_cell_spans`. Bounded by [`MAX_EXECUTE_BODY_ROWS`].
+fn execute_paint_rows(
+    width: usize,
+    execute: &crate::tui_entry::native_turn::native_tool_rows::ExecuteDialog,
+) -> Vec<ExecutePaintRow> {
+    use crate::native_ui_style::Role;
+    use crate::tui_entry::native_turn::native_tool_rows::{
+        execute_dialog_rows, execute_dialog_syntax_spans,
+    };
+
+    let mut rows: Vec<ExecutePaintRow> = Vec::new();
+
+    // Code block: bold heading, then guttered, syntax-classified rows.
+    push_execute_paint_row(&mut rows, "Code".to_owned(), Role::Heading, Vec::new());
+    if execute.code.is_empty() {
+        push_execute_paint_row(
+            &mut rows,
+            "Waiting for code...".to_owned(),
+            Role::Description,
+            Vec::new(),
+        );
+    } else {
+        let text = execute_dialog_rows(
+            &execute.code,
+            None,
+            None,
+            width,
+            execute.digits,
+            MAX_EXECUTE_BODY_ROWS,
+        );
+        let spans = execute_dialog_syntax_spans(
+            &execute.code,
+            None,
+            None,
+            width,
+            execute.digits,
+            MAX_EXECUTE_BODY_ROWS,
+        );
+        for (row, span) in text.into_iter().zip(spans) {
+            push_execute_paint_row(&mut rows, row, Role::Item, span);
+        }
+    }
+
+    // Output block: bold heading, JSON rows (classified) or plain text, then
+    // the lifecycle-appropriate empty fallback.
+    push_execute_paint_row(&mut rows, "Output".to_owned(), Role::Heading, Vec::new());
+    if let Some(json) = execute.output_json.as_deref().filter(|json| !json.is_empty()) {
+        let text = execute_dialog_rows("", Some(json), None, width, execute.digits, MAX_EXECUTE_BODY_ROWS);
+        let spans = execute_dialog_syntax_spans("", Some(json), None, width, execute.digits, MAX_EXECUTE_BODY_ROWS);
+        for (row, span) in text.into_iter().zip(spans) {
+            push_execute_paint_row(&mut rows, row, Role::Item, span);
+        }
+    } else if let Some(output) = execute.output.as_deref().filter(|text| !text.is_empty()) {
+        for row in execute_dialog_rows("", None, Some(output), width, 1, MAX_EXECUTE_BODY_ROWS) {
+            push_execute_paint_row(&mut rows, row, Role::Description, Vec::new());
+        }
+    } else {
+        let fallback = if execute.pending { "Waiting for output..." } else { "No output" };
+        push_execute_paint_row(&mut rows, fallback.to_owned(), Role::Description, Vec::new());
+    }
+
+    // `Warnings:`/`Logs:` tail stays plain and un-guttered.
+    if let Some(rest) = execute.output_rest.as_deref() {
+        for row in execute_dialog_rows("", None, Some(rest), width, 1, MAX_EXECUTE_BODY_ROWS) {
+            push_execute_paint_row(&mut rows, row, Role::Description, Vec::new());
+        }
+    }
+    rows
+}
+
 fn execute_body_rows(
     width: usize,
     execute: &crate::tui_entry::native_turn::native_tool_rows::ExecuteDialog,
 ) -> Vec<(String, crate::native_ui_style::Role)> {
-    use crate::native_ui_style::Role;
-    let mut rows: Vec<(String, Role)> = crate::tui_entry::native_turn::native_tool_rows::execute_dialog_rows(
-        &execute.code,
-        execute.output_json.as_deref(),
-        None,
-        width,
-        execute.digits,
-        MAX_EXECUTE_BODY_ROWS,
-    )
-    .into_iter()
-    .map(|row| (row, Role::Item))
-    .collect();
-    if let Some(rest) = execute.output_rest.as_deref() {
-        for row in crate::tui_entry::native_turn::native_tool_rows::execute_dialog_rows(
-            "",
-            None,
-            Some(rest),
-            width,
-            1,
-            MAX_EXECUTE_BODY_ROWS.saturating_sub(rows.len()),
-        ) {
-            rows.push((row, Role::Description));
-        }
-    }
-    rows
+    execute_paint_rows(width, execute)
+        .into_iter()
+        .map(|row| (row.text, row.role))
+        .collect()
+}
+
+/// Convert classifier spans into the `ChatRunSpan` representation the terminal
+/// painter already consumes for markdown runs. The `CODE | CODE_BLOCK` base
+/// keeps the `markdown.code` foreground on non-token cells while the `SYN_*`
+/// bits select the token colour; this is the same projection the chat fenced
+/// code painter uses (`native_view_chat.rs:2323-2359`).
+fn execute_spans_to_runs(
+    spans: &[crate::tui_entry::native_turn::native_tool_rows::ExecuteSyntaxSpan],
+) -> Vec<crate::native_view_chat::ChatRunSpan> {
+    use crate::native_view_chat::ChatRunSpan;
+    let base = crate::markdown_runs::CODE | crate::markdown_runs::CODE_BLOCK;
+    spans
+        .iter()
+        .map(|span| ChatRunSpan {
+            start: u16::try_from(span.start_cell).unwrap_or(u16::MAX),
+            end: u16::try_from(span.end_cell).unwrap_or(u16::MAX),
+            flags: base | span.flags,
+        })
+        .collect()
 }
 
 /// Which overlay is shown. Each kind has its own answer/cancel rules; see
@@ -642,6 +731,13 @@ pub struct DialogView {
     /// Shell focus target saved by the first open and restored after the last
     /// close (`ui/dialog.tsx:326-343,396-404`).
     focus: ModalFocus,
+    /// TOOL-011: painter-ready syntax spans for the last `layout()` pass,
+    /// aligned row-for-row with the returned `Line`s. Code/JSON rows carry
+    /// `CODE | CODE_BLOCK | SYN_*` runs classified by
+    /// `markdown_runs::code_token_cell_spans`; every other row carries none.
+    /// The terminal bridge consumes this beside the rows exactly as it
+    /// consumes `NativeView::chat_markdown_spans`.
+    dialog_spans: std::cell::RefCell<Vec<Vec<crate::native_view_chat::ChatRunSpan>>>,
 }
 
 impl Default for DialogView {
@@ -855,6 +951,7 @@ impl DialogView {
             modal: ModalLayer::new(),
             open_sequence: 0,
             focus: ModalFocus::new(0),
+            dialog_spans: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -2725,6 +2822,42 @@ impl DialogView {
         (!text.is_empty()).then(|| text.to_owned())
     }
 
+    /// TOOL-011: syntax spans for the open execute dialog body, aligned
+    /// row-for-row with `execute_body_rows`. Code and JSON rows carry token
+    /// spans from `markdown_runs::code_token_cell_spans`; headings, fallbacks
+    /// and the plain tail carry none. Empty when no execute dialog is open.
+    /// Exposed so a painter can colour the already-classified rows without
+    /// re-parsing the payload.
+    #[must_use]
+    pub fn execute_body_spans(
+        &self,
+        width: usize,
+    ) -> Vec<Vec<crate::tui_entry::native_turn::native_tool_rows::ExecuteSyntaxSpan>> {
+        self.dialog
+            .as_ref()
+            .filter(|dialog| dialog.kind == DialogKind::Execute)
+            .and_then(|dialog| dialog.execute.as_ref())
+            .map(|execute| {
+                execute_paint_rows(width, execute)
+                    .into_iter()
+                    .map(|row| row.spans)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// TOOL-011: painter-ready syntax spans for the last layout pass, aligned
+    /// row-for-row with the `Line`s returned by `render_styled`/`render`. Only
+    /// execute code/JSON rows carry `CODE | CODE_BLOCK | SYN_*` runs from
+    /// `markdown_runs::code_token_cell_spans`; every other row carries none.
+    /// The terminal bridge consumes these beside the rows exactly as it
+    /// consumes `NativeView::chat_markdown_spans`, so the classified tokens
+    /// colour the painted cells instead of falling back to flat role text.
+    #[must_use]
+    pub fn dialog_spans(&self) -> Vec<Vec<crate::native_view_chat::ChatRunSpan>> {
+        self.dialog_spans.borrow().clone()
+    }
+
     /// The visible dialog's kind, or `None` while closed. Used by the live
     /// loop to route Enter/Esc for a local (non-decision) dialog such as the
     /// MCP server list before calling [`DialogView::answer`].
@@ -3706,6 +3839,7 @@ impl DialogView {
         let width = metrics.width;
         let height = metrics.content_height;
         if height == 0 {
+            self.dialog_spans.borrow_mut().clear();
             return (Vec::new(), Vec::new(), None);
         }
         // Visibility is decided by the modal stack, not by leftover content:
@@ -3713,11 +3847,15 @@ impl DialogView {
         // (`packages/tui/src/ui/dialog.tsx:472-480`), so a dialog whose entry
         // was removed must paint nothing even before its content is dropped.
         if !self.modal.is_open() {
+            self.dialog_spans.borrow_mut().clear();
             return (Vec::new(), Vec::new(), None);
         }
         let mut hits = vec![None; height];
         let mut footer_row: Option<usize> = None;
         let mut lines = Vec::new();
+        // TOOL-011: spans collected beside the painted body rows and installed
+        // into `dialog_spans` at the end, aligned row-for-row with `lines`.
+        let mut body_spans: Option<(usize, Vec<Vec<crate::native_view_chat::ChatRunSpan>>)> = None;
         let line = |text, role| Line {text,role,detail_from:None};
         if let Some(dialog) = self.dialog.as_ref() {
             // Heading first: prioritized on short terminals. The new-designs
@@ -3814,13 +3952,21 @@ impl DialogView {
                                 if execute.failed { Role::Error } else { Role::Description },
                             ));
                             let viewport = height.saturating_sub(lines.len()).max(1);
-                            let body = execute_body_rows(width, execute);
+                            // Paint code/JSON rows from the same classified
+                            // model that carries their syntax spans, so the
+                            // spans land on the exact rows the painter emits
+                            // (after scroll windowing), not a discarded copy.
+                            let body = execute_paint_rows(width, execute);
                             let max = body.len().saturating_sub(viewport);
                             let start = dialog.execute_scroll.min(max);
                             let end = start.saturating_add(viewport);
-                            for (row, role) in body.into_iter().take(end).skip(start) {
-                                lines.push(line(row, role));
+                            let body_start = lines.len();
+                            let mut spans = Vec::new();
+                            for row in body.into_iter().take(end).skip(start) {
+                                spans.push(execute_spans_to_runs(&row.spans));
+                                lines.push(line(row.text, row.role));
                             }
+                            body_spans = Some((body_start, spans));
                         }
                         None => lines.push(line("execute — code and output".to_string(), Role::Description)),
                     }
@@ -4368,6 +4514,19 @@ impl DialogView {
         while lines.len() < height {
             lines.push(line(String::new(), Role::Description));
         }
+        // Install the painter-ready span plan beside the final rows. Only
+        // execute code/JSON rows carry runs; headings, fallbacks, the plain
+        // tail and every non-execute dialog carry none.
+        let mut spans_out: Vec<Vec<crate::native_view_chat::ChatRunSpan>> =
+            (0..lines.len()).map(|_| Vec::new()).collect();
+        if let Some((start, spans)) = body_spans {
+            for (offset, row_spans) in spans.into_iter().enumerate() {
+                if let Some(target) = spans_out.get_mut(start.saturating_add(offset)) {
+                    *target = row_spans;
+                }
+            }
+        }
+        *self.dialog_spans.borrow_mut() = spans_out;
         (lines.into_iter().map(|mut line| {
             line.text = visible_text(&line.text, width);
             line
@@ -4459,6 +4618,7 @@ impl DialogView {
         self.pending_attempt = 0;
         self.reject_stage = None;
         self.permission_save = Vec::new();
+        self.dialog_spans.borrow_mut().clear();
     }
 
     fn reconcile_closed_route(&mut self, route: ModalRoute) -> ModalRoute {
@@ -12295,6 +12455,129 @@ mod tool011_tests {
         view.close();
         assert_eq!(view.execute_copy_text(true), None);
         assert_eq!(view.execute_copy_text(false), None);
+    }
+
+    /// `dialog-execute.tsx:175-210`: the Code and Output headings are bold,
+    /// and an empty block shows its lifecycle-appropriate fallback.
+    #[test]
+    fn execute_011_bold_headings_and_empty_fallbacks() {
+        let mut view = DialogView::new();
+        view.open_execute(execute_dialog("running", "{}", "", false, None))
+            .expect("opens");
+        let lines = view.render_styled(80, 20);
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        let code = texts.iter().position(|text| *text == "Code").expect("Code heading");
+        let output = texts.iter().position(|text| *text == "Output").expect("Output heading");
+        assert!(code < output, "Code precedes Output: {texts:?}");
+        assert_eq!(lines[code].role, crate::native_ui_style::Role::Heading);
+        assert_eq!(lines[output].role, crate::native_ui_style::Role::Heading);
+        assert!(texts.contains(&"Waiting for code..."), "{texts:?}");
+        assert!(texts.contains(&"Waiting for output..."), "{texts:?}");
+        assert!(!texts.contains(&"No output"), "{texts:?}");
+        view.close();
+
+        let mut done = DialogView::new();
+        done.open_execute(execute_dialog("completed", "{}", "", false, None))
+            .expect("opens");
+        let texts = texts(&done.render_styled(80, 20));
+        assert!(texts.iter().any(|text| text == "No output"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Waiting for output..."), "{texts:?}");
+    }
+
+    /// The dialog body exposes the classifier spans so the painter can colour
+    /// code/JSON without re-parsing, and the rows stay aligned with the body.
+    #[test]
+    fn execute_011_dialog_body_exposes_classified_spans() {
+        let mut view = DialogView::new();
+        view.open_execute(execute_dialog(
+            "completed",
+            r#"{"code":"const a = 1"}"#,
+            "{\"ok\":true}",
+            false,
+            None,
+        ))
+        .expect("opens");
+        let spans = view.execute_body_spans(80);
+        let body = execute_body_rows(80, view.dialog.as_ref().unwrap().execute.as_ref().unwrap());
+        assert_eq!(spans.len(), body.len(), "spans align with body rows");
+        assert!(
+            spans.iter().flatten().any(|span| span.flags & crate::markdown_runs::SYN_KEYWORD != 0),
+            "`const` keyword classified: {spans:?}"
+        );
+        assert!(
+            spans.iter().flatten().any(|span| span.flags & crate::markdown_runs::SYN_STRING != 0),
+            "JSON string classified: {spans:?}"
+        );
+        view.close();
+        assert!(view.execute_body_spans(80).is_empty());
+    }
+
+    /// TOOL-011: the dialog publishes painter-ready spans on the exact rows
+    /// `render_styled` paints. A keyword token lands on the painted code row
+    /// with `CODE | CODE_BLOCK | SYN_KEYWORD`, and rows without code carry none.
+    #[test]
+    fn execute_011_dialog_spans_are_painter_ready() {
+        let mut view = DialogView::new();
+        view.open_execute(execute_dialog(
+            "completed",
+            r#"{"code":"const a = 1"}"#,
+            "{\"ok\":true}",
+            false,
+            None,
+        ))
+        .expect("opens");
+        let lines = view.render_styled(80, 20);
+        let spans = view.dialog_spans();
+        assert_eq!(spans.len(), lines.len(), "spans align with painted rows");
+        let code_row = lines
+            .iter()
+            .position(|line| line.text.contains("const a = 1"))
+            .expect("code row painted");
+        let keyword = spans[code_row]
+            .iter()
+            .find(|span| span.flags & crate::markdown_runs::SYN_KEYWORD != 0)
+            .expect("keyword run on the painted code row");
+        let start = usize::from(keyword.start);
+        let end = usize::from(keyword.end);
+        assert_eq!(&lines[code_row].text[start..end], "const");
+        assert_ne!(keyword.flags & crate::markdown_runs::CODE, 0);
+        assert_ne!(keyword.flags & crate::markdown_runs::CODE_BLOCK, 0);
+        // The title/heading row carries no syntax runs.
+        assert!(spans[0].is_empty(), "title row unstyled");
+        view.close();
+        assert!(view.dialog_spans().is_empty());
+    }
+
+    /// TOOL-011: the published span plan follows the scrolled body window.
+    /// Spans stay aligned with the painted rows and never land on a heading or
+    /// past the end of a line after the window moves, so the terminal bridge
+    /// colours exactly the code cells it paints.
+    #[test]
+    fn execute_011_dialog_spans_follow_scrolled_body() {
+        let mut view = DialogView::new();
+        let code: String = (1..=12).map(|n| format!("const v{n} = 1")).collect::<Vec<_>>().join("\n");
+        let args = serde_json::json!({ "code": code }).to_string();
+        view.open_execute(execute_dialog("completed", &args, "", false, None))
+            .expect("opens");
+        view.set_execute_scroll(3);
+        let lines = view.render_styled(80, 10);
+        let spans = view.dialog_spans();
+        assert_eq!(spans.len(), lines.len(), "spans align with painted rows");
+        let keyword_rows = spans
+            .iter()
+            .filter(|row| row.iter().any(|span| span.flags & crate::markdown_runs::SYN_KEYWORD != 0))
+            .count();
+        assert!(keyword_rows > 0, "scrolled body is still classified: {spans:?}");
+        for (line, row_spans) in lines.iter().zip(&spans) {
+            for span in row_spans {
+                let start = usize::from(span.start);
+                let end = usize::from(span.end);
+                assert!(start < end, "non-empty run: {span:?}");
+                assert!(end <= line.text.chars().count(), "run past painted row: {span:?} {line:?}");
+            }
+        }
+        view.close();
+        assert!(view.dialog_spans().is_empty());
     }
 }
 

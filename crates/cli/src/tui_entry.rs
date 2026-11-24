@@ -2535,6 +2535,10 @@ struct PaintCtx {
     /// pointer. `None` paints every card `raised.base`.
     hovered_row: Option<usize>,
     chat_markdown_spans: Vec<Vec<crate::native_view_chat::ChatRunSpan>>,
+    /// TOOL-011: classified syntax spans for the open execute dialog, aligned
+    /// with the painted modal rows (row 0 == `modal.content_y`). Empty for
+    /// every non-execute dialog, so the modal paint pass is unchanged there.
+    dialog_spans: Vec<Vec<crate::native_view_chat::ChatRunSpan>>,
     selection: Vec<(u32, u32, u32)>,
     appearance: crate::native_box_style::BoxAppearance,
     modal_box: crate::native_box_style::BoxId,
@@ -3080,6 +3084,7 @@ mod surface_paint_regressions {
             chat_row_classes: view.chat_row_classes().to_vec(),
             hovered_row: None,
             chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+            dialog_spans: Vec::new(),
             selection: Vec::new(),
             appearance: crate::native_box_style::BoxAppearance::default(),
             modal_box: crate::native_box_style::BoxId::Dialog,
@@ -3149,6 +3154,7 @@ mod surface_paint_regressions {
             chat_row_classes: view.chat_row_classes().to_vec(),
             hovered_row: None,
             chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+            dialog_spans: Vec::new(),
             selection: Vec::new(),
             appearance: crate::native_box_style::BoxAppearance::default(),
             modal_box: crate::native_box_style::BoxId::Dialog,
@@ -3247,6 +3253,7 @@ mod surface_paint_regressions {
             chat_row_classes: view.chat_row_classes().to_vec(),
             hovered_row: None,
             chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+            dialog_spans: Vec::new(),
             selection: Vec::new(),
             appearance: crate::native_box_style::BoxAppearance::default(),
             modal_box: crate::native_box_style::BoxId::Dialog,
@@ -3324,6 +3331,7 @@ mod surface_paint_regressions {
             chat_row_classes: view.chat_row_classes().to_vec(),
             hovered_row: None,
             chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+            dialog_spans: Vec::new(),
             selection: Vec::new(),
             appearance: crate::native_box_style::BoxAppearance::default(),
             modal_box: crate::native_box_style::BoxId::Dialog,
@@ -4127,6 +4135,7 @@ mod dialog19_chrome_paint_tests {
                 chat_row_classes: view.chat_row_classes().to_vec(),
                 hovered_row: None,
                 chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+                dialog_spans: Vec::new(),
                 selection: Vec::new(),
                 appearance: crate::native_box_style::BoxAppearance::default(),
                 modal_box: crate::native_box_style::BoxId::Dialog,
@@ -4334,6 +4343,7 @@ mod chat_surface_inset_tests {
                 chat_row_classes: view.chat_row_classes().to_vec(),
                 hovered_row: Some(row),
                 chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+                dialog_spans: Vec::new(),
                 selection: Vec::new(),
                 appearance: crate::native_box_style::BoxAppearance::default(),
                 modal_box: crate::native_box_style::BoxId::Dialog,
@@ -6821,6 +6831,36 @@ fn native_paint(
                         + u32::from(ctx.modal.content_width)
                 {
                     bg = accent;
+                }
+                // TOOL-011: classify code/JSON cells in the execute dialog with
+                // the same token colours the chat fenced-code painter uses.
+                // Dialog spans are row-local; translate through the modal
+                // content origin. Non-execute dialogs publish no spans, so
+                // their cells keep the role colour exactly as before.
+                if in_modal && styled_region.is_none() {
+                    let dialog_row = y.saturating_sub(u32::from(ctx.modal.content_y)) as usize;
+                    let dialog_cell = x.saturating_sub(u32::from(ctx.modal.content_x)) as usize;
+                    if let Some(row_spans) = ctx.dialog_spans.get(dialog_row) {
+                        for run_span in row_spans {
+                            if dialog_cell >= usize::from(run_span.start)
+                                && dialog_cell.saturating_add(usize::from(cells))
+                                    <= usize::from(run_span.end)
+                            {
+                                if let Some(markdown) = ctx.markdown.as_ref() {
+                                    if let Some(rgba) = markdown_run_paint_color(
+                                        markdown,
+                                        ctx.semantic.as_ref().map(|semantic| &semantic.syntax),
+                                        run_span.flags,
+                                        false,
+                                    ) {
+                                        let [r, g, b, a] = rgba;
+                                        fg = Rgba::new(r, g, b, a);
+                                    }
+                                }
+                                attributes |= run_attributes(run_span.flags);
+                            }
+                        }
+                    }
                 }
                 if (ctx.home || ctx.rail_prompt) && !in_modal {
                     if let Some((left, top, width, height)) = ctx.composer {
@@ -13669,6 +13709,7 @@ fn native_loop(
                     chat_row_classes: view.chat_row_classes().to_vec(),
                     hovered_row,
                     chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+                    dialog_spans: if dialog_open { view.dialogs.dialog_spans() } else { Vec::new() },
                     selection: selection.spans(),
                     appearance: appearance.style.clone(),
                     modal_box: if view.command_palette_open() {
@@ -16211,6 +16252,28 @@ fn native_loop(
                                 }
                                 needs_paint = true;
                                 continue;
+                            }
+                            // TOOL-010: clicking an execute *child* row toggles
+                            // that child's expansion (collapsed summary <->
+                            // tool + every input). The tool's header row owns
+                            // no child, so it falls through to the dialog
+                            // opener below, matching upstream where the root
+                            // opens details and a child toggles.
+                            if let Some(tool_index) = view.chat_tool_owner_at(usize::from(y)) {
+                                let row = usize::from(y);
+                                let mut first = row;
+                                while first > 0 && view.chat_tool_owner_at(first - 1) == Some(tool_index) {
+                                    first -= 1;
+                                }
+                                // `first` is the header row; body children start
+                                // at `first + 1`.
+                                if row > first {
+                                    let body_row = row - first - 1;
+                                    if crate::tui_entry::native_turn::native_tool_rows::toggle_execute_child_at(body_row).is_some() {
+                                        needs_paint = true;
+                                        continue;
+                                    }
+                                }
                             }
                             // TOOL-011: an execute tool row click opens the
                             // live content viewer (`index.tsx:3400-3414`
