@@ -2566,6 +2566,11 @@ struct PaintCtx {
     /// Caller's per-session title-pending fact (`data.session.title.pending`,
     /// `context/data.tsx:22-47`); `None` keeps the plain selected-BOLD paint.
     title_renaming: Option<Box<dyn Fn(&crate::native_navigation::SessionRef) -> bool>>,
+    /// TAB-24: clock-driven per-session pulse levels for this frame. Applied by
+    /// `native_paint` after the static status/attention paints are resolved so
+    /// the animated glow/sweep reaches the live indicator cells (horizontal
+    /// strip and vertical/compact rail). Empty keeps every paint byte-identical.
+    tab_pulse_facts: Vec<crate::native_tabs::TabPulseFact>,
     vertical_rail: Option<crate::native_tab_rail::RailFrame>,
     compact_tooltip: Option<crate::native_tab_rail::CompactTooltip>,
     context_menu: Option<crate::native_tab_context_menu::MenuFrame>,
@@ -3097,6 +3102,7 @@ mod surface_paint_regressions {
             page_panel: view.page_panel(),
             logo: None,
             tabs: None,
+            tab_pulse_facts: Vec::new(),
             animations: true,
             title_renaming: None,
             vertical_rail: None,
@@ -3166,6 +3172,7 @@ mod surface_paint_regressions {
             page_panel: view.page_panel(),
             logo: None,
             tabs: None,
+            tab_pulse_facts: Vec::new(),
             animations: true,
             title_renaming: None,
             vertical_rail: None,
@@ -3264,6 +3271,7 @@ mod surface_paint_regressions {
             page_panel: view.page_panel(),
             logo: None,
             tabs: None,
+            tab_pulse_facts: Vec::new(),
             animations: true,
             title_renaming: None,
             vertical_rail: None,
@@ -3341,6 +3349,7 @@ mod surface_paint_regressions {
             page_panel: view.page_panel(),
             logo: None,
             tabs: None,
+            tab_pulse_facts: Vec::new(),
             animations: true,
             title_renaming: None,
             vertical_rail: None,
@@ -4144,6 +4153,7 @@ mod dialog19_chrome_paint_tests {
                 page_panel: None,
                 logo: None,
                 tabs: None,
+                tab_pulse_facts: Vec::new(),
                 animations: true,
                 title_renaming: None,
                 vertical_rail: None,
@@ -4351,6 +4361,7 @@ mod chat_surface_inset_tests {
                 page_panel: None,
                 logo: None,
                 tabs: None,
+                tab_pulse_facts: Vec::new(),
                 animations: true,
                 title_renaming: None,
                 vertical_rail: None,
@@ -7111,24 +7122,37 @@ fn native_paint(
                     ctx.animations,
                 );
             }
+            // TAB-24: the vertical/compact rail's indicator is the spinner
+            // cell. Blend the same clock-driven levels keyed by session so the
+            // pulse is visible here too, not only in the horizontal strip.
+            if let crate::native_tab_rail::RailRowKind::Session(session) = &row.kind {
+                if let Some(fact) = ctx
+                    .tab_pulse_facts
+                    .iter()
+                    .find(|fact| &fact.session == session)
+                {
+                    fact.tint_rail_paint(&mut paint, &ctx.palette, ctx.semantic.as_ref());
+                }
+            }
             // Modal body cells were painted by the general row pass above.
             // Exclude their whole rectangle, not just the later border pass.
             paint_styled_rail_row(renderer, row, modal, paint, base_alpha)?;
         }
     }
     if let Some(tabs) = ctx.tabs.filter(|_| ctx.vertical_rail.is_none()) {
-        // TAB-24: when the caller supplies the title-pending fact, stamp the
-        // reduced-motion DIM over the resolved paints; otherwise keep the
-        // plain selected-BOLD row paint.
-        let tabs = match ctx.title_renaming.as_ref() {
-            Some(renaming) => tabs
-                .clone()
-                .with_row_colors_semantic(&ctx.palette, ctx.semantic.as_ref())
-                .with_title_renaming(renaming.as_ref(), ctx.animations),
-            None => tabs
-                .clone()
-                .with_row_colors_semantic(&ctx.palette, ctx.semantic.as_ref()),
-        };
+        // TAB-24: resolve static status/attention colours, stamp the
+        // reduced-motion title DIM, then blend the clock-driven pulse LAST.
+        // Applying the pulse after the re-colour is essential: the shared
+        // builder rebuilds every row paint from the static palette facts, so a
+        // pulse blended before it would be silently discarded.
+        let tabs = crate::native_tabs::resolve_frame_tabs(
+            tabs,
+            &ctx.palette,
+            ctx.semantic.as_ref(),
+            ctx.title_renaming.as_deref(),
+            ctx.animations,
+            &ctx.tab_pulse_facts,
+        );
         let fallback_fg = accent;
         let fallback_bg = dim(background, base_alpha);
         for (index, row) in tabs.rows.iter().enumerate() {
@@ -10561,6 +10585,15 @@ fn native_loop(
         crate::native_navigation::SessionRef,
         crate::native_tabs::TabStatus,
     > = std::collections::HashMap::new();
+    // TAB-24: one clock-driven `TabPulse` per open tab, advanced by each
+    // frame's elapsed wall time (`tab-pulse.tsx:632-637`). Held across frames so
+    // the sweep/glow phases stay continuous; pruned below when a tab closes so
+    // a stale tab can never fire a completion pulse.
+    let mut tab_pulses: std::collections::HashMap<
+        crate::native_navigation::SessionRef,
+        crate::native_tabs::TabPulse,
+    > = std::collections::HashMap::new();
+    let mut tab_pulse_now_ms: u64 = 0;
     let mut paste_queue = crate::native_paste::PasteQueue::new();
     let mut binding_generation: u64 = 0;
     // History pagination is deliberately separate from turn/completion
@@ -12655,9 +12688,15 @@ fn native_loop(
         // TAB-04: a busy tab (even a background one) drives the 80 ms spinner
         // cadence, so the loop must keep ticking while any open tab runs.
         let tab_spinner_animation = animations && crate::native_tabs::any_running(&navigation);
+        // TAB-24: keep the tick alive while a tab pulse is in flight so the
+        // clock advances to its next phase instead of freezing between input
+        // events. Computed from the previous frame's pulse state; an edge is
+        // picked up by the next tick, which is within one 80 ms step.
+        let tab_pulse_animation = animations && tab_pulses.values().any(|pulse| pulse.is_active());
         let busy_animation = worker.is_some() || model_load.is_some() || title_animation
             || toast.current().is_some()
-            || tab_spinner_animation;
+            || tab_spinner_animation
+            || tab_pulse_animation;
         let next_tick = u128::from(animation_start.now_ms()) / 80;
         if busy_animation && next_tick != animation_tick {
             animation_tick = next_tick;
@@ -13177,6 +13216,67 @@ fn native_loop(
                 if let Some(input) = tab_inputs.iter_mut().find(|tab| tab.session == session) {
                     input.marquee_offset = offset;
                 }
+            }
+        }
+        // TAB-24: advance each tab's clock-driven pulse renderable by this
+        // frame's elapsed wall time and resolve `on_level`/`sweep_level` into
+        // facts. `native_paint` blends them into the live indicator paint after
+        // the static status/attention colours are resolved, so reduced motion
+        // (all levels zero) leaves those colours and the pending-title DIM
+        // untouched (`tab-pulse.tsx:32-121,421-455,632-637`).
+        let pulse_now_ms = animation_start.now_ms() as u64;
+        // The first frame has no previous timestamp: do not hand a freshly
+        // constructed pulse the whole process uptime as its first delta.
+        let pulse_delta_ms = if tab_pulse_now_ms == 0 {
+            0
+        } else {
+            pulse_now_ms.saturating_sub(tab_pulse_now_ms)
+        };
+        tab_pulse_now_ms = pulse_now_ms;
+        let live_sessions: std::collections::HashSet<_> =
+            tab_inputs.iter().map(|input| input.session.clone()).collect();
+        tab_pulses.retain(|session, _| live_sessions.contains(session));
+        let mut pulse_facts: Vec<crate::native_tabs::TabPulseFact> = Vec::new();
+        for input in &tab_inputs {
+            // Upstream tabFeedbackColor precedence: attention > unread > flash.
+            let glow = crate::native_tabs::tab_glow_from_status(
+                input.flags.needs_attention,
+                input.unread,
+                input.prompt_pulse,
+            );
+            // `glow` and `running` are independent: upstream flashes an
+            // already-running tab rather than suppressing its sweep, so a busy
+            // tab keeps sweeping even while it carries attention/unread/flash.
+            let running = input.flags.busy;
+            let pulse = tab_pulses
+                .entry(input.session.clone())
+                .or_insert_with(crate::native_tabs::TabPulse::new);
+            pulse.set_enabled(animations);
+            pulse.set_glow(glow);
+            pulse.set_running(running);
+            pulse.advance(pulse_delta_ms);
+            pulse_facts.push(crate::native_tabs::TabPulseFact {
+                session: input.session.clone(),
+                glow: pulse.glow(),
+                error: input.unread_error,
+                on_level: pulse.on_level(),
+                sweep_level: pulse.sweep_level(),
+            });
+        }
+        // TAB-24: schedule the repaint tick from this frame's *current* pulse
+        // state, closing the one-frame gap left by the `tab_pulse_animation`
+        // check above (which reads the previous frame's state). An attention or
+        // unread glow has no busy spinner (`tab_spinner_animation` is false), so
+        // without this a freshly-latched pulse would sit at its first phase
+        // until unrelated input happened to wake the loop — the animation would
+        // never actually run. The tick computation is identical to the steady
+        // case, so a pulse already active in the earlier check does not double
+        // schedule (`animation_tick` is already current for this 80 ms slot).
+        if animations && tab_pulses.values().any(|pulse| pulse.is_active()) {
+            let pulse_tick = u128::from(animation_start.now_ms()) / 80;
+            if pulse_tick != animation_tick {
+                animation_tick = pulse_tick;
+                needs_paint = true;
             }
         }
         let frame_tabs = render_strip(&tab_inputs);
@@ -13712,6 +13812,7 @@ fn native_loop(
                         view.home_logo_region(draft_echo)
                     },
             tabs: Some(frame_tabs.clone()),
+            tab_pulse_facts: pulse_facts,
             semantic: theme.semantic.clone(),
             animations,
             title_renaming: Some(Box::new({
