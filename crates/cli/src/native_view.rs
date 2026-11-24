@@ -14,9 +14,11 @@
 use crate::native_children::{SubagentSession, SubagentsTab};
 use crate::native_dock::{
     ComposerDock, DockBlock, DockBody, DockBodyRow, DockKey, DockKeyOutcome, DockStatusCell,
-    DockStyle, DockTabId, MAX_DOCK_ROWS,
+    DockStyle, DockTabId, TerminalEffect, TerminalEntry, TerminalSelection, TerminalsTab,
+    MAX_DOCK_ROWS,
 };
 use crate::native_modal_layer::DialogRect;
+use crate::native_shell::{SessionDock, ShellAction};
 use crate::native_view_chat::ChatView;
 use crate::native_tabs::TabReservation;
 use crate::native_view_dialogs::DialogView;
@@ -30,6 +32,16 @@ use serde_json::Value;
 /// clips to pane width; this bound just keeps allocation fixed-size).
 const MAX_RENDER_DRAFT_CHARS: usize = 4096;
 const MAX_FRAME_CELLS: usize = 1 << 20;
+
+// CP-27: `composer.terminal.*` command ids are owned by the Terminals tab's
+// own layer (`terminals-tab.tsx:45-65`): up/down wrap over every terminal plus
+// the trailing New-terminal row, Enter selects the focused terminal or creates
+// a new one. The `composer.shell.*` ids live with the Shell tab's layer in
+// `native_shell::composer_shell`; this module deliberately does not redeclare
+// them, so key resolution has one source of truth per tab.
+const TERMINAL_UP_COMMAND: &str = "composer.terminal.up";
+const TERMINAL_DOWN_COMMAND: &str = "composer.terminal.down";
+const TERMINAL_SELECT_COMMAND: &str = "composer.terminal.select";
 
 /// Pinned Home prompt max-width configuration (home.tsx:33-36).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -285,8 +297,10 @@ pub struct NativeView {
     image_preview_enabled: bool,
     /// Composer auxiliary dock (`routes/session/composer/index.tsx`). The
     /// always-mounted Subagents and Shell tabs are registered; the guarded
-    /// Terminals tab remains unavailable until a live terminal-list producer is
-    /// wired (see `dock_block_for`).
+    /// Terminals tab is mounted for every live session (upstream always passes
+    /// the `terminals` context) via `set_live_terminals`, so its trailing
+    /// New-terminal row paints even when the daemon exposes no terminal records
+    /// (see `dock_block_for`).
     dock: ComposerDock,
     /// Active-session queued prompts shown above the composer.
     queued_prompts: crate::native_view_chat::QueueDock,
@@ -309,6 +323,24 @@ pub struct NativeView {
     live_shell_rows: Vec<crate::native_shell::ShellEntry>,
     /// Last non-empty output line per shell id, from the held live shells.
     live_shell_tails: Vec<(String, String)>,
+    /// CP-26: the Shell tab's own state model, fed from the live `/api/shell`
+    /// projection by `set_live_shell_rows`. It is the single source of the
+    /// painted running-only rows, the `output`/`kill` hints and the
+    /// `composer.shell.*` command actions (`shell-tab.tsx:20-22,34-47,52-60`).
+    session_shell: SessionDock,
+    /// CP-27: the Terminals tab's state model, fed from the session's terminal
+    /// records by `set_live_terminals`. Owns the visible/focused row and always
+    /// paints the trailing New-terminal row (`terminals-tab.tsx:71,105`).
+    terminals: TerminalsTab,
+    /// CP-27: daemon-visible terminal id last fed into the Terminals tab.
+    /// `TerminalsTab::activate` is an on-activation effect that also resets the
+    /// focused row, so it must not run on every poll or a user's up/down/hover
+    /// selection is overwritten every second (`terminals-tab.tsx:24-28`).
+    live_terminal_visible_id: Option<String>,
+    /// CP-27: whether the guarded Terminals tab is currently mounted. It is
+    /// mounted for every live session (not only when daemon terminal records
+    /// exist) so the always-present New-terminal row is reachable.
+    terminals_mounted: bool,
     /// Painted dock pointer targets `(x, y, cells)` in frame coordinates.
     dock_hit: Vec<(u16, u16, u16)>,
     chat_row_classes: Vec<crate::native_view_chat::ChatRowClass>,
@@ -1432,6 +1464,10 @@ impl NativeView {
             live_child_rows: Vec::new(),
             live_shell_rows: Vec::new(),
             live_shell_tails: Vec::new(),
+            session_shell: SessionDock::new(),
+            terminals: TerminalsTab::new(),
+            live_terminal_visible_id: None,
+            terminals_mounted: false,
             dock_hit: Vec::new(),
             chat_row_classes: Vec::new(),
             chat_text_bounds: Vec::new(),
@@ -2217,14 +2253,95 @@ impl NativeView {
         if entries == self.live_shell_rows && tails == self.live_shell_tails {
             return;
         }
+        // CP-26: feed the running-only Shell model from the same live rows.
+        // `SessionDock::set_shells` applies the `status == "running"` filter,
+        // clamps the selection and resolves the output/kill hints
+        // (`shell-tab.tsx:20-22,34-47,52-60`).
+        self.session_shell.set_shells(entries.clone());
+        self.sync_session_shell_dock();
         self.live_shell_rows = entries;
         self.live_shell_tails = tails;
+        self.refresh_dock_hints();
     }
 
     /// The retained live background-shell rows (`GET /api/shell` order).
     #[must_use]
     pub fn live_shell_rows(&self) -> &[crate::native_shell::ShellEntry] {
         &self.live_shell_rows
+    }
+
+    /// CP-27: feed the guarded Terminals tab from the session's terminal
+    /// records. `set_entries` refreshes the rows on every poll but preserves
+    /// the focused row; `activate` recomputes focus from the daemon-visible
+    /// ("current") terminal and therefore runs only on first mount or when
+    /// that visible id actually changes. This keeps a user's up/down/hover
+    /// selection from snapping back on the 1 s poll (`terminals-tab.tsx:24-28,
+    /// 80-106`). The tab is mounted for every live session so the always-present
+    /// New-terminal row is reachable even when the daemon reports no terminals.
+    pub fn set_live_terminals(
+        &mut self,
+        entries: Vec<TerminalEntry>,
+        visible_terminal_id: Option<&str>,
+    ) {
+        let visible_changed = self.live_terminal_visible_id.as_deref() != visible_terminal_id;
+        let first_mount = !self.terminals_mounted;
+        self.dock.set_terminals_enabled(true);
+        self.terminals.set_entries(entries);
+        if first_mount || visible_changed {
+            self.terminals.activate(visible_terminal_id);
+        }
+        self.live_terminal_visible_id = visible_terminal_id.map(str::to_owned);
+        self.terminals_mounted = true;
+        self.refresh_dock_hints();
+    }
+
+    /// CP-27: unmount the guarded Terminals tab and drop every terminal row
+    /// when a session has no terminal producer, so a later session never
+    /// inherits stale entries or an open tab from the previous one
+    /// (`index.tsx:129-131`, `terminals-tab.tsx:20-21` cleanup).
+    pub fn clear_live_terminals(&mut self) {
+        if !self.terminals_mounted {
+            return;
+        }
+        self.dock.set_terminals_enabled(false);
+        self.terminals.set_entries(Vec::new());
+        self.terminals.activate(None);
+        self.live_terminal_visible_id = None;
+        self.terminals_mounted = false;
+        self.refresh_dock_hints();
+    }
+
+    /// The live Terminals-tab model (for callers that need the selection).
+    #[must_use]
+    pub fn live_terminals(&self) -> &TerminalsTab {
+        &self.terminals
+    }
+
+    /// CP-27: upstream's `.catch(failure)` for terminal select/create
+    /// (`terminals-tab.tsx:14,36,39`) records the exact "Unable to load
+    /// terminal" toast on the model; the caller decides how to surface it.
+    pub fn terminals_fail(&mut self) {
+        self.terminals.fail();
+    }
+
+    /// CP-27: take the pending terminal failure toast, if any.
+    pub fn terminals_take_toast(&mut self) -> Option<String> {
+        self.terminals.take_toast()
+    }
+
+    /// Mirror the composer's open / Shell-active state into the shell model so
+    /// `composer.shell.*` commands are live only while the Shell tab owns the
+    /// dock (`shell-tab.tsx:63` `enabled: () => composer.active("shell")`).
+    fn sync_session_shell_dock(&mut self) {
+        if self.dock.is_active(DockTabId::Shell) {
+            if !self.session_shell.is_open()
+                || self.session_shell.active() != Some(DockTabId::Shell)
+            {
+                self.session_shell.open(Some(DockTabId::Shell));
+            }
+        } else if self.session_shell.is_open() {
+            self.session_shell.close();
+        }
     }
 
     /// CP-24: mirror the dock's active tab into the model unconditionally, so
@@ -2235,19 +2352,28 @@ impl NativeView {
     fn sync_dock_active(&mut self) {
         self.dock_tab
             .set_active(self.dock.is_active(DockTabId::Subagents));
+        // CP-26: the shell model follows the composer layer on the same
+        // transition (open, close or tab switch).
+        self.sync_session_shell_dock();
     }
 
-    /// CP-23: late-bind the live tab models to the composer's footer hints.
-    /// The shell tab has no live selection model in `NativeView` yet, so its
-    /// empty hint list is intentional (and matches upstream when nothing is
-    /// selected) rather than a fabricated output/kill row.
+    /// CP-23/CP-26: late-bind the live tab models to the composer's footer
+    /// hints. The Shell tab's `output`/`kill` hint pair comes from its real
+    /// selection and resolved keybinds (`shell-tab.tsx:52-60`): it is absent
+    /// while nothing is selected and renders a disabled keybind without a
+    /// fabricated fallback.
     fn refresh_dock_hints(&mut self) {
         self.dock.set_hints(
             DockTabId::Subagents,
             self.dock_tab
                 .hints(&crate::native_children::SubagentShortcuts::upstream_defaults()),
         );
-        self.dock.set_hints(DockTabId::Shell, Vec::new());
+        self.dock.set_hints(
+            DockTabId::Shell,
+            self.session_shell
+                .shells()
+                .hints(self.session_shell.shortcuts()),
+        );
     }
 
     fn sync_dock_rows(&mut self) {
@@ -2378,6 +2504,56 @@ impl NativeView {
         Some(action)
     }
 
+    /// CP-26: dispatch a `composer.shell.*` command id through the live Shell
+    /// tab model, but only while the Shell tab owns the dock
+    /// (`shell-tab.tsx:63`). `None` lets the key fall through to the composer
+    /// text path when the tab is not active.
+    #[must_use]
+    pub fn dock_shell_command(&mut self, id: &str) -> Option<ShellAction> {
+        if !self.dock.is_active(DockTabId::Shell) {
+            return None;
+        }
+        self.sync_session_shell_dock();
+        let action = self.session_shell.command(id);
+        if !matches!(action, ShellAction::None) {
+            self.dock_hit.clear();
+        }
+        self.refresh_dock_hints();
+        Some(action)
+    }
+
+    /// CP-27: dispatch a `composer.terminal.*` command while the Terminals tab
+    /// owns the dock. Up/down move the focused row (wrapping over every
+    /// terminal plus the New-terminal row); Enter selects the focused terminal
+    /// or creates a new one (`terminals-tab.tsx:45-65,71`). `None` when the tab
+    /// is not active or the id is unknown, so the key falls through.
+    #[must_use]
+    pub fn dock_terminal_command(&mut self, id: &str) -> Option<TerminalSelection> {
+        if !self.dock.is_active(DockTabId::Terminals) {
+            return None;
+        }
+        let noop = || TerminalSelection {
+            close_composer: false,
+            effect: TerminalEffect::Noop,
+        };
+        let selection = match id {
+            TERMINAL_UP_COMMAND => {
+                self.terminals.up();
+                noop()
+            }
+            TERMINAL_DOWN_COMMAND => {
+                self.terminals.down();
+                noop()
+            }
+            TERMINAL_SELECT_COMMAND => self.terminals.select(),
+            _ => return None,
+        };
+        if !matches!(&selection.effect, TerminalEffect::Noop) || selection.close_composer {
+            self.dock_hit.clear();
+        }
+        Some(selection)
+    }
+
     /// Painted dock pointer targets `(x, y, cells)` in frame coordinates.
     #[must_use]
     pub fn dock_hits(&self) -> &[(u16, u16, u16)] {
@@ -2405,9 +2581,28 @@ impl NativeView {
         true
     }
 
+    /// CP-27: first painted terminal row. `TerminalsTab` has no scroll state of
+    /// its own, so dodge that by passing `dock.block` only the window that
+    /// contains the focused row. Upstream's scrollbox keeps the focused row in
+    /// view by scrolling it to the bottom edge (`terminals-tab.tsx:80-106`);
+    /// the same pure window is used by painting and pointer hover so their row
+    /// indices agree. With five or fewer rows the window always starts at 0.
+    fn terminal_scroll_top(&self) -> usize {
+        let total = self.terminals.entries().len() + 1; // + New-terminal row
+        if total <= MAX_DOCK_ROWS {
+            return 0;
+        }
+        self.terminals
+            .selected()
+            .unwrap_or(0)
+            .saturating_sub(MAX_DOCK_ROWS - 1)
+    }
+
     /// Update the active composer list from a live pointer move.  The dock's
-    /// body starts after padding, title, and the separator row; output-tail
-    /// rows in the shell tab are deliberately not selectable.
+    /// body starts after padding, title, and the separator row. CP-26/CP-27:
+    /// the Shell and Terminals tabs now own live selection models, so a hover
+    /// selects their focused row just like upstream (`shell-tab.tsx:128`,
+    /// `terminals-tab.tsx:87`).
     pub fn dock_hover(&mut self, x: u16, y: u16, draft: &str) -> bool {
         let Some((_, composer_y, _, _)) = self.composer_region(draft) else { return false; };
         let inset = self.session_route_inset();
@@ -2421,47 +2616,38 @@ impl NativeView {
         let row = usize::from(y - body_y);
         match self.dock.active() {
             Some(DockTabId::Subagents) => !matches!(self.dock_tab.hover(row), crate::native_children::SubagentAction::None),
-            // Shell rows are currently rendered from the live snapshot rather
-            // than a retained ShellTab model; keep their pointer seam inert
-            // until that model is wired (the painter cannot otherwise expose
-            // a selected style without inventing state).
-            Some(DockTabId::Shell) => false,
+            // CP-26: `row` is viewport-relative, but the Shell body paints only
+            // `visible_rows` starting at `scroll_top` and marks the active row
+            // via `start + offset == selected` (`native_shell::SessionDock::shell_body`).
+            // Translate the painted offset to the absolute shell index before
+            // hovering, or a scrolled hover would select a different (often
+            // off-viewport) shell and `composer.shell.select` would target the
+            // wrong output (`shell-tab.tsx:128`).
+            Some(DockTabId::Shell) => {
+                let scroll_top = self.session_shell.shells().scroll_top();
+                !matches!(self.session_shell.hover(row + scroll_top), ShellAction::None)
+            }
+            // CP-27: hovering a terminal (or the New-terminal row) focuses it
+            // (`terminals-tab.tsx:87`). `row` is viewport-relative, so add the
+            // scroll offset to address the absolute terminal row.
+            Some(DockTabId::Terminals) => {
+                let index = row + self.terminal_scroll_top();
+                let changed = self.terminals.selected() != Some(index);
+                self.terminals.hover(Some(index));
+                changed
+            }
             _ => false,
         }
     }
 
     fn dock_block_for(&self, width: u16) -> Option<DockBlock> {
         let body = if self.dock.is_active(DockTabId::Shell) {
-            // TOOL-006: the live background-shell rows read by the Shell tab
-            // body; a running shell shows its command, a `running` status cell
-            // and its last output line.
-            let mut rows = Vec::new();
-            for entry in &self.live_shell_rows {
-                let running = entry.is_running();
-                rows.push({
-                    let mut row = DockBodyRow::new(
-                        entry.row_label().to_owned(),
-                        if running { DockStyle::ShellActive } else { DockStyle::ShellBase },
-                        false,
-                    );
-                    if running {
-                        row = row.with_status(DockStatusCell::new("running", DockStyle::ShellActive));
-                    }
-                    row
-                });
-                if running {
-                    if let Some((_, tail)) =
-                        self.live_shell_tails.iter().find(|(id, _)| *id == entry.id)
-                    {
-                        rows.push(DockBodyRow::new(tail.clone(), DockStyle::ShellBase, false));
-                    }
-                }
-            }
-            if rows.is_empty() {
-                DockBody::Empty(crate::native_shell::SHELL_EMPTY_TEXT.to_owned())
-            } else {
-                DockBody::Rows(rows)
-            }
+            // CP-26: the Shell body is produced by the live Shell model, so it
+            // lists only *running* shells, one row per command — the first line
+            // of a multiline command — and never an inline output tail. Output
+            // is opened through `composer.shell.select`, exactly as upstream's
+            // shell tab (`shell-tab.tsx:20-22,116-141`).
+            self.session_shell.shell_body()
         } else if self.dock.is_active(DockTabId::Subagents) {
             let rows = self.dock_tab.visible_rows();
             if rows.is_empty() {
@@ -2484,10 +2670,22 @@ impl NativeView {
                 )
             }
         } else if self.dock.is_active(DockTabId::Terminals) {
-            // CP-27 residual: the native runtime has no live terminal-list
-            // producer yet. Do not invent rows; keep this tab body absent until
-            // the session route exposes the daemon's terminal records.
-            return None;
+            // CP-27: every real terminal from the session's records, followed
+            // by the trailing New-terminal row. Active (focused) styling beats
+            // the current (visible) terminal's row (`terminals-tab.tsx:71,
+            // 80-106`). `TerminalsTab` keeps no scroll state, so window the
+            // rows here to keep the focused row inside the five-row scrollbox;
+            // `dock.block` below then paints that window unchanged.
+            let scroll_top = self.terminal_scroll_top();
+            let rows = self
+                .terminals
+                .rows()
+                .into_iter()
+                .skip(scroll_top)
+                .take(MAX_DOCK_ROWS)
+                .map(|row| DockBodyRow::new(row.label, row.style, row.active))
+                .collect();
+            DockBody::Rows(rows)
         } else {
             return None;
         };
@@ -11636,8 +11834,416 @@ mod composer_dock_tests {
         );
     }
 
-    // CP-27 residual: no live terminal-list producer exists in the native
-    // session loop, so the guarded Terminals tab is not advertised or painted.
+    /// Frame y of the first painted dock body row, computed exactly the way
+    /// `dock_hover` does so a pointer test addresses a known painted row.
+    fn dock_body_y(view: &NativeView, draft: &str) -> u16 {
+        let (_, composer_y, _, _) = view.composer_region(draft).expect("composer region");
+        let inset = view.session_route_inset();
+        let width = view.presentation().main_width.saturating_sub(2 * inset);
+        let block = view.dock_block_for(width).expect("dock block");
+        composer_y.saturating_sub(block.height()).saturating_add(3)
+    }
+
+    /// CP-26: the Shell body is produced by the live Shell model, so it lists
+    /// only `running` shells, one row per command (first line of a multiline
+    /// command) and never an inline output tail — output lives behind
+    /// `composer.shell.select` (`shell-tab.tsx:20-22,116-141`).
+    #[test]
+    fn cp26_dock_shell_body_lists_only_running_rows_without_tail() {
+        use crate::native_shell::{BackgroundShell, ShellEntry};
+        let mut view = view_with(children());
+        // A captured output tail is deliberately NOT a dock row: feed a held
+        // background shell whose accumulated output is that tail.
+        let held = BackgroundShell::new(
+            Some("run-1".to_owned()),
+            None,
+            Some("TAIL_MARKER_UNIQUE".to_owned()),
+            "running",
+            false,
+        );
+        view.set_live_shell_rows(
+            vec![
+                ShellEntry::new("run-1", "cargo test --locked", "running"),
+                ShellEntry::new("done", "already exited", "completed"),
+                ShellEntry::new("run-2", "python3 - <<'PY'\nTAIL_MARKER_UNIQUE", "running"),
+            ],
+            &[held],
+        );
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        let frame = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(frame.contains("cargo test --locked"), "{frame}");
+        assert!(frame.contains("python3 - <<'PY'"), "{frame}");
+        assert!(!frame.contains("TAIL_MARKER_UNIQUE"), "no inline tail: {frame}");
+        assert!(!frame.contains("already exited"), "completed shell hidden: {frame}");
+    }
+
+    /// CP-26: `composer.shell.select` / `composer.shell.kill` dispatch through
+    /// the live Shell model only while the Shell tab owns the dock, and the
+    /// output/kill hints follow the real selection.
+    #[test]
+    fn cp26_dock_shell_command_dispatches_output_and_kill() {
+        use crate::native_shell::{ShellAction, ShellEntry};
+        let mut view = view_with(children());
+        view.set_live_shell_rows(
+            vec![
+                ShellEntry::new("sh-a", "bun test", "running"),
+                ShellEntry::new("sh-b", "bun dev", "running"),
+                ShellEntry::new("sh-c", "gone", "exited"),
+            ],
+            &[],
+        );
+        // Inactive tab: the command is refused (key falls through).
+        view.toggle_dock();
+        assert_eq!(view.dock_shell_command("composer.shell.select"), None);
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        // Hints follow the live selection; the exited shell is not selectable.
+        let hints = view.dock.footer_hints();
+        assert!(hints.iter().any(|hint| hint.label == "output"));
+        assert!(hints.iter().any(|hint| hint.label == "kill"));
+        assert_eq!(
+            view.dock_shell_command("composer.shell.down"),
+            Some(ShellAction::Selected(1))
+        );
+        assert_eq!(
+            view.dock_shell_command("composer.shell.select"),
+            Some(ShellAction::Output("sh-b".into()))
+        );
+        assert_eq!(
+            view.dock_shell_command("composer.shell.kill"),
+            Some(ShellAction::Kill("sh-b".into()))
+        );
+    }
+
+    /// CP-26 regression: the Shell body paints only `visible_rows` from
+    /// `scroll_top`, marking active at `start + offset == selected`. A hover
+    /// must translate the viewport-relative row to the absolute shell index,
+    /// or a scrolled hover selects a different shell and `composer.shell.select`
+    /// opens the wrong output.
+    #[test]
+    fn cp26_scrolled_shell_hover_targets_the_painted_row() {
+        use crate::native_shell::{ShellAction, ShellEntry};
+        let mut view = view_with(children());
+        let entries: Vec<_> = (0..8)
+            .map(|i| ShellEntry::new(format!("s{i}"), format!("cmd{i}"), "running"))
+            .collect();
+        view.set_live_shell_rows(entries, &[]);
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        // Move the selection past the five-row scrollbox so scroll_top > 0.
+        for _ in 0..5 {
+            let _ = view.dock_shell_command("composer.shell.down");
+        }
+        assert_eq!(view.session_shell.shells().scroll_top(), 3, "scrolled body");
+        assert_eq!(view.session_shell.shells().selected(), 5);
+        // The top painted row is absolute shell index 3. Hovering it must
+        // select "s3", not the viewport-relative index 0 ("s0").
+        let body_y = dock_body_y(&view, "draft");
+        assert!(view.dock_hover(60, body_y, "draft"), "hover changed a row");
+        assert_eq!(
+            view.session_shell.shells().selected(),
+            3,
+            "hovered the painted shell, not the raw viewport row"
+        );
+        assert_eq!(
+            view.dock_shell_command("composer.shell.select"),
+            Some(ShellAction::Output("s3".into()))
+        );
+    }
+
+    /// CP-27: the Terminals body paints the session's real terminals plus the
+    /// New-terminal row, and activation marks the visible terminal as current
+    /// without losing the distinct focused row (`terminals-tab.tsx:71,80-106`).
+    #[test]
+    fn cp27_dock_terminals_body_lists_terminals_and_new_row() {
+        use crate::native_dock::{TerminalEntry, NEW_TERMINAL_LABEL};
+        let mut view = view_with(children());
+        view.set_live_terminals(
+            vec![
+                TerminalEntry::new("t1", Some("vim".into()), Some("editor".into())),
+                TerminalEntry::new("t2", None, Some("server".into())),
+            ],
+            Some("t2"),
+        );
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Terminals)
+        );
+        let frame = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(frame.contains("vim"), "{frame}");
+        assert!(frame.contains("server"), "{frame}");
+        assert!(frame.contains(NEW_TERMINAL_LABEL), "New row missing: {frame}");
+        assert_eq!(view.live_terminals().selected(), Some(1), "activate on visible");
+        let rows = view.live_terminals().rows();
+        assert!(rows[1].current, "visible terminal is the current row");
+        assert!(rows[1].active, "activation focuses the visible terminal row");
+        assert_eq!(rows.last().unwrap().label, NEW_TERMINAL_LABEL);
+    }
+
+    /// CP-27: up/down/Enter route through the live Terminals model to
+    /// `composer.terminal.*`, wrapping over the New-terminal row and emitting
+    /// select/create; refused when the Terminals tab is not active.
+    #[test]
+    fn cp27_dock_terminal_command_up_down_enter() {
+        use crate::native_dock::{TerminalEntry, TerminalEffect};
+        let mut view = view_with(children());
+        view.set_live_terminals(
+            vec![TerminalEntry::new("t1", Some("vim".into()), None)],
+            Some("t1"),
+        );
+        view.toggle_dock();
+        assert_eq!(view.dock_terminal_command("composer.terminal.select"), None);
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Terminals)
+        );
+        // One terminal + New row = two selectable rows; up wraps to the New row.
+        let selection = view
+            .dock_terminal_command("composer.terminal.up")
+            .expect("terminals owns the dock");
+        assert_eq!(selection.effect, TerminalEffect::Noop);
+        assert_eq!(view.live_terminals().selected(), Some(1));
+        let selection = view
+            .dock_terminal_command("composer.terminal.select")
+            .expect("terminals owns the dock");
+        assert!(selection.close_composer, "select closes the composer first");
+        assert_eq!(selection.effect, TerminalEffect::Create);
+        // Down from the New row wraps back to the real terminal; select picks it.
+        let _ = view.dock_terminal_command("composer.terminal.down");
+        assert_eq!(view.live_terminals().selected(), Some(0));
+        let selection = view
+            .dock_terminal_command("composer.terminal.select")
+            .expect("terminals owns the dock");
+        assert_eq!(selection.effect, TerminalEffect::Select("t1".into()));
+    }
+
+    /// CP-27: `activate` is an on-activation effect, so repeated daemon polls
+    /// with an unchanged visible terminal must not reset a user's focus. Only
+    /// `set_entries` runs per poll; focus survives until the daemon's visible
+    /// id actually changes (`terminals-tab.tsx:24-28`).
+    #[test]
+    fn cp27_terminal_selection_persists_across_repeated_feeds() {
+        use crate::native_dock::TerminalEntry;
+        let mut view = view_with(children());
+        let entries = || {
+            vec![
+                TerminalEntry::new("t1", Some("vim".into()), None),
+                TerminalEntry::new("t2", None, Some("server".into())),
+            ]
+        };
+        view.set_live_terminals(entries(), Some("t1"));
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Terminals)
+        );
+        // The user arrows from the visible terminal to the New-terminal row.
+        let _ = view.dock_terminal_command("composer.terminal.up");
+        assert_eq!(view.live_terminals().selected(), Some(2));
+        // Five 1 s daemon polls with the same visible id keep the focus.
+        for _ in 0..5 {
+            view.set_live_terminals(entries(), Some("t1"));
+            assert_eq!(
+                view.live_terminals().selected(),
+                Some(2),
+                "a poll reset the user's focused terminal row"
+            );
+        }
+        // A daemon change of the visible terminal DOES re-run activation.
+        view.set_live_terminals(entries(), Some("t2"));
+        assert_eq!(view.live_terminals().selected(), Some(1));
+    }
+
+    /// CP-27: a session with no terminal producer must not keep the previous
+    /// session's tab or rows; clearing unmounts the guarded tab and a later
+    /// feed remounts it from fresh daemon records.
+    #[test]
+    fn cp27_clear_live_terminals_unmounts_and_clears() {
+        use crate::native_dock::TerminalEntry;
+        let mut view = view_with(children());
+        view.set_live_terminals(
+            vec![TerminalEntry::new("t1", Some("vim".into()), None)],
+            Some("t1"),
+        );
+        assert!(view.dock.terminals_enabled());
+        assert_eq!(view.live_terminals().entries().len(), 1);
+        view.clear_live_terminals();
+        assert!(!view.dock.terminals_enabled(), "tab unmounted");
+        assert!(view.live_terminals().entries().is_empty(), "rows dropped");
+        assert_eq!(view.live_terminals().selected(), None);
+        // A fresh producer remounts the tab and re-activates from scratch.
+        view.set_live_terminals(
+            vec![TerminalEntry::new("t2", None, Some("fresh".into()))],
+            Some("t2"),
+        );
+        assert!(view.dock.terminals_enabled());
+        assert_eq!(view.live_terminals().entries().len(), 1);
+        assert_eq!(view.live_terminals().selected(), Some(0));
+    }
+
+    /// CP-27: select/create failure records the exact upstream toast on the
+    /// model, and it is consumed once by the caller that surfaces it.
+    #[test]
+    fn cp27_terminal_failure_toast_is_recorded_and_taken() {
+        use crate::native_dock::TERMINAL_FAILURE_TOAST;
+        let mut view = view_with(children());
+        assert_eq!(view.live_terminals().toast(), None);
+        view.terminals_fail();
+        assert_eq!(
+            view.live_terminals().toast(),
+            Some(TERMINAL_FAILURE_TOAST)
+        );
+        assert_eq!(
+            view.terminals_take_toast().as_deref(),
+            Some(TERMINAL_FAILURE_TOAST)
+        );
+        assert_eq!(view.live_terminals().toast(), None, "toast consumed once");
+    }
+
+    /// CP-27: against a daemon that emits no terminal records the Terminals
+    /// tab is still mounted, paints the always-present New-terminal row, and
+    /// routes Enter to a create request.
+    #[test]
+    fn cp27_dock_terminals_mounts_new_row_without_daemon_terminals() {
+        use crate::native_dock::{TerminalEffect, NEW_TERMINAL_LABEL};
+        let mut view = view_with(children());
+        // Exactly what the live loop feeds for a session payload with no
+        // terminal records: empty entries, no visible id.
+        view.set_live_terminals(Vec::new(), None);
+        assert!(view.dock.terminals_enabled(), "tab mounted for live session");
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Terminals)
+        );
+        let frame = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(frame.contains(NEW_TERMINAL_LABEL), "New row paints: {frame}");
+        // Up/down on the empty list still select the New-terminal row, and
+        // Enter creates a terminal rather than falling through.
+        let selection = view
+            .dock_terminal_command("composer.terminal.down")
+            .expect("terminals owns the dock");
+        assert_eq!(selection.effect, TerminalEffect::Noop);
+        assert_eq!(view.live_terminals().selected(), Some(0));
+        let selection = view
+            .dock_terminal_command("composer.terminal.select")
+            .expect("terminals owns the dock");
+        assert!(selection.close_composer);
+        assert_eq!(selection.effect, TerminalEffect::Create);
+    }
+
+    /// CP-27: a focused terminal past the five-row scrollbox is scrolled into
+    /// view and painted as active, instead of being clipped away by
+    /// `dock.block`. Pointer hover addresses the same absolute row the painter
+    /// uses (`scroll_top + viewport offset`).
+    #[test]
+    fn cp27_dock_terminals_scroll_keeps_focused_row_visible() {
+        use crate::native_dock::TerminalEntry;
+        let mut view = view_with(children());
+        let entries: Vec<_> = (0..8)
+            .map(|i| TerminalEntry::new(format!("t{i}"), None, Some(format!("term{i}"))))
+            .collect();
+        view.set_live_terminals(entries, Some("t6"));
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Terminals)
+        );
+        // Selected row 6 with 9 painted rows windows the view to rows 2..6,
+        // so the focused terminal is painted and the first two scroll out.
+        assert_eq!(view.terminal_scroll_top(), 2, "focused row scrolled into view");
+        let frame = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(frame.contains("term6"), "focused row painted: {frame}");
+        assert!(!frame.contains("term0"), "scrolled-out row hidden: {frame}");
+        assert!(view.live_terminals().rows()[6].active);
+        // The top painted row is absolute terminal index 2, not viewport row 0.
+        let body_y = dock_body_y(&view, "draft");
+        assert!(view.dock_hover(60, body_y, "draft"));
+        assert_eq!(view.live_terminals().selected(), Some(2));
+    }
+
+    /// CP-26: the live producer filters with `ShellEntry::is_running()`, which
+    /// is an exact match on `"running"` (`shell-tab.tsx:21`). A capitalised or
+    /// trailing-space status is a different value and must not be painted as a
+    /// live dock row, even though it still exists in the retained listing.
+    #[test]
+    fn cp26_shell_body_filters_exact_running_status_only() {
+        use crate::native_shell::ShellEntry;
+        let mut view = view_with(children());
+        view.set_live_shell_rows(
+            vec![
+                ShellEntry::new("exact", "EXACT_ONLY_CMD", "running"),
+                ShellEntry::new("caps", "CAPS_STATUS_CMD", "Running"),
+                ShellEntry::new("trail", "TRAIL_STATUS_CMD", "running "),
+                ShellEntry::new("done", "DONE_STATUS_CMD", "completed"),
+            ],
+            &[],
+        );
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        let frame = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(frame.contains("EXACT_ONLY_CMD"), "{frame}");
+        assert!(!frame.contains("CAPS_STATUS_CMD"), "{frame}");
+        assert!(!frame.contains("TRAIL_STATUS_CMD"), "{frame}");
+        assert!(!frame.contains("DONE_STATUS_CMD"), "{frame}");
+        // The retained live rows still hold every shell record; only the
+        // painted running-only model drops the non-matching statuses.
+        assert_eq!(view.live_shell_rows().len(), 4);
+        assert_eq!(view.session_shell.shells().entries().len(), 1);
+    }
+
+    /// CP-27: activation resolves the visible terminal by exact id. When the
+    /// daemon reports a visible id that is not among the session's terminal
+    /// records there is no focused row — upstream leaves the selection unset
+    /// (`terminals-tab.tsx:24-28`) — and never a fabricated current row.
+    #[test]
+    fn cp27_activate_unknown_visible_id_selects_no_row() {
+        use crate::native_dock::TerminalEntry;
+        let mut view = view_with(children());
+        view.set_live_terminals(
+            vec![TerminalEntry::new("t1", Some("one".into()), None)],
+            Some("not-in-session"),
+        );
+        assert_eq!(view.live_terminals().selected(), None);
+        let rows = view.live_terminals().rows();
+        assert!(!rows[0].current, "no fabricated current terminal");
+        assert!(!rows.iter().any(|row| row.active), "no focused row");
+        // The always-present New-terminal row is still painted.
+        assert_eq!(rows.len(), 2);
+    }
 
     // CP-24: the subagents-tab command ids dispatch through the live dock tab
     // while the Subagents tab owns the dock, and are refused (None) otherwise,

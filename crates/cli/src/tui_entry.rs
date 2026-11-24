@@ -10137,6 +10137,243 @@ fn subagent_key_command(event: &native_input_decoder::InputEvent) -> &'static st
     }
 }
 
+/// CP-26: map a composer-layer key to its Shell-tab command id
+/// (`shell-tab.tsx:70-109`): up/down move the selection, Enter opens the
+/// selected shell's output and Ctrl-D kills it. `ctrl+a` is NOT a shell
+/// command, so it falls through to the composer text path (`None`).
+#[cfg(feature = "native")]
+fn shell_key_command(event: &native_input_decoder::InputEvent) -> Option<&'static str> {
+    use native_input_decoder::InputEvent;
+    match event {
+        InputEvent::ArrowUp => Some("composer.shell.up"),
+        InputEvent::ArrowDown => Some("composer.shell.down"),
+        InputEvent::Byte(13 | 10) => Some("composer.shell.select"),
+        InputEvent::Byte(4) => Some("composer.shell.kill"),
+        _ => None,
+    }
+}
+
+/// CP-27: map a composer-layer key to its Terminals-tab command id
+/// (`terminals-tab.tsx:45-65`): up/down wrap over every terminal plus the
+/// New-terminal row, and Enter selects or creates.
+#[cfg(feature = "native")]
+fn terminal_key_command(event: &native_input_decoder::InputEvent) -> Option<&'static str> {
+    use native_input_decoder::InputEvent;
+    match event {
+        InputEvent::ArrowUp => Some("composer.terminal.up"),
+        InputEvent::ArrowDown => Some("composer.terminal.down"),
+        InputEvent::Byte(13 | 10) => Some("composer.terminal.select"),
+        _ => None,
+    }
+}
+
+/// CP-27: read the first string-valued key from a JSON object. Upstream's
+/// terminal payloads use camelCase (`foregroundProcess`), while older daemon
+/// projections use snake_case; both are accepted so a producer is never missed
+/// purely on a field-name mismatch (`terminals-tab.tsx:105`).
+#[cfg(feature = "native")]
+fn json_first_str<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+}
+
+/// CP-27: strictly parse the session's terminal records from a daemon JSON
+/// payload. `None` means "no terminal records in this payload" — the live loop
+/// still mounts the tab via [`live_terminal_projection`], so this never hides
+/// the New-terminal row. Both a top-level array and a session-nested one are
+/// accepted so the producer tracks whichever shape the daemon uses
+/// (`GET /api/sessions/{id}` ACKs nest the session under `session`). The
+/// visible/current terminal id marks the "current" row
+/// (`terminals-tab.tsx:80-106`).
+#[cfg(feature = "native")]
+fn parse_live_terminals(
+    value: &serde_json::Value,
+) -> Option<(Vec<crate::native_dock::TerminalEntry>, Option<String>)> {
+    let source = if value.get("terminals").is_some() {
+        value
+    } else {
+        value.get("session")?
+    };
+    let rows = source.get("terminals")?.as_array()?;
+    let entries = rows
+        .iter()
+        .filter_map(|row| {
+            let id = json_first_str(row, &["id"])?.to_owned();
+            if id.is_empty() {
+                return None;
+            }
+            let foreground_process =
+                json_first_str(row, &["foregroundProcess", "foreground_process"]).map(str::to_owned);
+            let title = json_first_str(row, &["title"]).map(str::to_owned);
+            Some(crate::native_dock::TerminalEntry::new(
+                id,
+                foreground_process,
+                title,
+            ))
+        })
+        .collect();
+    let visible_id = json_first_str(
+        source,
+        &[
+            "visible_terminal_id",
+            "visibleTerminalId",
+            "visibleTerminalID",
+            "current_terminal_id",
+            "currentTerminalId",
+            "currentTerminalID",
+        ],
+    )
+    .filter(|id| !id.is_empty())
+    .map(str::to_owned);
+    Some((entries, visible_id))
+}
+
+/// CP-27: the total projection used by the live session loop. Strict parsing
+/// (`parse_live_terminals`) proves whether a `terminals` field exists; the
+/// composer Terminals tab, however, is mounted for *every* live session in
+/// upstream (`props.terminals` is the session's terminal context), and always
+/// paints the trailing New-terminal row (`terminals-tab.tsx:71,105`). A session
+/// payload without terminal records therefore yields an empty list rather than
+/// skipping the mount: real daemon terminals are painted when present, and no
+/// row is ever invented when absent.
+#[cfg(feature = "native")]
+fn live_terminal_projection(
+    value: &serde_json::Value,
+) -> (Vec<crate::native_dock::TerminalEntry>, Option<String>) {
+    parse_live_terminals(value).unwrap_or_default()
+}
+
+#[cfg(all(test, feature = "native"))]
+mod cp26_cp27_dock_producer_tests {
+    use super::*;
+    use native_input_decoder::InputEvent;
+
+    // CP-26: only composer-layer keys the Shell tab owns map to shell
+    // commands; ctrl+a (a composer text chord) must stay unclaimed.
+    #[test]
+    fn cp26_dock_shell_key_command_mapping_is_exact() {
+        assert_eq!(
+            shell_key_command(&InputEvent::ArrowUp),
+            Some("composer.shell.up")
+        );
+        assert_eq!(
+            shell_key_command(&InputEvent::ArrowDown),
+            Some("composer.shell.down")
+        );
+        assert_eq!(
+            shell_key_command(&InputEvent::Byte(13)),
+            Some("composer.shell.select")
+        );
+        assert_eq!(
+            shell_key_command(&InputEvent::Byte(10)),
+            Some("composer.shell.select")
+        );
+        assert_eq!(
+            shell_key_command(&InputEvent::Byte(4)),
+            Some("composer.shell.kill")
+        );
+        assert_eq!(shell_key_command(&InputEvent::Byte(1)), None);
+    }
+
+    // CP-27: the Terminals tab claims only up/down/Enter; other keys fall
+    // through to the composer.
+    #[test]
+    fn cp27_dock_terminal_key_command_mapping_is_exact() {
+        assert_eq!(
+            terminal_key_command(&InputEvent::ArrowUp),
+            Some("composer.terminal.up")
+        );
+        assert_eq!(
+            terminal_key_command(&InputEvent::ArrowDown),
+            Some("composer.terminal.down")
+        );
+        assert_eq!(
+            terminal_key_command(&InputEvent::Byte(13)),
+            Some("composer.terminal.select")
+        );
+        assert_eq!(terminal_key_command(&InputEvent::Byte(4)), None);
+        assert_eq!(terminal_key_command(&InputEvent::Byte(1)), None);
+    }
+
+    // CP-27: the producer reads only daemon-reported terminal records and the
+    // visible terminal id; a missing producer mounts nothing.
+    #[test]
+    fn cp27_dock_parse_live_terminals_from_daemon_payload() {
+        let payload = serde_json::json!({
+            "terminals": [
+                {"id": "t1", "foreground_process": "vim", "title": "editor"},
+                {"id": "t2", "title": "server"},
+                {"id": "", "title": "ignored"}
+            ],
+            "visible_terminal_id": "t2"
+        });
+        let (entries, visible) = parse_live_terminals(&payload).expect("producer present");
+        assert_eq!(entries.len(), 2, "empty ids are dropped");
+        assert_eq!(entries[0].label(), "vim", "foreground process wins");
+        assert_eq!(entries[1].label(), "server", "title fallback");
+        assert_eq!(visible.as_deref(), Some("t2"));
+
+        let nested = serde_json::json!({
+            "session": {
+                "terminals": [{"id": "t9", "title": "nested"}],
+                "visible_terminal_id": "t9"
+            }
+        });
+        let (nested_entries, nested_visible) =
+            parse_live_terminals(&nested).expect("nested producer present");
+        assert_eq!(nested_entries.len(), 1);
+        assert_eq!(nested_visible.as_deref(), Some("t9"));
+
+        // Upstream camelCase fields are accepted too: the daemon may emit
+        // `foregroundProcess` and `currentTerminalId` instead of the
+        // snake_case spellings (`terminals-tab.tsx:80-106`).
+        let camel = serde_json::json!({
+            "terminals": [
+                {"id": "c1", "foregroundProcess": "top", "title": "ignored"}
+            ],
+            "currentTerminalId": "c1"
+        });
+        let (camel_entries, camel_visible) =
+            parse_live_terminals(&camel).expect("camelCase producer present");
+        assert_eq!(camel_entries.len(), 1);
+        assert_eq!(camel_entries[0].label(), "top", "camelCase process wins");
+        assert_eq!(camel_visible.as_deref(), Some("c1"));
+
+        // A missing producer proves nothing to the strict parser.
+        assert!(parse_live_terminals(&serde_json::json!({"state": "idle"})).is_none());
+        assert!(parse_live_terminals(&serde_json::json!({
+            "session": {"state": "idle"}
+        }))
+        .is_none());
+    }
+
+    // CP-27: a session payload without terminal records must still feed an
+    // empty producer so the Terminals tab mounts and paints the always-present
+    // New-terminal row; malformed bodies are non-fatal too.
+    #[test]
+    fn cp27_dock_terminals_projection_mounts_without_daemon_terminals() {
+        let shipped = serde_json::json!({
+            "session": {
+                "id": "ses_1",
+                "title": "chat",
+                "created_at": 1,
+                "updated_at": 2,
+                "messages": []
+            }
+        });
+        // The strict parser correctly reports "no terminal records"...
+        assert!(parse_live_terminals(&shipped).is_none());
+        // ...but the total projection feeds an empty list, never a failure.
+        let (entries, visible) = live_terminal_projection(&shipped);
+        assert!(entries.is_empty(), "no invented terminal rows");
+        assert_eq!(visible, None);
+
+        let (entries, visible) = live_terminal_projection(&serde_json::json!(null));
+        assert!(entries.is_empty());
+        assert_eq!(visible, None);
+    }
+}
+
 /// CP-28: the live footer shortcut hints (`prompt/footer.tsx:99-120`). Both
 /// chords ARE dispatched live: `command.palette.show` on the hardcoded Ctrl-P
 /// byte (`16 =>` in the input loop) and `agent.cycle` on
@@ -11279,13 +11516,35 @@ fn native_loop(
                             }
                         }
                         // The painted seam: the dock's Shell tab reads the
-                        // live rows (command + status + output tail) that this
-                        // scan just advanced.
+                        // live rows (command + status) that this scan just
+                        // advanced. `set_live_shell_rows` feeds the running-only
+                        // Shell model (`SessionDock::set_shells`) that paints
+                        // the body and answers `composer.shell.*`.
                         if let Ok(entries) = crate::native_shell::parse_live_shell_entries(&value) {
                             view.set_live_shell_rows(entries, &live_shells);
                         }
                     }
                 }
+                // CP-27: the session's terminal records are the producer for
+                // the guarded Terminals tab. This GET stays INSIDE the
+                // SHELL_POLL_INTERVAL_MS gate above, so the feed runs at ~1 s
+                // cadence instead of once per frame/keystroke. The tab mounts
+                // for every live session: the total projection paints real
+                // daemon terminals when present and otherwise only the
+                // always-present New-terminal row — never an invented row.
+                let (terminal_entries, terminal_visible) = match http_request(
+                    &snapshot.origin,
+                    "GET",
+                    &format!("/api/sessions/{}", snapshot.session_id),
+                    None,
+                    auth,
+                ) {
+                    Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
+                        .map(|value| live_terminal_projection(&value))
+                        .unwrap_or_default(),
+                    Err(_) => (Vec::new(), None),
+                };
+                view.set_live_terminals(terminal_entries, terminal_visible.as_deref());
             }
             view_ack.observe(
                 true,
@@ -11310,6 +11569,11 @@ fn native_loop(
                     }
                 }
             }
+        } else {
+            // CP-27: with no active session there is no terminal context, so
+            // unmount the guarded tab and drop stale rows instead of letting a
+            // later session inherit them.
+            view.clear_live_terminals();
         }
         // Persist the open-tab order/titles whenever open/close/move/rename
         // changed them. One small bounded write per actual change; titles are
@@ -14356,6 +14620,114 @@ fn native_loop(
                 native_input_decoder::InputEvent::ArrowUp
                 | native_input_decoder::InputEvent::ArrowDown
                 | native_input_decoder::InputEvent::Byte(13 | 10 | 4 | 1) => {
+                    // CP-26/CP-27: route the list keys to whichever tab owns
+                    // the dock. Only the active tab's commands are live; every
+                    // other key falls through to the composer text path.
+                    match view.dock_active_tab() {
+                        Some(crate::native_dock::DockTabId::Shell) => {
+                            if let Some(command) = shell_key_command(&event) {
+                                if let Some(action) = view.dock_shell_command(command) {
+                                    match action {
+                                        crate::native_shell::ShellAction::Output(id) => {
+                                            // `composer.shell.select` opens the
+                                            // selected shell's output. Surface
+                                            // the captured output truthfully in
+                                            // the transcript; the held shells are
+                                            // the only source of those bytes.
+                                            let output = live_shells
+                                                .iter()
+                                                .find(|shell| shell.shell_id() == Some(id.as_str()))
+                                                .and_then(crate::native_shell::BackgroundShell::output_text)
+                                                .unwrap_or_default();
+                                            append_transcript(
+                                                &mut transcript,
+                                                format!("shell {id} output: {output}"),
+                                            );
+                                        }
+                                        crate::native_shell::ShellAction::Kill(id) => {
+                                            // `composer.shell.kill` is upstream's
+                                            // `client.api.shell.remove({ id })`.
+                                            // The command is dispatched live and
+                                            // the real daemon request is issued. A
+                                            // non-2xx status (this build's server
+                                            // has no DELETE shell route, so it
+                                            // returns 405) is surfaced honestly
+                                            // rather than faking a local removal
+                                            // that the next poll would restore.
+                                            if let Some(snapshot) = live.as_ref() {
+                                                let path = format!("/api/shell/{id}");
+                                                match http_request_with_status(
+                                                    &snapshot.origin,
+                                                    "DELETE",
+                                                    &path,
+                                                    None,
+                                                    auth,
+                                                ) {
+                                                    Ok((_, status)) if !(200..300).contains(&status) => {
+                                                        append_transcript(
+                                                            &mut transcript,
+                                                            format!("error: kill shell {id}: daemon returned HTTP {status}"),
+                                                        );
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(error) => {
+                                                        append_transcript(
+                                                            &mut transcript,
+                                                            format!("error: kill shell {id}: {error}"),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        crate::native_shell::ShellAction::CloseComposer => {
+                                            view.toggle_dock();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                needs_paint = true;
+                                continue;
+                            }
+                        }
+                        Some(crate::native_dock::DockTabId::Terminals) => {
+                            if let Some(command) = terminal_key_command(&event) {
+                                if let Some(selection) = view.dock_terminal_command(command) {
+                                    if selection.close_composer {
+                                        view.toggle_dock();
+                                    }
+                                    // Upstream closes the composer, then asks the
+                                    // session terminals context to select/create.
+                                    // This build's daemon exposes no terminal host
+                                    // routes (`crates/server/src/lib.rs`), so the
+                                    // operation cannot be performed. Record the
+                                    // exact upstream failure toast and surface it
+                                    // instead of claiming a successful effect.
+                                    match selection.effect {
+                                        crate::native_dock::TerminalEffect::Noop => {}
+                                        crate::native_dock::TerminalEffect::Select(id) => {
+                                            view.terminals_fail();
+                                            let reason = view.terminals_take_toast().unwrap_or_default();
+                                            append_transcript(
+                                                &mut transcript,
+                                                format!("error: select terminal {id}: {reason}"),
+                                            );
+                                        }
+                                        crate::native_dock::TerminalEffect::Create => {
+                                            view.terminals_fail();
+                                            let reason = view.terminals_take_toast().unwrap_or_default();
+                                            append_transcript(
+                                                &mut transcript,
+                                                format!("error: new terminal: {reason}"),
+                                            );
+                                        }
+                                    }
+                                }
+                                needs_paint = true;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
                     let command = subagent_key_command(&event);
                     match view.dock_command(command) {
                         Some(crate::native_children::SubagentAction::Navigate(child)) => {
