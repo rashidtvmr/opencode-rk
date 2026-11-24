@@ -400,6 +400,704 @@ mod tab23_leader_followup_tests {
     }
 }
 
+/// TAB-23: a command reachable from a generic `InputEvent::Chord` or from a
+/// `<leader>` follow-up. Tab commands reuse `native_navigation::TabCommand`;
+/// sidebar toggle and the two pane-focus commands complete the
+/// tab/sidebar/focus surface. One resolver covers all of them so a frozen
+/// default and a config customization dispatch the same command for a chord.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NavChordCommand {
+    Tab(crate::native_navigation::TabCommand),
+    SidebarToggle,
+    PaneFocusRight,
+    PaneFocusSession,
+}
+
+#[cfg(feature = "native")]
+impl NavChordCommand {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "session.sidebar.toggle" => Some(Self::SidebarToggle),
+            "pane.focus.right" => Some(Self::PaneFocusRight),
+            "pane.focus.left" | "pane.focus.session" => Some(Self::PaneFocusSession),
+            _ => crate::native_navigation::TabCommand::from_name(name).map(Self::Tab),
+        }
+    }
+}
+
+/// TAB-23: sidebar/focus defaults layered on top of the frozen tab defaults
+/// (`config/keybind.ts:97-98` pane focus, `<leader>b` sidebar toggle). Direct
+/// `alt+left`/`alt+right` are Kitty/xterm-generatable and arrive as generic
+/// chords, which is how a customized focus binding fires on every terminal.
+#[cfg(feature = "native")]
+const DEFAULT_NAV_KEYBINDS: &[(&str, &str)] = &[
+    ("<leader>b", "session.sidebar.toggle"),
+    ("<leader>left", "pane.focus.left"),
+    ("<leader>right", "pane.focus.right"),
+    ("alt+left", "pane.focus.left"),
+    ("alt+right", "pane.focus.right"),
+];
+
+/// TAB-23: map a sidebar/focus config `keybinds` override key to its canonical
+/// command name. Both the `Definitions` (snake_case) and dotted command
+/// spellings are accepted, mirroring `native_navigation::tab_overridden_command`.
+#[cfg(feature = "native")]
+fn nav_overridden_command(key: &str) -> Option<String> {
+    let name = match key {
+        "session_sidebar_toggle" | "session.sidebar.toggle" => "session.sidebar.toggle",
+        "pane_focus_left" | "pane.focus.left" => "pane.focus.left",
+        "pane_focus_right" | "pane.focus.right" => "pane.focus.right",
+        _ => return None,
+    };
+    Some(name.to_owned())
+}
+
+/// TAB-23: canonicalize a chord to the `ctrl`,`shift`,`alt`,`<key>` grammar so
+/// comparison is modifier-ORDER-INSENSITIVE. The frozen tab defaults spell the
+/// unread chords `alt+shift+down`/`alt+shift+up`, while the decoder emits the
+/// canonical `shift+alt+down`/`shift+alt+up` (ctrl/shift/alt order); normalizing
+/// both sides makes those identical instead of two inert strings. `meta` maps
+/// to `alt`; `super`/`hyper` have no native chord and drop the binding.
+#[cfg(feature = "native")]
+fn canonical_chord(chord: &str) -> Option<String> {
+    let trimmed = chord.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut leader = false;
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut keys: Vec<String> = Vec::new();
+    for part in trimmed.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "meta" | "option" => alt = true,
+            "super" | "hyper" | "command" | "cmd" => return None,
+            "" => {}
+            "<leader>" if keys.is_empty() && !leader && !ctrl && !shift && !alt => leader = true,
+            key => keys.push(key.to_owned()),
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if leader {
+        out.push_str("<leader>");
+    }
+    if ctrl {
+        out.push_str("ctrl+");
+    }
+    if shift {
+        out.push_str("shift+");
+    }
+    if alt {
+        out.push_str("alt+");
+    }
+    out.push_str(&keys.join("+"));
+    Some(out)
+}
+
+/// TAB-23: order-insensitive chord comparison used by the unified resolver.
+#[cfg(feature = "native")]
+fn chord_matches(binding: &str, chord: &str) -> bool {
+    match (canonical_chord(binding), canonical_chord(chord)) {
+        (Some(binding), Some(chord)) => binding == chord,
+        _ => false,
+    }
+}
+
+/// TAB-23: normalize one `BindingValueSchema` value to canonical chord strings
+/// (`ctrl`/`shift`/`alt` order, `meta` -> `alt`), mirroring the tab keybind
+/// resolver. `false`/`none` unbinds; an array concatenates.
+#[cfg(feature = "native")]
+fn nav_binding_value(value: &serde_json::Value) -> Vec<String> {
+    fn one(item: &serde_json::Value) -> Option<String> {
+        let (text, object) = match item {
+            serde_json::Value::String(text) => (text.as_str(), None),
+            serde_json::Value::Object(object) => (object.get("key")?.as_str()?, Some(object)),
+            _ => return None,
+        };
+        if text.trim().eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let flag = |name: &str| {
+            object
+                .and_then(|owned| owned.get(name))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        let mut leader = false;
+        let mut ctrl = flag("ctrl") || flag("control");
+        let mut shift = flag("shift");
+        let mut alt = flag("alt") || flag("meta") || flag("option");
+        let mut keys: Vec<String> = Vec::new();
+        for part in text.trim().split('+') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "shift" => shift = true,
+                "alt" | "meta" | "option" => alt = true,
+                "super" | "hyper" | "command" | "cmd" => return None,
+                "" => {}
+                "<leader>" if keys.is_empty() => leader = true,
+                key => keys.push(key.to_owned()),
+            }
+        }
+        if keys.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if leader {
+            out.push_str("<leader>");
+        }
+        if ctrl {
+            out.push_str("ctrl+");
+        }
+        if shift {
+            out.push_str("shift+");
+        }
+        if alt {
+            out.push_str("alt+");
+        }
+        out.push_str(&keys.join("+"));
+        Some(out)
+    }
+    match value {
+        serde_json::Value::Bool(false) => Vec::new(),
+        serde_json::Value::String(text) if text.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        serde_json::Value::Array(items) => items.iter().filter_map(one).collect(),
+        other => one(other).into_iter().collect(),
+    }
+}
+
+/// TAB-23: the unified tab/sidebar/focus chord table. Tab defaults and tab
+/// overrides come from `native_navigation::tab_keybinds`; sidebar/focus defaults
+/// and overrides are layered on top. An override replaces the whole default
+/// binding set of its command (upstream `parse` semantics), so unbinding via
+/// `false` removes every default chord for that command.
+#[cfg(feature = "native")]
+fn navigation_keybinds(overrides: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let mut table = crate::native_navigation::tab_keybinds(overrides);
+    for (chord, name) in DEFAULT_NAV_KEYBINDS {
+        table.push(((*chord).to_owned(), (*name).to_owned()));
+    }
+    if let Some(object) = overrides.and_then(serde_json::Value::as_object) {
+        for (key, value) in object {
+            let Some(command) = nav_overridden_command(key) else {
+                continue;
+            };
+            let chords = nav_binding_value(value);
+            table.retain(|(_, name)| name != &command);
+            table.extend(chords.into_iter().map(|chord| (chord, command.clone())));
+        }
+    }
+    table
+}
+
+/// TAB-23: order-insensitive first-match resolution over the unified table. The
+/// same resolver serves default and customized bindings, so a customized chord
+/// dispatches exactly the same command the default chord did.
+#[cfg(feature = "native")]
+fn resolve_nav_command(table: &[(String, String)], chord: &str) -> Option<NavChordCommand> {
+    let name = table
+        .iter()
+        .find(|(binding, _)| chord_matches(binding, chord))
+        .map(|(_, name)| name.as_str())?;
+    NavChordCommand::from_name(name)
+}
+
+/// TAB-23: the leader follow-up chord for an arrow, resolved through the same
+/// table as every other tab/sidebar/focus shortcut.
+#[cfg(feature = "native")]
+fn leader_arrow_chord(event: &native_input_decoder::InputEvent) -> Option<&'static str> {
+    match event {
+        native_input_decoder::InputEvent::ArrowRight => Some("<leader>right"),
+        native_input_decoder::InputEvent::ArrowLeft => Some("<leader>left"),
+        _ => None,
+    }
+}
+
+/// TAB-23: the leader follow-up chord for a printable byte.
+#[cfg(feature = "native")]
+fn leader_printable_chord(byte: u8) -> String {
+    format!("<leader>{}", char::from(byte))
+}
+
+/// TAB-23: the concrete decision a `<leader>` printable follow-up makes. The
+/// live loop drives this exact value, so a test that calls it exercises the
+/// real dispatch decision instead of only the resolver. `Nav` carries the
+/// canonical chord that is re-dispatched through the unified chord path —
+/// that path performs the effect, so a default and a customization of the
+/// same command run identical code.
+#[cfg(feature = "native")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LeaderPrintableDispatch {
+    Nav(String),
+    NewSession,
+    Sessions,
+    Typed,
+}
+
+#[cfg(feature = "native")]
+fn leader_printable_dispatch(
+    overrides: Option<&serde_json::Value>,
+    byte: u8,
+) -> LeaderPrintableDispatch {
+    let chord = leader_printable_chord(byte);
+    if resolve_nav_command(&navigation_keybinds(overrides), &chord).is_some() {
+        return LeaderPrintableDispatch::Nav(chord);
+    }
+    if byte == b'n' {
+        return LeaderPrintableDispatch::NewSession;
+    }
+    if sessions_live_decision(byte, false) == SessionsDecision::Open {
+        return LeaderPrintableDispatch::Sessions;
+    }
+    LeaderPrintableDispatch::Typed
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tab23_chord_dispatch_tests {
+    use super::*;
+    use crate::native_navigation::TabCommand as Tab;
+
+    /// Decode a real Kitty/xterm/ESC frame to the canonical chord the live
+    /// loop resolves, bridging decoder emission and config resolution.
+    fn decode_chord(frame: &[u8]) -> String {
+        let mut decoder = native_input_decoder::TerminalInputDecoder::default();
+        let now = std::time::Instant::now();
+        for &byte in frame {
+            decoder.push(byte, now);
+        }
+        loop {
+            match decoder.pop_chord() {
+                Some(native_input_decoder::InputEvent::Chord(name)) => return name,
+                Some(_) => {}
+                None => panic!("expected chord for {frame:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tab_23_default_shortcuts_resolve_through_one_table() {
+        let table = navigation_keybinds(None);
+        assert_eq!(
+            resolve_nav_command(&table, "ctrl+tab"),
+            Some(NavChordCommand::Tab(Tab::Next))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "alt+down"),
+            Some(NavChordCommand::Tab(Tab::Next))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "ctrl+shift+tab"),
+            Some(NavChordCommand::Tab(Tab::Previous))
+        );
+        // The frozen default spells it alt+shift; resolution is order-free.
+        assert_eq!(
+            resolve_nav_command(&table, "alt+shift+down"),
+            Some(NavChordCommand::Tab(Tab::NextUnread))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "ctrl+shift+t"),
+            Some(NavChordCommand::Tab(Tab::Reopen))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "ctrl+0"),
+            Some(NavChordCommand::Tab(Tab::Select(9)))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "<leader>w"),
+            Some(NavChordCommand::Tab(Tab::Close))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "<leader>b"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "<leader>right"),
+            Some(NavChordCommand::PaneFocusRight)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "<leader>left"),
+            Some(NavChordCommand::PaneFocusSession)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "alt+right"),
+            Some(NavChordCommand::PaneFocusRight)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "alt+left"),
+            Some(NavChordCommand::PaneFocusSession)
+        );
+        assert_eq!(resolve_nav_command(&table, "ctrl+alt+z"), None);
+    }
+
+    #[test]
+    fn tab_23_customized_shortcuts_dispatch_the_same_command() {
+        let overrides = serde_json::json!({
+            "session_sidebar_toggle": "ctrl+alt+b",
+            "pane_focus_right": "alt+right",
+            "session_tab_next": "alt+n",
+        });
+        let table = navigation_keybinds(Some(&overrides));
+        // A customized chord resolves to the very same command the default
+        // chord did in `tab_23_default_shortcuts_resolve_through_one_table`.
+        assert_eq!(
+            resolve_nav_command(&table, "ctrl+alt+b"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "alt+right"),
+            Some(NavChordCommand::PaneFocusRight)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "alt+n"),
+            Some(NavChordCommand::Tab(Tab::Next))
+        );
+        // An override replaces the command's whole default binding set: the
+        // stale default chords no longer dispatch anything.
+        assert_eq!(resolve_nav_command(&table, "<leader>b"), None);
+        assert_eq!(resolve_nav_command(&table, "<leader>right"), None);
+        assert_eq!(resolve_nav_command(&table, "ctrl+tab"), None);
+    }
+
+    #[test]
+    fn tab_23_chord_parser_normalizes_keybind_syntax() {
+        let overrides = serde_json::json!({
+            "session_sidebar_toggle": ["Meta+B", "shift+F9"],
+            "pane_focus_left": { "key": "LEFT", "alt": true },
+            "pane_focus_right": false,
+        });
+        let table = navigation_keybinds(Some(&overrides));
+        assert_eq!(
+            resolve_nav_command(&table, "alt+b"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "shift+f9"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, "alt+left"),
+            Some(NavChordCommand::PaneFocusSession)
+        );
+        // `false` unbinds the command entirely - no stale leader fallback.
+        assert_eq!(resolve_nav_command(&table, "<leader>right"), None);
+        assert_eq!(resolve_nav_command(&table, "alt+right"), None);
+    }
+
+    #[test]
+    fn tab_23_decoded_chord_resolves_to_configured_command() {
+        // Bridge decoder emission and table resolution: the canonical chord a
+        // real Kitty frame produces is exactly what the live loop resolves,
+        // for both a customized sidebar binding and a customized tab binding.
+        let overrides = serde_json::json!({
+            "session_sidebar_toggle": "ctrl+alt+b",
+            "session_tab_next": "alt+n",
+        });
+        let table = navigation_keybinds(Some(&overrides));
+        // Kitty CSI u: ctrl+alt+b (98;7) and alt+n (110;3).
+        assert_eq!(decode_chord(b"\x1b[98;7u"), "ctrl+alt+b");
+        assert_eq!(
+            resolve_nav_command(&table, &decode_chord(b"\x1b[98;7u")),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, &decode_chord(b"\x1b[110;3u")),
+            Some(NavChordCommand::Tab(Tab::Next))
+        );
+    }
+
+    #[test]
+    fn tab_23_shift_alt_default_chord_bridges_decoder_to_resolver() {
+        // The diagnosed failure: CSI 57353;4u (down) decodes to
+        // "shift+alt+down", the frozen DEFAULT_TAB_KEYBINDS spells
+        // "alt+shift+down", and exact-string matching made the default inert.
+        // The order-free resolver keeps every default shortcut dispatching its
+        // command from actual decoder output.
+        let table = navigation_keybinds(None);
+        let decoded = decode_chord(b"\x1b[57353;4u");
+        assert_eq!(decoded, "shift+alt+down");
+        assert_eq!(
+            resolve_nav_command(&table, &decoded),
+            Some(NavChordCommand::Tab(Tab::NextUnread))
+        );
+        assert_eq!(
+            resolve_nav_command(&table, &decode_chord(b"\x1b[57352;4u")),
+            Some(NavChordCommand::Tab(Tab::PreviousUnread))
+        );
+        // Both spellings resolve identically.
+        assert_eq!(
+            resolve_nav_command(&table, "alt+shift+down"),
+            resolve_nav_command(&table, &decoded)
+        );
+    }
+
+    #[test]
+    fn tab_23_legacy_modified_arrow_chord_resolves_focus_command() {
+        // Outside Kitty, alt+right/left arrive as legacy CSI 1;3C/D and now
+        // dispatch the same pane-focus command as the leader/default chord.
+        let table = navigation_keybinds(None);
+        assert_eq!(decode_chord(b"\x1b[1;3C"), "alt+right");
+        assert_eq!(
+            resolve_nav_command(&table, &decode_chord(b"\x1b[1;3C")),
+            Some(NavChordCommand::PaneFocusRight)
+        );
+        assert_eq!(
+            resolve_nav_command(&table, &decode_chord(b"\x1b[1;3D")),
+            Some(NavChordCommand::PaneFocusSession)
+        );
+        // A customized ctrl+arrow binding is also reachable from xterm frames.
+        let overrides = serde_json::json!({ "session_tab_next": "ctrl+right" });
+        let custom = navigation_keybinds(Some(&overrides));
+        assert_eq!(
+            resolve_nav_command(&custom, &decode_chord(b"\x1b[1;5C")),
+            Some(NavChordCommand::Tab(Tab::Next))
+        );
+    }
+
+    #[test]
+    fn tab_23_leader_printable_followup_dispatches_through_the_same_table() {
+        // These drive the exact decision the live leader arm consumes. The old
+        // hard-coded `b == b'b'` sidebar path used to be swallowed by an
+        // unreachable match arm; here every nav follow-up yields the canonical
+        // chord that the unified chord dispatcher runs.
+        assert_eq!(
+            leader_printable_dispatch(None, b'b'),
+            LeaderPrintableDispatch::Nav("<leader>b".to_owned())
+        );
+        assert_eq!(
+            resolve_nav_command(&navigation_keybinds(None), "<leader>b"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        for byte in [b'w', b'1', b'0'] {
+            assert_eq!(
+                leader_printable_dispatch(None, byte),
+                LeaderPrintableDispatch::Nav(leader_printable_chord(byte))
+            );
+        }
+        for (byte, expected) in [
+            (b'w', Some(NavChordCommand::Tab(Tab::Close))),
+            (b'1', Some(NavChordCommand::Tab(Tab::Select(0)))),
+            (b'0', Some(NavChordCommand::Tab(Tab::Select(9)))),
+        ] {
+            assert_eq!(
+                resolve_nav_command(&navigation_keybinds(None), &leader_printable_chord(byte)),
+                expected
+            );
+        }
+        // Non-nav leader follow-ups keep their legacy behavior.
+        assert_eq!(
+            leader_printable_dispatch(None, b'n'),
+            LeaderPrintableDispatch::NewSession
+        );
+        assert_eq!(
+            leader_printable_dispatch(None, b'l'),
+            LeaderPrintableDispatch::Sessions
+        );
+        assert_eq!(
+            leader_printable_dispatch(None, b'q'),
+            LeaderPrintableDispatch::Typed
+        );
+    }
+
+    #[test]
+    fn tab_23_customized_leader_chord_dispatches_the_same_command() {
+        // A customized `<leader>b` still dispatches SidebarToggle: the live
+        // loop re-dispatches the resolved chord, so no hard-coded fallback can
+        // fire a different command.
+        let overrides = serde_json::json!({ "session_sidebar_toggle": "<leader>b" });
+        assert_eq!(
+            leader_printable_dispatch(Some(&overrides), b'b'),
+            LeaderPrintableDispatch::Nav("<leader>b".to_owned())
+        );
+        assert_eq!(
+            resolve_nav_command(&navigation_keybinds(Some(&overrides)), "<leader>b"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+        // Rebinding to a different printable leader key moves the command;
+        // the stale default no longer dispatches it.
+        let moved = serde_json::json!({ "session_sidebar_toggle": "<leader>x" });
+        assert_eq!(
+            leader_printable_dispatch(Some(&moved), b'b'),
+            LeaderPrintableDispatch::Typed
+        );
+        assert_eq!(
+            resolve_nav_command(&navigation_keybinds(Some(&moved)), "<leader>x"),
+            Some(NavChordCommand::SidebarToggle)
+        );
+
+        // Unbinding sidebar/focus removes the leader follow-up entirely: no
+        // hard-coded fallback remains to re-fire the old command.
+        let unbound = serde_json::json!({
+            "session_sidebar_toggle": false,
+            "pane_focus_right": false,
+            "pane_focus_left": false,
+        });
+        let table = navigation_keybinds(Some(&unbound));
+        assert_eq!(
+            leader_printable_dispatch(Some(&unbound), b'b'),
+            LeaderPrintableDispatch::Typed
+        );
+        assert_eq!(resolve_nav_command(&table, "<leader>b"), None);
+        assert_eq!(
+            resolve_nav_command(
+                &table,
+                leader_arrow_chord(&native_input_decoder::InputEvent::ArrowRight).unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_nav_command(
+                &table,
+                leader_arrow_chord(&native_input_decoder::InputEvent::ArrowLeft).unwrap()
+            ),
+            None
+        );
+        assert_eq!(
+            leader_arrow_chord(&native_input_decoder::InputEvent::ArrowUp),
+            None
+        );
+    }
+
+    #[test]
+    fn tab_23_arrow_leader_followups_resolve_through_the_same_table() {
+        let defaults = navigation_keybinds(None);
+        assert_eq!(
+            leader_arrow_chord(&native_input_decoder::InputEvent::ArrowRight),
+            Some("<leader>right")
+        );
+        assert_eq!(
+            leader_arrow_chord(&native_input_decoder::InputEvent::ArrowLeft),
+            Some("<leader>left")
+        );
+        assert_eq!(
+            resolve_nav_command(&defaults, "<leader>right"),
+            Some(NavChordCommand::PaneFocusRight)
+        );
+        assert_eq!(
+            resolve_nav_command(&defaults, "<leader>left"),
+            Some(NavChordCommand::PaneFocusSession)
+        );
+    }
+
+    #[test]
+    fn tab_23_every_default_and_customized_shortcut_dispatches_one_command() {
+        // The observable TAB-23 contract: a config customization changes the
+        // KEY that invokes a command, never the COMMAND it dispatches. Every
+        // command on the tab/sidebar/focus surface is listed as
+        // (config override key, frozen default chord, customized value,
+        //  customized chord, expected command). The default and the customized
+        // chord must resolve to the SAME command through the one unified
+        // table, and the stale default must stop dispatching after the change.
+        let cases: &[(&str, &str, serde_json::Value, &str, NavChordCommand)] = &[
+            (
+                "session_tab_next",
+                "ctrl+tab",
+                serde_json::json!("alt+n"),
+                "alt+n",
+                NavChordCommand::Tab(Tab::Next),
+            ),
+            (
+                "session_tab_previous",
+                "ctrl+shift+tab",
+                serde_json::json!("alt+p"),
+                "alt+p",
+                NavChordCommand::Tab(Tab::Previous),
+            ),
+            (
+                "session_tab_next_unread",
+                "alt+shift+down",
+                serde_json::json!("ctrl+down"),
+                "ctrl+down",
+                NavChordCommand::Tab(Tab::NextUnread),
+            ),
+            (
+                "session_tab_previous_unread",
+                "alt+shift+up",
+                serde_json::json!("ctrl+up"),
+                "ctrl+up",
+                NavChordCommand::Tab(Tab::PreviousUnread),
+            ),
+            (
+                "session_tab_close",
+                "<leader>w",
+                serde_json::json!("<leader>x"),
+                "<leader>x",
+                NavChordCommand::Tab(Tab::Close),
+            ),
+            (
+                "session_tab_reopen",
+                "ctrl+shift+t",
+                serde_json::json!("ctrl+r"),
+                "ctrl+r",
+                NavChordCommand::Tab(Tab::Reopen),
+            ),
+            (
+                "session_tab_select_1",
+                "ctrl+1",
+                serde_json::json!("alt+1"),
+                "alt+1",
+                NavChordCommand::Tab(Tab::Select(0)),
+            ),
+            (
+                "session_tab_select_10",
+                "ctrl+0",
+                serde_json::json!("alt+0"),
+                "alt+0",
+                NavChordCommand::Tab(Tab::Select(9)),
+            ),
+            (
+                "session_sidebar_toggle",
+                "<leader>b",
+                serde_json::json!("ctrl+alt+b"),
+                "ctrl+alt+b",
+                NavChordCommand::SidebarToggle,
+            ),
+            (
+                "pane_focus_left",
+                "alt+left",
+                serde_json::json!("ctrl+h"),
+                "ctrl+h",
+                NavChordCommand::PaneFocusSession,
+            ),
+            (
+                "pane_focus_right",
+                "alt+right",
+                serde_json::json!("ctrl+l"),
+                "ctrl+l",
+                NavChordCommand::PaneFocusRight,
+            ),
+        ];
+        let defaults = navigation_keybinds(None);
+        for (key, default_chord, custom_value, custom_chord, expected) in cases {
+            assert_eq!(
+                resolve_nav_command(&defaults, default_chord),
+                Some(*expected),
+                "default chord {default_chord:?} for {key}",
+            );
+            let mut object = serde_json::Map::new();
+            object.insert((*key).to_owned(), custom_value.clone());
+            let overrides = serde_json::Value::Object(object);
+            let customized = navigation_keybinds(Some(&overrides));
+            assert_eq!(
+                resolve_nav_command(&customized, custom_chord),
+                Some(*expected),
+                "customized chord {custom_chord:?} for {key}",
+            );
+            assert_eq!(
+                resolve_nav_command(&customized, default_chord),
+                None,
+                "stale default chord {default_chord:?} for {key}",
+            );
+        }
+    }
+}
+
 /// CP-30: the prompt-history walk (`prompt/history.tsx:103-117` `move`,
 /// `prompt/index.tsx:1020-1095` `prompt.history.prev/next`). Upstream walks
 /// history only when the cursor sits at the text start (`prev`) or the text
@@ -10828,6 +11526,11 @@ fn native_loop(
         .iter()
         .map(|(binding, name)| (binding.as_str(), name.as_str()))
         .collect();
+    // TAB-23: the unified tab/sidebar/focus chord table. Generic
+    // `InputEvent::Chord` events (and leader follow-ups) resolve through this
+    // one table so a frozen default and a config customization dispatch the
+    // same command. No config yields the frozen defaults unchanged.
+    let nav_keybinds_owned = navigation_keybinds(preferences.keybinds.as_ref());
     // SIDE-12: the getting-started box shows only while the connection list
     // is known AND no provider is connected (`footer.tsx:18-23`). The bounded
     // native credential store (`auth.json`, the document the daemon's
@@ -13829,7 +14532,7 @@ fn native_loop(
                 deadline.saturating_duration_since(now)
             })
             .min(Duration::from_millis(100));
-        let ready = if input.has_event() {
+        let ready = if input.has_any_event() {
             true
         } else {
             renderer.input_ready(Some(timeout))?
@@ -13837,7 +14540,7 @@ fn native_loop(
         if !ready {
             continue;
         }
-        if !input.has_event() {
+        if !input.has_any_event() {
             if renderer.read_input(&mut byte)? == 0 {
                 break;
             }
@@ -13853,7 +14556,11 @@ fn native_loop(
             }
             input.push(byte[0], Instant::now());
         }
-        let Some(mut event) = input.pop() else { continue };
+        // TAB-23: a generic chord is emitted before its companion composer
+        // byte from the same Kitty frame. Drain it first so generic-Chord
+        // dispatch can suppress that byte when it resolves to a command; an
+        // unbound chord falls through and leaves the byte for the composer.
+        let Some(mut event) = input.pop_chord().or_else(|| input.pop()) else { continue };
         // DIALOG-03: the modal layer snapshots the currently focused shell
         // target on first open.  Keep that snapshot meaningful while the
         // shell is visible, and consume the one-shot refocus timer after a
@@ -13947,6 +14654,8 @@ fn native_loop(
             native_input_decoder::InputEvent::FocusGained => ("focus-gained", 0, None),
             native_input_decoder::InputEvent::FocusLost => ("focus-lost", 0, None),
             native_input_decoder::InputEvent::OscColorReply { .. } => ("palette-reply", 0, None),
+            // TAB-23: a generic modifier chord is labeled by its payload.
+            native_input_decoder::InputEvent::Chord(chord) => ("chord", chord.len(), None),
         };
         crate::native_debug::event(
             "input.event",
@@ -14041,11 +14750,23 @@ fn native_loop(
             }
             native_input_decoder::InputEvent::TabSlot(_) => Some("ctrl+0".to_owned()),
             native_input_decoder::InputEvent::TabReopen => Some("ctrl+shift+t".to_owned()),
+            // TAB-23: a generic chord is already the canonical keybind string,
+            // so a customized tab binding on any modifier combination resolves
+            // through the same unified table as the dedicated tab events above.
+            native_input_decoder::InputEvent::Chord(chord) => Some(chord.as_str().to_owned()),
             _ => None,
         };
-        let tab_command = tab_chord
-            .as_deref()
-            .and_then(|chord| crate::native_navigation::resolve_tab_shortcut(&tab_keybinds, chord));
+        let is_generic_chord = matches!(&event, native_input_decoder::InputEvent::Chord(_));
+        let tab_command = tab_chord.as_deref().and_then(|chord| {
+            if is_generic_chord {
+                match resolve_nav_command(&nav_keybinds_owned, chord) {
+                    Some(NavChordCommand::Tab(command)) => Some(command),
+                    _ => None,
+                }
+            } else {
+                crate::native_navigation::resolve_tab_shortcut(&tab_keybinds, chord)
+            }
+        });
         if let Some(command) = tab_command {
             if matches!(dialog, native_setup::Dialog::None)
                 && !page_open
@@ -14056,6 +14777,13 @@ fn native_loop(
                 && !children_panel.open
                 && !view.command_palette_open()
             {
+                // TAB-23: a tab command resolved from a generic chord may
+                // carry a companion composer byte (e.g. ctrl+a -> Byte(1)).
+                // Drop it so the navigation change does not also type into
+                // the editor.
+                if is_generic_chord {
+                    input.discard_pending_bytes();
+                }
                 use crate::native_navigation::TabCommand;
                 let target = match command {
                     TabCommand::Next | TabCommand::Previous => {
@@ -14090,6 +14818,25 @@ fn native_loop(
                             scroll,
                             None,
                         )
+                    }
+                    TabCommand::Close => {
+                        // `<leader>w`, or any customized close chord, closes
+                        // the ACTIVE tab through the same transition a mouse
+                        // close-click uses.
+                        let active_session = navigation.active().map(|tab| tab.session.clone());
+                        if let Some(session) = active_session {
+                            let close_scroll = view.chat_scroll_offset();
+                            close_tab_transition(
+                                &mut view, &mut transcript, &mut navigation,
+                                &draft, draft_cursor, daemon_origin,
+                                auth, binding_generation, &session,
+                                selected.as_ref().map(|m| m.qualified()), close_scroll,
+                            )
+                        } else {
+                            utf8.reset();
+                            needs_paint = true;
+                            continue;
+                        }
                     }
                     _ => match target {
                         Some(target) => {
@@ -14129,6 +14876,53 @@ fn native_loop(
             utf8.reset();
             needs_paint = true;
             continue;
+        }
+        // TAB-23: generic chords that resolve to sidebar or pane-focus commands
+        // are dispatched here. Tab commands arriving as a chord were already
+        // consumed by the block above (the unified table holds the same tab
+        // bindings), so only the non-tab half of the tab/sidebar/focus surface
+        // reaches this arm. Both default and customized shortcuts resolve
+        // through the one table; no hard-coded leader/stroke fallback remains.
+        if let native_input_decoder::InputEvent::Chord(ref chord) = event {
+            if let Some(command) = resolve_nav_command(&nav_keybinds_owned, chord) {
+                if matches!(dialog, native_setup::Dialog::None)
+                    && !page_open
+                    && !help_open
+                    && !view.dialogs.intercepts_input()
+                    && !permission_editor.open
+                    && !appearance.open
+                    && !children_panel.open
+                    && !view.command_palette_open()
+                {
+                    match command {
+                        NavChordCommand::SidebarToggle => {
+                            view.toggle_sidebar();
+                            if let Err(error) =
+                                crate::native_ui_preferences::UiPreferences::persist_sidebar(
+                                    &state_path,
+                                    view.sidebar_hidden(),
+                                )
+                            {
+                                append_transcript(&mut transcript, format!("error: {error}"));
+                            }
+                        }
+                        // `pane.focus.right` drops composer interactivity;
+                        // `pane.focus.left` returns it to the session pane
+                        // (`native_host.rs:411-424`).
+                        NavChordCommand::PaneFocusRight => view.set_rail_interactive(false),
+                        NavChordCommand::PaneFocusSession => view.set_rail_interactive(true),
+                        // A Tab command reaching here was gated out above;
+                        // consume the chord without a second transition.
+                        NavChordCommand::Tab(_) => {}
+                    }
+                    // Suppress the C0/uppercase byte emitted alongside this
+                    // stroke so a customized nav binding never also types text.
+                    input.discard_pending_bytes();
+                }
+                utf8.reset();
+                needs_paint = true;
+                continue;
+            }
         }
         // CP-09: `agent.cycle` (shift+tab, `config/keybind.ts:176`) advances the
         // selected main agent (`local.agent.move(1)`, `app.tsx:974`). Like the
@@ -14885,16 +15679,21 @@ fn native_loop(
                     // The follow-up is consumed WITHOUT touching the composer
                     // draft, exactly like the printable leader arm.
                     if leader_followup_pending {
-                        if let Some(host_event) = leader_followup_pane_event(&event) {
-                            // HostEvent::PaneFocusRight / PaneFocusSession
-                            // (`native_host.rs:192-194`, stepped semantics at
-                            // `:411-424`): right-pane focus drops composer
-                            // interactivity (`useInteractivity`,
-                            // `footer.tsx:60` -> `set_rail_interactive`).
-                            view.set_rail_interactive(matches!(
-                                host_event,
-                                crate::native_host::HostEvent::PaneFocusSession
-                            ));
+                        // TAB-23: `<leader>left`/`<leader>right` resolve through
+                        // the same config keybinds table as every other
+                        // tab/sidebar/focus shortcut, so a customized focus
+                        // binding dispatches the same command as the default
+                        // and an unbound (`false`) chord dispatches nothing.
+                        if let Some(chord) = leader_arrow_chord(&event) {
+                            match resolve_nav_command(&nav_keybinds_owned, chord) {
+                                NavChordCommand::PaneFocusRight => {
+                                    view.set_rail_interactive(false)
+                                }
+                                NavChordCommand::PaneFocusSession => {
+                                    view.set_rail_interactive(true)
+                                }
+                                _ => {}
+                            }
                         }
                         leader_pending = false;
                         utf8.reset();
@@ -16759,6 +17558,10 @@ fn native_loop(
             // THEME-13: palette replies are consumed right after decode; this
             // tail arm is defensive (never reached in the live loop).
             native_input_decoder::InputEvent::OscColorReply { .. } => continue,
+            // TAB-23: a generic chord that resolved to no navigation command
+            // is consumed here rather than converted into a composer byte. Its
+            // companion byte (if any) stays queued for the existing C0 binding.
+            native_input_decoder::InputEvent::Chord(_) => continue,
         };
         if children_panel.open && !view.dialogs.intercepts_input() && !matches!(byte, 3 | 4) {
             let composing = children_panel.composing;
@@ -19595,23 +20398,28 @@ fn native_loop(
                     && !help_open
                 {
                     leader_pending = false;
-                    let slot = match b {
-                        b'1'..=b'9' => Some(usize::from(b - b'1')), // 0..8
-                        b'0' => Some(9),                            // 10th slot
-                        _ => None,
-                    };
-                    if let Some(index) = slot {
-                        // Reuse the SAME select_tab_transition +
-                        // apply_close_tab_result as mouse tab clicks.
-                        // Out-of-range: no-op, leave tabs intact.
-                        if let Some(target) = navigation.tab_at(index).map(|t| t.session.clone()) {
-                            let scroll = view.chat_scroll_offset();
-                            match select_tab_transition(
-                                &mut view, &mut transcript, &mut navigation,
-                                &draft, draft_cursor,
-                                daemon_origin,
-                                auth, binding_generation,
-                                &target, selected.as_ref().map(|m| m.qualified()), scroll,
+                    let dispatch = leader_printable_dispatch(preferences.keybinds.as_ref(), b);
+                    match dispatch {
+                        // TAB-23: resolve the leader chord through the same
+                        // table as every tab/sidebar/focus shortcut, then
+                        // re-dispatch it through the unified chord path. No
+                        // hard-coded `b`/`w`/digit fallback survives
+                        // customization and no catch-all arm can swallow a
+                        // reachable command.
+                        LeaderPrintableDispatch::Nav(chord) => {
+                            input.enqueue_chord(chord);
+                        }
+                        LeaderPrintableDispatch::NewSession => {
+                            // `<leader>n` = `session.new` (`config/keybind.ts:110`):
+                            // route Home; the outgoing tab keeps its draft/model.
+                            let new_scroll = view.chat_scroll_offset();
+                            match new_session_tab_transition(
+                                &mut navigation,
+                                &draft,
+                                draft_cursor,
+                                selected.as_ref().map(|model| model.qualified()),
+                                new_scroll,
+                                binding_generation,
                             ) {
                                 Ok(result) => {
                                     apply_close_tab_result(
@@ -19621,99 +20429,41 @@ fn native_loop(
                                         &mut compact_worker,
                                     );
                                     completion.sync(&draft);
+                                    history_pending = false;
+                                    history_active = None;
+                                    history_navigation_request = None;
+                                    blocked_history_scroll = None;
+                                    history_tail_refresh_pending = false;
+                                    history_browsing = false;
                                 }
-                                Err(error) => append_transcript(&mut transcript, format!("error: select tab: {error}")),
+                                Err(error) => append_transcript(&mut transcript, format!("error: new tab: {error}")),
                             }
                             needs_paint = true;
                         }
-                    } else if b == b'w' {
-                        // `<leader>w` closes the ACTIVE tab — same transition
-                        // as mouse close-click on the active tab.
-                        let active_session = navigation
-                            .active()
-                            .map(|tab| tab.session.clone());
-                        if let Some(session) = active_session {
-                            let close_scroll = view.chat_scroll_offset();
-                            let scroll_result = close_tab_transition(
-                                &mut view, &mut transcript, &mut navigation,
-                                &draft, draft_cursor,
-                                daemon_origin,
-                                auth, binding_generation, &session,
-                                selected.as_ref().map(|m| m.qualified()), close_scroll,
-                            );
-                            match scroll_result {
-                                Ok(result) => apply_close_tab_result(
-                                    result, &mut view, &mut live, &mut history_window,
-                                    &mut binding_generation, &mut draft, &mut draft_cursor,
-                                    &mut selected, &models, &mut session_route,
-                                    &mut compact_worker,
-                                ),
-                                Err(error) => append_transcript(&mut transcript, format!("error: close tab: {error}")),
-                            }
-                            needs_paint = true;
-                        }
-                    } else if b == b'n' {
-                        // `<leader>n` = `session.new` (`config/keybind.ts:110`):
-                        // route Home; the outgoing tab keeps its draft/model.
-                        let new_scroll = view.chat_scroll_offset();
-                        match new_session_tab_transition(
-                            &mut navigation,
-                            &draft,
-                            draft_cursor,
-                            selected.as_ref().map(|model| model.qualified()),
-                            new_scroll,
-                            binding_generation,
-                        ) {
-                            Ok(result) => {
-                                apply_close_tab_result(
-                                    result, &mut view, &mut live, &mut history_window,
-                                    &mut binding_generation, &mut draft, &mut draft_cursor,
-                                    &mut selected, &models, &mut session_route,
-                                    &mut compact_worker,
-                                );
-                                completion.sync(&draft);
-                                history_pending = false;
-                                history_active = None;
-                                history_navigation_request = None;
-                                blocked_history_scroll = None;
-                                history_tail_refresh_pending = false;
-                                history_browsing = false;
-                            }
-                            Err(error) => append_transcript(&mut transcript, format!("error: new tab: {error}")),
-                        }
-                        needs_paint = true;
-                    } else if sessions_live_decision(b, false) == SessionsDecision::Open {
-                        let cwd = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
-                        let local = view.session_rows().iter().map(|row| crate::native_palette::pickers::SessionRow { id: row.id.clone(), title: row.title.clone(), parent: false, updated_date: String::new(), pinned: false, directory: row.directory.clone().unwrap_or_default() }).collect();
-                        // DIALOG-13: `allProjects` seeds from the persisted
-                        // `session-list.allProjects` store, falling back to the
-                        // config-derived default `config.tabs.scope !== "cwd"`
-                        // (`dialog-session-list.tsx:42-46`).
-                        let all_projects = preferences.session_all_projects.unwrap_or(matches!(
-                            tab_scope,
-                            crate::native_ui_preferences::TabPersistenceScope::Global
-                        ));
-                        if sessions_live_open(&mut view, b, &cwd, local, !all_projects) {
-                            if let Some((generation, _, _)) = view.dialogs.sessions_debounce_fired() {
-                                if let Some(snapshot) = live.as_ref() {
-                                    match session_page_rows(&snapshot.origin, auth, Some(&snapshot.session_id)) {
-                                        Ok(rows) => { let server = rows.into_iter().map(|r| crate::native_palette::pickers::SessionRow { id: r.id, title: r.label, parent: false, updated_date: String::new(), pinned: false, directory: r.directory.clone().unwrap_or_default() }).collect(); view.dialogs.sessions_apply_fetch(generation, server); }
-                                        Err(error) => append_transcript(&mut transcript, format!("error: sessions picker: {error}")),
+                        LeaderPrintableDispatch::Sessions => {
+                            let cwd = std::env::current_dir().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default();
+                            let local = view.session_rows().iter().map(|row| crate::native_palette::pickers::SessionRow { id: row.id.clone(), title: row.title.clone(), parent: false, updated_date: String::new(), pinned: false, directory: row.directory.clone().unwrap_or_default() }).collect();
+                            // DIALOG-13: `allProjects` seeds from the persisted
+                            // `session-list.allProjects` store, falling back to the
+                            // config-derived default `config.tabs.scope !== "cwd"`
+                            // (`dialog-session-list.tsx:42-46`).
+                            let all_projects = preferences.session_all_projects.unwrap_or(matches!(
+                                tab_scope,
+                                crate::native_ui_preferences::TabPersistenceScope::Global
+                            ));
+                            if sessions_live_open(&mut view, b, &cwd, local, !all_projects) {
+                                if let Some((generation, _, _)) = view.dialogs.sessions_debounce_fired() {
+                                    if let Some(snapshot) = live.as_ref() {
+                                        match session_page_rows(&snapshot.origin, auth, Some(&snapshot.session_id)) {
+                                            Ok(rows) => { let server = rows.into_iter().map(|r| crate::native_palette::pickers::SessionRow { id: r.id, title: r.label, parent: false, updated_date: String::new(), pinned: false, directory: r.directory.clone().unwrap_or_default() }).collect(); view.dialogs.sessions_apply_fetch(generation, server); }
+                                            Err(error) => append_transcript(&mut transcript, format!("error: sessions picker: {error}")),
+                                        }
                                     }
                                 }
                             }
+                            needs_paint = true;
                         }
-                        needs_paint = true;
-                    } else if b == b'b' {
-                        view.toggle_sidebar();
-                        if let Err(error) =
-                            crate::native_ui_preferences::UiPreferences::persist_sidebar(
-                                &state_path,
-                                view.sidebar_hidden(),
-                            )
-                        {
-                            append_transcript(&mut transcript, format!("error: {error}"));
-                        }
+                        LeaderPrintableDispatch::Typed => {}
                     }
                     utf8.reset();
                     continue;
