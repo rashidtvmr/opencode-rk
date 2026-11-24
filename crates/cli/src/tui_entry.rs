@@ -29,6 +29,9 @@ mod native_transcript;
 #[path = "native_turn.rs"]
 pub(crate) mod native_turn;
 #[cfg(feature = "native")]
+#[path = "native_prompt.rs"]
+mod native_prompt;
+#[cfg(feature = "native")]
 use crate::native_chat_history::NativeChatHistory;
 #[cfg(feature = "native")]
 use crate::native_view_chat::{ChatMessage, ChatPart, ChatRole};
@@ -693,6 +696,10 @@ fn composer_enter_plan(
         has_session,
         autocomplete_visible: completion_visible,
         slash: draft.starts_with('/'),
+        // CP-33: a leading `!` is upstream's shell entry, which must be
+        // carried into the submit decision so shell drafts cannot be queued
+        // (`index.tsx:1136-1139`).
+        mode: native_prompt::submit_mode(draft),
         queued: queued.min(crate::native_composer::BUSY_QUEUE_CAP),
         ..crate::native_composer::SubmitContext::default()
     };
@@ -10295,6 +10302,13 @@ fn native_loop(
     // multi-line paste folds into a `[Pasted ~N lines]` placeholder and records
     // its range here, so later edits realign instead of appending raw text.
     let mut draft_parts: Vec<crate::native_paste::PastedText> = Vec::new();
+    // CP-35: the authoritative live owner of the composer draft. A
+    // `TrackedDraft` carries text + cursor + a full `TrackedPrompt`
+    // (files/agents/skills/folded pastes); the bare trio above is a
+    // synchronized mirror for the renderer and read-only helpers. All live
+    // text edits go through this owner so `realign_after_edit()` re-anchors
+    // tracked parts.
+    let mut live_owner = native_prompt::LiveDraft::new();
     let mut draft_stash = crate::native_paste::DraftStash::new();
     // Explicit prompt stash is client-local (upstream PromptStashProvider),
     // distinct from the per-tab draft stash above. Palette/dialog wiring can
@@ -12164,11 +12178,15 @@ fn native_loop(
                 let promote = next_queued_for_session(&queued_drafts, active.as_deref());
                 if let Some((index, next)) = promote {
                     queued_drafts.remove(index);
-                    crate::native_composer::replace_draft_with_cursor(
+                    // CP-35: surface the next queued prompt as a wholesale
+                    // replacement through the live owner.
+                    live_owner.replace(
                         &mut draft,
                         &mut draft_cursor,
+                        &mut draft_parts,
                         next.clone(),
                         next.len(),
+                        Vec::new(),
                     );
                     completion.sync(&draft);
                     needs_paint = true;
@@ -12965,19 +12983,11 @@ fn native_loop(
         }
         view.set_prompt_mode(draft.starts_with('!'));
         view.set_prompt_cursor(draft_cursor);
-        // CP-35: the draft's text and its tracked part anchors are owned by a
-        // single `TrackedDraft` so the text mutation and the anchor realignment
-        // travel together. Loading from the working locals and writing the
-        // result back keeps every reader of `draft`/`draft_cursor`/`draft_parts`
-        // unchanged; the remaining un-migrated mutation sites are listed in
-        // evidence/W18-CP35-MIGRATE/handoff.json.
-        let mut composer = crate::native_paste::TrackedDraft::new(std::mem::take(&mut draft));
-        composer.cursor = draft_cursor;
-        composer.parts.pasted = std::mem::take(&mut draft_parts);
-        composer.realign_after_edit();
-        draft = composer.text.clone();
-        draft_cursor = composer.cursor;
-        draft_parts = composer.parts.pasted;
+        // CP-35: realign the persistent live owner against the current draft
+        // text. Unlike a fresh `TrackedDraft::new`, this KEEPS tracked
+        // files/agents/skills (realign re-anchors or drops them), and writes
+        // text/cursor/folded-pastes back to the mirror readers consume.
+        live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
         let draft_echo = if matches!(dialog, native_setup::Dialog::ApiKey) {
             ""
         } else {
@@ -15233,7 +15243,7 @@ fn native_loop(
                 if let Some(menu)=context_menu.as_mut() {
                     let me=match kind { 0=>Some(crate::native_tab_context_menu::MenuEvent::PointerDown{button:crate::native_tab_context_menu::MouseButton::Left,x,y}),2=>Some(crate::native_tab_context_menu::MenuEvent::PointerUp{button:crate::native_tab_context_menu::MouseButton::Left,x,y}),5=>Some(crate::native_tab_context_menu::MenuEvent::PointerDown{button:crate::native_tab_context_menu::MouseButton::Right,x,y}),6=>Some(crate::native_tab_context_menu::MenuEvent::PointerUp{button:crate::native_tab_context_menu::MouseButton::Right,x,y}),7=>Some(crate::native_tab_context_menu::MenuEvent::PointerMove{x,y}),3|4=>Some(crate::native_tab_context_menu::MenuEvent::Scroll{delta:if kind==3{-3}else{3},x,y}),_=>None};
                     if let Some(me)=me { let outcome=menu.handle(me,menu_vp); if let crate::native_tab_context_menu::MenuOutcome::Invoke(action)=outcome { context_menu=None; match action {
-                        crate::native_tab_context_menu::MenuAction::NewSession => { let model=selected.as_ref().map(|m|m.qualified()); let saved=if navigation.active().is_some(){navigation.save_active_state(draft.clone(),draft_cursor,view.chat_scroll_offset(),model)}else{Ok(())}; if let Err(e)=saved{append_transcript(&mut transcript,format!("error: new tab: state save refused: {e:?}"));}else{live=None;history_window=None;history_pending=false;history_active=None;history_navigation_request=None;blocked_history_scroll=None;history_tail_refresh_pending=false;history_browsing=false;draft.clear(); draft_parts.clear();draft_cursor=0;navigation.enter_home();session_route=false;view.reset_to_home_after_tab_close();view.set_chat_scroll_offset(0);} },
+                        crate::native_tab_context_menu::MenuAction::NewSession => { let model=selected.as_ref().map(|m|m.qualified()); let saved=if navigation.active().is_some(){navigation.save_active_state(draft.clone(),draft_cursor,view.chat_scroll_offset(),model)}else{Ok(())}; if let Err(e)=saved{append_transcript(&mut transcript,format!("error: new tab: state save refused: {e:?}"));}else{live=None;history_window=None;history_pending=false;history_active=None;history_navigation_request=None;blocked_history_scroll=None;history_tail_refresh_pending=false;history_browsing=false;live_owner.clear(&mut draft, &mut draft_cursor, &mut draft_parts);navigation.enter_home();session_route=false;view.reset_to_home_after_tab_close();view.set_chat_scroll_offset(0);} },
                         crate::native_tab_context_menu::MenuAction::CopySessionId{session}=>{let frame=selection_clipboard_frame(&session.0);let mut out=std::io::stdout().lock();out.write_all(frame.as_bytes())?;out.flush()?;toast.show(crate::native_toast::ToastOptions::new(crate::native_toast::ToastVariant::Info,"Copied to clipboard"));needs_paint=true;},
                         crate::native_tab_context_menu::MenuAction::Close{session}=>{close_hold=None;let scroll=view.chat_scroll_offset();match close_tab_transition(&mut view,&mut transcript,&mut navigation,&draft,draft_cursor,daemon_origin,auth,binding_generation,&session,selected.as_ref().map(|m|m.qualified()),scroll){Ok(result)=>apply_close_tab_result(result,&mut view,&mut live,&mut history_window,&mut binding_generation,&mut draft,&mut draft_cursor,&mut selected,&models,&mut session_route,&mut compact_worker),Err(e)=>append_transcript(&mut transcript,format!("error: close tab: {e}"))}},
                         crate::native_tab_context_menu::MenuAction::Rename{session,current_title}=>{
@@ -15736,7 +15746,7 @@ fn native_loop(
                                 blocked_history_scroll = None;
                                 history_tail_refresh_pending = false;
                                 history_browsing = false;
-                                draft.clear(); draft_parts.clear(); draft_cursor = 0;
+                                live_owner.clear(&mut draft, &mut draft_cursor, &mut draft_parts);
                                 navigation.enter_home();
                                 session_route = false;
                                 view.reset_to_home_after_tab_close();
@@ -16566,14 +16576,19 @@ fn native_loop(
                             &draft,
                             draft_cursor,
                         ) {
-                            draft = text;
-                            draft_cursor = cursor;
-                            draft_parts = parts;
-                            if mode == crate::native_paste::PromptMode::Shell && !draft.starts_with('!') {
-                                draft.insert(0, '!');
-                                draft_cursor += 1;
-                            }
-                            crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                            // CP-35: a walked history entry becomes the live
+                            // draft through the owning TrackedDraft, so folded
+                            // parts keep their anchors and the shell-bang
+                            // re-add goes through the tracked insert path.
+                            live_owner.restore_history(
+                                &mut draft,
+                                &mut draft_cursor,
+                                &mut draft_parts,
+                                &text,
+                                cursor,
+                                parts,
+                                mode,
+                            );
                             completion.sync(&draft);
                             utf8.reset();
                             needs_paint = true;
@@ -16689,6 +16704,10 @@ fn native_loop(
                                 if draft.len().checked_add(text.len()).is_some_and(|len| len <= MAX_NATIVE_DRAFT_BYTES) {
                                     draft.push_str(&text);
                                     draft_cursor = draft.len();
+                                    // CP-35: keep the live owner in sync with
+                                    // this fallback append so tracked parts
+                                    // are re-anchored to the new text.
+                                    live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
                                 }
                             }
                             // CP-38: a pasted local file path that reads as an
@@ -16793,9 +16812,12 @@ fn native_loop(
             && !view.command_palette_open() && matches!(dialog, native_setup::Dialog::None)
         {
             if draft.starts_with('!') {
-                draft.drain(..1);
-                draft_cursor = draft_cursor.saturating_sub(1);
-                draft_parts.clear();
+                // CP-35: leaving shell mode removes the leading `!` through
+                // the tracked owner; the caret shifts back with it (unlike a
+                // backspace, which lands at the deletion start).
+                let shifted = draft_cursor.saturating_sub(1);
+                live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, 0, 1);
+                live_owner.set_cursor(&mut draft_cursor, shifted);
                 completion.sync(&draft);
                 utf8.reset();
                 needs_paint = true;
@@ -16953,10 +16975,12 @@ fn native_loop(
             ) {
                 crate::native_status_rail::InterruptOutcome::ExitShellMode => {
                     // `index.tsx:518-520`: shell mode only leaves shell mode,
-                    // preserving the rest of the draft.
-                    draft.drain(..1);
-                    draft_cursor = draft_cursor.saturating_sub(1);
-                    draft_parts.clear();
+                    // preserving the rest of the draft. CP-35: remove the
+                    // leading `!` through the tracked owner and shift the
+                    // caret back with it.
+                    let shifted = draft_cursor.saturating_sub(1);
+                    live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, 0, 1);
+                    live_owner.set_cursor(&mut draft_cursor, shifted);
                     completion.sync(&draft);
                     utf8.reset();
                     needs_paint = true;
@@ -17203,12 +17227,16 @@ fn native_loop(
                     4 => { view.dialogs.stash_delete(); needs_paint = true; }
                     13 | 10 => {
                         if let Some(entry) = view.dialogs.stash_enter() {
-                            draft = entry.prompt.text;
-                            draft_cursor = entry.prompt.cursor.min(draft.len());
-                            while draft_cursor > 0 && !draft.is_char_boundary(draft_cursor) {
-                                draft_cursor -= 1;
-                            }
-                            draft_parts = entry.prompt.parts;
+                            // CP-35: restore a stashed draft as a wholesale
+                            // replacement through the live owner.
+                            live_owner.replace(
+                                &mut draft,
+                                &mut draft_cursor,
+                                &mut draft_parts,
+                                entry.prompt.text,
+                                entry.prompt.cursor,
+                                entry.prompt.parts,
+                            );
                             view.dialogs.close();
                         }
                         needs_paint = true;
@@ -17489,6 +17517,50 @@ fn native_loop(
                 _ => {}
             }
         }
+        // CP-34: Ctrl+C with a non-empty composer draft clears it with
+        // history retention instead of exiting the client
+        // (`index.tsx:1526-1538`). Every higher-priority owner (text
+        // selection, pages, help, dialogs, completion popup, variant list)
+        // has already had a chance to consume this byte, so reaching here
+        // means the chat composer owns input.
+        if byte == 3
+            && !draft.is_empty()
+            && matches!(dialog, native_setup::Dialog::None)
+            && !view.dialogs.is_open()
+            && !page_open
+            && !help_open
+        {
+            // A visible variant list or completion popup owns Ctrl+C before
+            // the draft does: dismiss it and keep the draft intact.
+            if variant_pick.is_some() {
+                variant_pick = None;
+                model_row = 0;
+                utf8.reset();
+                needs_paint = true;
+                continue;
+            }
+            if completion.triggered() {
+                completion.dismiss();
+                utf8.reset();
+                needs_paint = true;
+                continue;
+            }
+            // Retain a significant draft (text + cursor + mode + folded
+            // parts + tracked file/agent counts) before the live buffer is
+            // emptied, then clear through the owning TrackedDraft.
+            let mode = native_prompt::submit_mode(&draft);
+            live_owner.clear_with_retain(
+                &mut draft,
+                &mut draft_cursor,
+                &mut draft_parts,
+                &mut prompt_history,
+                mode,
+            );
+            completion.sync(&draft);
+            utf8.reset();
+            needs_paint = true;
+            continue;
+        }
         match byte {
             3 | 4 => break,
             27 if help_open => {
@@ -17534,8 +17606,16 @@ fn native_loop(
             27 => {
                 dialog = native_setup::Dialog::None;
                 key_input.clear();
-                draft.clear(); draft_parts.clear();
-                draft_cursor = 0;
+                // CP-34: retain a significant draft (with its tracked parts)
+                // in history before emptying the live buffer.
+                let mode = native_prompt::submit_mode(&draft);
+                live_owner.clear_with_retain(
+                    &mut draft,
+                    &mut draft_cursor,
+                    &mut draft_parts,
+                    &mut prompt_history,
+                    mode,
+                );
                 utf8.reset();
             }
             16 if matches!(dialog, native_setup::Dialog::None) => {
@@ -17738,7 +17818,7 @@ fn native_loop(
                             history_tail_refresh_pending = false;
                             history_browsing = false;
                             let restored_cursor = navigation.active().map(|tab| tab.cursor).unwrap_or(restored_draft.len());
-                            crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored_draft, restored_cursor); draft_parts.clear();
+                            live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored_draft, restored_cursor, Vec::new());
                             // Committed ONLY on a successful bind.
                             binding_generation = prospective;
                             needs_paint = true;
@@ -17762,7 +17842,9 @@ fn native_loop(
             // preserved verbatim and no provider turn is ever started.
             11 if !page_open && !help_open && matches!(dialog, native_setup::Dialog::None) => {
                 if crate::native_composer::apply_line_binding(&draft, &mut draft_cursor, byte) {
-                    crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                    // CP-35: re-anchor tracked parts through the live owner
+                    // after the line-binding edit.
+                    live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
                     utf8.reset();
                     needs_paint = true;
                     continue;
@@ -17782,19 +17864,21 @@ fn native_loop(
                 } else if matches!(dialog, native_setup::Dialog::None) {
                     crate::native_composer::normalize_cursor(&draft, &mut draft_cursor);
                     if draft.starts_with('!') && draft_cursor == 1 {
-                        draft.remove(0);
-                        draft_cursor = 0;
-                        draft_parts.clear();
+                        // CP-35: the shell-bang backspace goes through the
+                        // owning TrackedDraft so part anchors follow the edit.
+                        live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, 0, 1);
                         completion.sync(&draft);
                         utf8.reset();
                         needs_paint = true;
                         continue;
                     }
                     if draft_cursor > 0 {
-                        let previous = draft[..draft_cursor].char_indices().next_back().map_or(0, |(i, _)| i);
-                        draft.drain(previous..draft_cursor);
-                        draft_cursor = previous;
-                        crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                        // CP-35: the backspace goes through the owning
+                        // TrackedDraft so mentioned/folded parts are
+                        // re-anchored and realign_after_edit() runs here.
+                        let cursor = draft_cursor;
+                        let previous = draft[..cursor].char_indices().next_back().map_or(0, |(i, _)| i);
+                        live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, previous, cursor);
                     }
                 } else {
                     filter_input.pop();
@@ -17809,14 +17893,16 @@ fn native_loop(
             {
                 utf8.reset();
                 if draft.len() < MAX_NATIVE_DRAFT_BYTES {
-                    draft.insert(draft_cursor, '\n');
-                    draft_cursor += 1;
-                    crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                    // CP-35: newline insertion also flows through the tracked
+                    // owner so folded-paste ranges stay anchored.
+                    live_owner.insert_char(&mut draft, &mut draft_cursor, &mut draft_parts, '\n');
                 }
             }
             1 | 5 | 21 if !page_open && !help_open && matches!(dialog, native_setup::Dialog::None) => {
                 if crate::native_composer::apply_line_binding(&draft, &mut draft_cursor, byte) {
-                    crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                    // CP-35: re-anchor tracked parts through the live owner
+                    // after the line-binding edit.
+                    live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
                     utf8.reset();
                     needs_paint = true;
                     continue;
@@ -17962,7 +18048,7 @@ fn native_loop(
                                         history_tail_refresh_pending = false;
                                         history_browsing = false;
                                         let restored_cursor = existing_cursor.unwrap_or(restored_draft.len());
-                                        crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored_draft, restored_cursor); draft_parts.clear();
+                                        live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored_draft, restored_cursor, Vec::new());
                                         // Committed ONLY on a real bind
                                         // success.
                                         binding_generation = prospective;
@@ -18037,7 +18123,7 @@ fn native_loop(
                             let prefix_bytes = format!("/{name} ").len();
                             let insertion_cursor = prefix_bytes + draft_cursor;
                             let replacement = format!("/{name} {draft}");
-                            crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, replacement, insertion_cursor); draft_parts.clear();
+                            live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, replacement, insertion_cursor, Vec::new());
                             view.close_page();
                             utf8.reset();
                             needs_paint = true;
@@ -18220,11 +18306,15 @@ fn native_loop(
                                 }
                                 // The queued snapshot clears the composer
                                 // (`index.tsx:1172-1174` resetComposer).
-                                crate::native_composer::replace_draft_with_cursor(
+                                // CP-35: go through the live owner so its
+                                // tracked parts reset with the new draft.
+                                live_owner.replace(
                                     &mut draft,
                                     &mut draft_cursor,
+                                    &mut draft_parts,
                                     String::new(),
                                     0,
+                                    Vec::new(),
                                 );
                                 completion.sync(&draft);
                             }
@@ -18232,7 +18322,25 @@ fn native_loop(
                             needs_paint = true;
                             continue;
                         }
-                        crate::native_composer::SubmitPlan::BlankPromotion { queued, .. } => {
+                        plan @ crate::native_composer::SubmitPlan::BlankPromotion { queued, .. } => {
+                            // CP-33(b): a blank Enter commits the staged
+                            // agent/model before any queued prompt is promoted
+                            // to steer delivery (`index.tsx:1365-1373`). The
+                            // decision is carried by the planner via
+                            // `commit_selection`, so an explicit
+                            // commit of the staged model always precedes
+                            // promotion.
+                            if native_prompt::promotion_commits_selection(&plan) {
+                                if let Some(model) = selected.as_ref() {
+                                    view.set_model(Some(model.qualified()));
+                                    view.set_composer_model(&model.name, model.provider_display());
+                                    sync_composer_agent(
+                                        &mut view,
+                                        live_agent_selected.as_deref(),
+                                        native_setup::variant_for(model).as_deref(),
+                                    );
+                                }
+                            }
                             if queued {
                                 // Blank idle Enter promotes the FIRST queued
                                 // prompt of THIS session to steer delivery
@@ -18256,11 +18364,15 @@ fn native_loop(
                                             next.chars().count(),
                                         ),
                                     );
-                                    crate::native_composer::replace_draft_with_cursor(
+                                    // CP-35: promote the queued prompt as a
+                                    // wholesale replacement through the owner.
+                                    live_owner.replace(
                                         &mut draft,
                                         &mut draft_cursor,
+                                        &mut draft_parts,
                                         next.clone(),
                                         next.len(),
+                                        Vec::new(),
                                     );
                                     completion.sync(&draft);
                                 } else {
@@ -18701,9 +18813,7 @@ fn native_loop(
                     };
                     if entry.is_stashable() {
                         prompt_stash.push(entry, animation_start.now_ms() as u64);
-                        draft.clear();
-                        draft_cursor = 0;
-                        draft_parts.clear();
+                        live_owner.clear(&mut draft, &mut draft_cursor, &mut draft_parts);
                     }
                     consume_local_command_with_cursor(&mut draft, &mut draft_cursor, command, from_chat_composer);
                     needs_paint = true;
@@ -18713,12 +18823,16 @@ fn native_loop(
                 if command == "/prompt.stash.pop" {
                     consume_local_command_with_cursor(&mut draft, &mut draft_cursor, command, from_chat_composer);
                     if let Some(entry) = prompt_stash.pop() {
-                        draft = entry.prompt.text;
-                        draft_cursor = entry.prompt.cursor.min(draft.len());
-                        while draft_cursor > 0 && !draft.is_char_boundary(draft_cursor) {
-                            draft_cursor -= 1;
-                        }
-                        draft_parts = entry.prompt.parts;
+                        // CP-35: restore the popped prompt through the live
+                        // owner as a wholesale replacement.
+                        live_owner.replace(
+                            &mut draft,
+                            &mut draft_cursor,
+                            &mut draft_parts,
+                            entry.prompt.text,
+                            entry.prompt.cursor,
+                            entry.prompt.parts,
+                        );
                     }
                     needs_paint = true;
                     utf8.reset();
@@ -19120,7 +19234,7 @@ fn native_loop(
                                     // Visible draft updates ONLY on this
                                     // successful commit.
                                     let restored_cursor = navigation.active().map(|tab| tab.cursor).unwrap_or(restored_draft.len());
-                                    crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored_draft, restored_cursor); draft_parts.clear();
+                                    live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored_draft, restored_cursor, Vec::new());
                                     binding_generation = prospective;
                                     append_transcript(
                                         &mut transcript,
@@ -19197,7 +19311,7 @@ fn native_loop(
                                     seed_navigation_titles(&mut navigation, &snapshot);
                                     live = Some(snapshot);
                                     let restored_cursor = navigation.active().map(|tab| tab.cursor).unwrap_or(restored.len());
-                                    crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored, restored_cursor); draft_parts.clear();
+                                    live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored, restored_cursor, Vec::new());
                                     session_route = true;
                                     view.set_session_route(true);
                                     history_window = live.as_ref().map(|snapshot| crate::native_chat_projection::NativeHistoryWindow::new(&snapshot.raw_history, snapshot.history_next_before.clone()));
@@ -19724,8 +19838,10 @@ fn native_loop(
                     && draft.is_empty()
                     && shell_entry_allowed(page_query_open, dialog)
                 {
-                    draft.push('!');
-                    draft_cursor = 1;
+                    // CP-35: entering shell mode inserts the leading `!`
+                    // through the tracked owner so any part anchors shift
+                    // together and realign_after_edit() runs here too.
+                    live_owner.insert_str(&mut draft, &mut draft_cursor, &mut draft_parts, "!");
                     completion.sync(&draft);
                     utf8.reset();
                     needs_paint = true;
@@ -19745,13 +19861,11 @@ fn native_loop(
                         if prompt_byte_insert_allowed(&prompt_focus, dialog) {
                             crate::native_composer::normalize_cursor(&draft, &mut draft_cursor);
                             if draft.len().checked_add(width).is_some_and(|len| len <= MAX_NATIVE_DRAFT_BYTES) {
-                                draft.insert(draft_cursor, character);
-                                draft_cursor += width;
-                                // An ordinary edit can shift or delete a
-                                // folded placeholder; re-anchor the tracked
-                                // ranges to the current draft so a later
-                                // paste/expansion cannot use stale offsets.
-                                crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                                // CP-35: every typed character goes through
+                                // the owning TrackedDraft, so folded-paste
+                                // anchors and mention ranges follow the edit
+                                // and realign_after_edit() runs on this seam.
+                                live_owner.insert_char(&mut draft, &mut draft_cursor, &mut draft_parts, character);
                             }
                         } else if matches!(dialog, native_setup::Dialog::ApiKey) {
                             if key_input.len().checked_add(width).is_some_and(|len| len <= 16 * 1024) { key_input.push(character); }
@@ -21178,6 +21292,74 @@ mod tab_binding_tests {
 #[cfg(all(test, feature = "native"))]
 mod command_consumption_tests {
     use super::native_input_decoder::InputEvent;
+
+    /// CP-33(a): the live draft's leading `!` reaches `SubmitContext.mode`
+    /// through the exact `composer_enter_plan` loop seam, so a queued shell
+    /// command is refused while the same draft steers when the client is idle.
+    #[test]
+    fn cp33_shell_bang_draft_cannot_be_queued() {
+        use crate::native_composer::{QueueRejection, SubmitPlan};
+        assert_eq!(
+            super::composer_enter_plan("!ls -la", true, true, false, 0),
+            SubmitPlan::Rejected(QueueRejection::ShellMode)
+        );
+        assert_eq!(
+            super::composer_enter_plan("!ls -la", false, true, false, 0),
+            SubmitPlan::Steer
+        );
+    }
+
+    /// CP-33(b): blank idle Enter carries the staged-selection commit decision
+    /// into the promotion plan that the live loop applies before promoting a
+    /// queued prompt.
+    #[test]
+    fn cp33_blank_promotion_carries_commit_selection() {
+        use crate::native_composer::SubmitPlan;
+        let plan = super::composer_enter_plan("", false, true, false, 1);
+        assert_eq!(
+            plan,
+            SubmitPlan::BlankPromotion {
+                queued: true,
+                commit_selection: true
+            }
+        );
+        assert!(super::native_prompt::promotion_commits_selection(&plan));
+        // With nothing queued it is still a blank promotion with no target.
+        match super::composer_enter_plan("", false, true, false, 0) {
+            SubmitPlan::BlankPromotion { queued: false, .. } => {}
+            other => panic!("unexpected blank plan: {other:?}"),
+        }
+    }
+
+    /// CP-34: the exact live composition used by the Ctrl+C and Esc arms —
+    /// derive the mode from the draft, then clear-with-retain through the owned
+    /// TrackedDraft — retains a significant draft and empties the buffer. This
+    /// drives the production `LiveDraft::clear_with_retain` method the loop
+    /// calls rather than a reimplemented shim.
+    #[test]
+    fn cp34_live_clear_retains_significant_draft() {
+        let mut history = crate::native_paste::PromptHistory::new();
+        let mut draft = "!/bin/sh -c a very long shell command".to_owned();
+        let mut cursor = draft.len();
+        let mut parts: Vec<crate::native_paste::PastedText> = Vec::new();
+        let mut live = super::native_prompt::LiveDraft::new();
+        let mode = super::native_prompt::submit_mode(&draft);
+        assert_eq!(mode, crate::native_paste::PromptMode::Shell);
+        assert!(live.clear_with_retain(
+            &mut draft,
+            &mut cursor,
+            &mut parts,
+            &mut history,
+            mode,
+        ));
+        assert!(draft.is_empty());
+        assert_eq!(cursor, 0);
+        assert_eq!(history.entries().len(), 1);
+        assert_eq!(
+            history.entries()[0].prompt.mode,
+            crate::native_paste::PromptMode::Shell
+        );
+    }
 
     #[test]
     fn prompt_trace_event_payloads_are_bounded_facts() {
