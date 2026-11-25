@@ -134,6 +134,15 @@ pub struct NativeView {
     /// the whole row, so dot/name/status and struck-through todo colours have
     /// no other channel to the painter.
     sidebar_span_styles: Vec<(u16, u16, u16, crate::native_theme_runtime::Slot, u32)>,
+    /// CP-13/CP-14/CP-20: per-span styling of the in-body composer footer row
+    /// and the shared shell statusline row in absolute frame coordinates
+    /// `(x, y, cells, slot, attributes, flash_level)`. The footer used to paint
+    /// as one flat `ChatRowClass::Metadata` run; each styled span (interrupt
+    /// warning+flash, hovered location, disabled hints) now carries its own
+    /// theme slot here, resolved by the rail's styled-span paint path. The
+    /// `flash_level` byte (`0..=191`) lifts the warning hue during the 0.22 s
+    /// arm window.
+    footer_span_styles: Vec<(u16, u16, u16, crate::native_theme_runtime::Slot, u32, u8)>,
     command_palette: crate::native_command_palette::CommandPalette,
     status: StatusView,
     /// Stack-owning dialog facade. `open_*`, `answer`, `ack`, `is_open` and
@@ -1278,6 +1287,10 @@ impl NativeView {
     }
     pub fn context_usage_styles(&self) -> &[(u16, u16, u16, crate::native_theme_runtime::Slot, u32)] { &self.context_usage_styles }
     pub fn sidebar_span_styles(&self) -> &[(u16, u16, u16, crate::native_theme_runtime::Slot, u32)] { &self.sidebar_span_styles }
+    /// CP-13/CP-14/CP-20: per-span composer-footer and shell-statusline styles
+    /// for the last painted frame, in absolute
+    /// `(x, y, cells, slot, attributes, flash_level)` coordinates.
+    pub fn footer_span_styles(&self) -> &[(u16, u16, u16, crate::native_theme_runtime::Slot, u32, u8)] { &self.footer_span_styles }
     pub fn set_overlay_roles(&mut self, roles: Vec<crate::native_ui_style::Role>) {
         self.overlay_roles = roles;
     }
@@ -1371,6 +1384,7 @@ impl NativeView {
             context: crate::native_context::ContextView::new(),
             context_usage_styles: Vec::new(),
             sidebar_span_styles: Vec::new(),
+            footer_span_styles: Vec::new(),
             status: StatusView::default(),
             dialogs: DialogView::default(),
             command_palette: crate::native_command_palette::CommandPalette::default(),
@@ -2884,6 +2898,82 @@ impl NativeView {
                 cells.min(usize::from(u16::MAX)) as u16,
             )),
         )
+    }
+
+    /// CP-13/CP-14: publish the per-span styles of the in-body composer footer
+    /// row (the flat `ChatRowClass::Metadata` run produced by
+    /// [`Self::composer_footer_row`]) into [`Self::footer_span_styles`], in the
+    /// row's local frame coordinates. This is the row that actually owns the
+    /// `again to interrupt` hint and the location label, so it — not only the
+    /// shared shell statusline — receives the warning+flash, base-on-hover and
+    /// disabled+DIM spans. Text is never changed: the rail facts here mirror
+    /// [`Self::composer_status_text`] exactly, and each span's exact rail text
+    /// is located in `footer` and only its style is published.
+    fn publish_composer_footer_spans(
+        &mut self,
+        running: bool,
+        rail: bool,
+        footer: &str,
+        row_y: u16,
+        padding: u16,
+    ) {
+        // Only a rail row carries rail spans. The in-box metadata row owns no
+        // rail text and keeps its existing whole-row paint.
+        if !(running || rail) {
+            return;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let location = (!self.workspace.is_empty()).then(|| {
+            crate::native_status_rail::location_label(
+                &self.workspace,
+                &home,
+                self.rail_branch.as_deref(),
+            )
+        });
+        let facts = crate::native_status_rail::RailFacts {
+            running: running || self.prompt_surface.is_busy(),
+            animations: self.rail_animations,
+            elapsed_ms: self.rail_elapsed_ms,
+            interrupt: self.rail_interrupt,
+            now_ms: self.rail_now_ms,
+            location: location.as_deref(),
+            live_hovered: self.footer_live_hovered,
+            location_hovered: self.footer_location_hovered,
+            // Same budget the caller's `composer_status_text` used.
+            location_width: usize::from(self.layout.cols.saturating_sub(4)),
+            ..crate::native_status_rail::RailFacts::new(usize::from(self.layout.cols))
+        };
+        let spans = crate::native_status_rail::footer_paint_spans(&facts);
+        let mut cursor = 0usize;
+        for span in spans {
+            if span.slot != crate::native_status_rail::RailSlot::Status || span.text.is_empty() {
+                continue;
+            }
+            let Some(start) = footer
+                .get(cursor..)
+                .and_then(|tail| tail.find(span.text.as_str()))
+                .map(|rel| cursor + rel)
+            else {
+                continue;
+            };
+            cursor = start.saturating_add(span.text.len());
+            // Measure in display cells, not chars, so a wide glyph in the
+            // footer never shifts its style run off the painted cells.
+            let start_cells = display_cells(&footer[..start]);
+            let cells = display_cells(&span.text);
+            if cells == 0 {
+                continue;
+            }
+            let x = usize::from(padding).saturating_add(start_cells);
+            self.footer_span_styles.push((
+                x.min(usize::from(u16::MAX)) as u16,
+                row_y,
+                cells.min(usize::from(u16::MAX)) as u16,
+                span.theme_slot,
+                span.attributes,
+                (span.flash_level * 255.0).round().min(255.0) as u8,
+            ));
+        }
     }
 
     // ---------- route / sidebar facts (set from the input loop) ----------
@@ -4804,6 +4894,7 @@ impl NativeView {
         self.ui_regions.clear();
         self.context_usage_styles.clear();
         self.sidebar_span_styles.clear();
+        self.footer_span_styles.clear();
         self.modal_underlay_rows.clear();
         let height = self.render_height();
         if self.layout.cols == 0 || height == 0 {
@@ -5311,6 +5402,19 @@ impl NativeView {
                 // route inset (degraded on tiny rows). Publish that same left
                 // edge with the hit rect instead of a fixed 0/lip offset.
                 let footer_padding = route_inset.min(width / 2);
+                // CP-13/CP-14: this in-body row — not the shell statusline —
+                // owns the interrupt hint and location label. Publish their
+                // per-span styles at this row so the painter replaces the flat
+                // Metadata run with warning/hover/DIM spans. Text is unchanged:
+                // only styles are published from the same rail facts the row's
+                // text was built from.
+                self.publish_composer_footer_spans(
+                    busy,
+                    prompt.rail,
+                    &footer,
+                    u16::try_from(row).unwrap_or(u16::MAX),
+                    footer_padding,
+                );
                 body.push(padded_inset(&footer, width, route_inset));
                 if prompt.rail {
                     let cells = prompt_metadata_cells(&footer).min(usize::from(u16::MAX)) as u16;
@@ -5707,6 +5811,15 @@ impl NativeView {
             if let Some((_, ref mut top, _)) = self.mcp_toggle_hit {
                 *top = top.saturating_add(self.tab_reservation.y_offset());
             }
+            // CP-13/CP-14: the in-body composer footer spans were published in
+            // local body coordinates before composition. Move them with the
+            // shifted frame, exactly like the footer hit rectangles, so the
+            // painter addresses the same absolute cells as the text. The shell
+            // statusline spans are published later (already absolute).
+            for (left, top, _, _, _, _) in &mut self.footer_span_styles {
+                *left = left.saturating_add(self.tab_reservation.x_offset());
+                *top = top.saturating_add(self.tab_reservation.y_offset());
+            }
             if let Some(scrollbar) = self.transcript_scrollbar.as_mut() {
                 scrollbar.x = scrollbar.x.saturating_add(self.tab_reservation.x_offset());
                 scrollbar.y = scrollbar.y.saturating_add(self.tab_reservation.y_offset());
@@ -5907,8 +6020,9 @@ impl NativeView {
             // `busy` is the authoritative provider-turn fact.  Keep it on
             // the footer even when a modal/overlay is present; `frame_busy`
             // is only the separate center-composer suppression projection.
-            let (footer, context_hit) = self.footer_line(self.layout.cols, busy);
+            let cols = self.layout.cols;
             let footer_row = frame.len().saturating_sub(1);
+            let (footer, context_hit) = self.footer_line(cols, busy, footer_row as u16);
             frame[footer_row] = footer;
             self.context_usage_hit = context_hit.map(|(left, width)| {
                 (left, footer_row as u16, width)
@@ -5917,7 +6031,7 @@ impl NativeView {
         frame
     }
 
-    fn footer_line(&self, width: u16, loading: bool) -> (String, Option<(u16, u16)>) {
+    fn footer_line(&mut self, width: u16, loading: bool, row_y: u16) -> (String, Option<(u16, u16)>) {
         let inner = width.saturating_sub(4);
         if inner == 0 {
             return (padded("", width), None);
@@ -5987,6 +6101,17 @@ impl NativeView {
             elapsed_ms: self.rail_elapsed_ms,
             ..crate::native_status_rail::RailFacts::new(usize::from(width))
         };
+        // CP-13: the live interrupt arm and render clock are threaded into the
+        // *styling* facts only. Text is built from `facts` above, which keeps
+        // the interrupt at its default so the shell statusline's usage/hint
+        // content is never dropped by `show_details` while an armed composer
+        // is narrow. The styled-span paint path consumes `paint_facts`, so the
+        // arm drives the warning hue and `show_details` drives hint styling
+        // ownership — never the text. The interrupt label itself lives in the
+        // in-body composer row, which already builds from the live arm.
+        let mut paint_facts = facts;
+        paint_facts.interrupt = self.rail_interrupt;
+        paint_facts.now_ms = self.rail_now_ms;
         let rail_spans = crate::native_status_rail::rail_spans(&facts);
         // FOOTER-CHROME: upstream joins statusline GROUPS with a muted ` · `
         // separator (`mini/footer.width.ts:63-73` `place()` inserts the
@@ -6031,6 +6156,81 @@ impl NativeView {
         // at the row's left inset and spans exactly the Usage spans, capped
         // by any label truncation.
         let context_hit = (usage_width > 0).then_some((padding, usage_width.min(label_width)));
+        // CP-13/CP-14/CP-20: publish the shared shell statusline row's
+        // per-span hint styles in absolute frame coordinates. The label is
+        // `fit`-truncated to `label_width` inside `padded`'s left inset, so
+        // only spans whose text survives that cut are painted. Text content is
+        // never changed — this only replaces the flat `Metadata` whole-row
+        // paint with per-span theme slots. The in-body composer footer row's
+        // spans were appended earlier; extend (do not assign) so both styled
+        // rows coexist in one channel.
+        let mut span_styles: Vec<(u16, u16, u16, crate::native_theme_runtime::Slot, u32, u8)> =
+            Vec::new();
+        if let Some(label) = footer_label.as_deref() {
+            let mut cursor_byte = 0usize;
+            for span in crate::native_status_rail::footer_paint_spans(&paint_facts) {
+                if span.slot != crate::native_status_rail::RailSlot::Footer
+                    || span.text.is_empty()
+                {
+                    continue;
+                }
+                let start_byte = label
+                    .get(cursor_byte..)
+                    .and_then(|tail| tail.find(span.text.as_str()))
+                    .map(|rel| cursor_byte + rel);
+                cursor_byte = start_byte
+                    .map(|start| start.saturating_add(span.text.len()))
+                    .unwrap_or(cursor_byte);
+                let Some(start_byte) = start_byte else { continue; };
+                let start_cells = display_cells(&label[..start_byte]);
+                let cells = display_cells(&span.text);
+                if start_cells >= usize::from(label_width) {
+                    continue;
+                }
+                let visible = cells.min(usize::from(label_width) - start_cells);
+                if visible == 0 {
+                    continue;
+                }
+                let x = usize::from(padding).saturating_add(start_cells);
+                span_styles.push((
+                    x.min(usize::from(u16::MAX)) as u16,
+                    row_y,
+                    visible.min(usize::from(u16::MAX)) as u16,
+                    span.theme_slot,
+                    span.attributes,
+                    (span.flash_level * 255.0).round().min(255.0) as u8,
+                ));
+            }
+            // FOOTER-CHROME: `footer_statusline_text` inserts a muted ` · `
+            // between statusline groups (`mini/footer.view.tsx:990-997`), but
+            // that separator is not a rail span, so the span loop above cannot
+            // style it. Publish an explicit TextMuted style for each one so the
+            // whole footer row is per-span painted rather than leaving the
+            // separators on the flat Metadata row foreground. Text is unchanged.
+            let separator = " · ";
+            let mut from = 0usize;
+            while let Some(rel) = label.get(from..).and_then(|tail| tail.find(separator)) {
+                let start = from + rel;
+                let start_cells = display_cells(&label[..start]);
+                if start_cells < usize::from(label_width) {
+                    let visible =
+                        display_cells(separator).min(usize::from(label_width) - start_cells);
+                    if visible > 0 {
+                        let x = usize::from(padding).saturating_add(start_cells);
+                        span_styles.push((
+                            x.min(usize::from(u16::MAX)) as u16,
+                            row_y,
+                            visible.min(usize::from(u16::MAX)) as u16,
+                            crate::native_theme_runtime::Slot::TextMuted,
+                            0,
+                            0,
+                        ));
+                    }
+                }
+                from = start + separator.len();
+            }
+        }
+        self.footer_span_styles.extend(span_styles);
         let footer = padded(
             &format!(
                 "{}{}{}",
@@ -7985,6 +8185,154 @@ mod footer_layout_tests {
         );
     }
 
+    /// The in-body composer footer row (not the shell statusline) owns the
+    /// `again to interrupt` hint. With a live armed arm it must publish warning
+    /// spans carrying the 0.22 s tween at that row's coordinates, instead of
+    /// one flat Metadata whole-row foreground.
+    #[test]
+    fn cp13_footer_row_paints_per_span_styles_not_one_flat_metadata_run() {
+        use crate::native_status_rail::{
+            InterruptArm, InterruptOutcome, INTERRUPT_EXPIRY_MS, INTERRUPT_FLASH_MS,
+        };
+        use crate::native_theme_runtime::Slot;
+
+        let mut view = NativeView::new(80, 24);
+        view.set_session_route(true);
+        view.set_workspace("/selected/project".to_owned());
+        view.set_rail_shortcuts(Some("ctrl+p".to_owned()), Some("tab".to_owned()));
+        let mut arm = InterruptArm::default();
+        assert_eq!(
+            arm.press(0, true, false, true, false, true),
+            InterruptOutcome::Armed(1)
+        );
+        view.set_rail_interrupt(arm, 0);
+        let frame = view.render_typed("", &[], true, &[]);
+        let composer_row = frame
+            .iter()
+            .position(|row| row.contains("interrupt"))
+            .expect("armed composer footer row");
+        let shell_row = frame.len().saturating_sub(1);
+        assert_ne!(composer_row, shell_row, "the hint is not the shell row");
+
+        let warning: Vec<_> = view
+            .footer_span_styles()
+            .iter()
+            .filter(|style| style.1 as usize == composer_row && style.3 == Slot::Warning)
+            .collect();
+        assert!(
+            !warning.is_empty(),
+            "warning spans land on the composer row: {:?}",
+            view.footer_span_styles()
+        );
+        assert!(
+            warning.iter().any(|style| style.5 > 0),
+            "arming tween is lit inside the 0.22 s window: {warning:?}"
+        );
+        assert!(warning.iter().all(|style| style.2 > 0), "every span paints cells");
+
+        // At the 220 ms boundary the arm stays warning-hued but the tween is gone.
+        view.set_rail_interrupt(arm, INTERRUPT_FLASH_MS);
+        let _ = view.render_typed("", &[], true, &[]);
+        let settled: Vec<_> = view
+            .footer_span_styles()
+            .iter()
+            .filter(|style| style.1 as usize == composer_row && style.3 == Slot::Warning)
+            .collect();
+        assert!(!settled.is_empty(), "armed label stays warning after the flash");
+        assert!(
+            settled.iter().all(|style| style.5 == 0),
+            "flash tween decays to zero: {settled:?}"
+        );
+
+        // The 5000 ms expiry removes the arm; no warning span remains.
+        let mut expired = arm;
+        expired.expire_at(INTERRUPT_EXPIRY_MS);
+        view.set_rail_interrupt(expired, INTERRUPT_EXPIRY_MS);
+        let _ = view.render_typed("", &[], true, &[]);
+        assert!(
+            !view
+                .footer_span_styles()
+                .iter()
+                .any(|style| style.3 == Slot::Warning),
+            "expired arm paints no warning spans"
+        );
+    }
+
+    /// Threading the live interrupt into the shell footer's styling facts must
+    /// never change its text — only its styling ownership. The usage/hint
+    /// content stays byte-identical at both wide and narrow (armed) widths.
+    #[test]
+    fn cp13_footer_line_text_is_unchanged_by_the_interrupt() {
+        use crate::native_status_rail::{InterruptArm, InterruptOutcome};
+
+        for cols in [80u16, 60u16] {
+            let mut view = NativeView::new(cols, 24);
+            view.set_session_route(true);
+            view.set_workspace("/selected/project".to_owned());
+            view.set_rail_shortcuts(Some("ctrl+p".to_owned()), Some("tab".to_owned()));
+            view.set_rail_interrupt(InterruptArm::default(), 0);
+            let idle = view.render_typed("", &[], false, &[]);
+            let idle_shell = idle.last().expect("shell footer row").clone();
+
+            let mut arm = InterruptArm::default();
+            assert_eq!(
+                arm.press(0, true, false, true, false, true),
+                InterruptOutcome::Armed(1)
+            );
+            view.set_rail_interrupt(arm, 0);
+            let armed = view.render_typed("", &[], false, &[]);
+            let armed_shell = armed.last().expect("shell footer row").clone();
+            assert_eq!(
+                idle_shell, armed_shell,
+                "an armed composer never removes footer text (width {cols})"
+            );
+        }
+    }
+
+    /// CP-20: the shared shell statusline's `commands`/`agents` hints carry
+    /// base/muted per-span styles while interactive, and text+DIM when a
+    /// focused side panel disables them. Text content is unchanged.
+    #[test]
+    fn cp20_footer_line_hints_own_per_span_styles() {
+        use crate::native_theme_runtime::Slot;
+
+        let mut view = NativeView::new(80, 24);
+        view.set_session_route(true);
+        view.set_rail_shortcuts(Some("ctrl+p".to_owned()), Some("tab".to_owned()));
+        view.set_rail_interactive(true);
+        let frame = view.render_typed("", &[], false, &[]);
+        let shell_row = frame.len().saturating_sub(1) as u16;
+        let shell: Vec<_> = view
+            .footer_span_styles()
+            .iter()
+            .filter(|style| style.1 == shell_row)
+            .collect();
+        assert!(!shell.is_empty(), "shell row carries per-span styles");
+        assert!(
+            shell.iter().any(|style| style.3 == Slot::Text),
+            "shortcut keys paint the base slot: {shell:?}"
+        );
+        assert!(
+            shell.iter().any(|style| style.3 == Slot::TextMuted),
+            "hint labels paint the muted slot: {shell:?}"
+        );
+        assert!(
+            shell.iter().all(|style| style.4 == 0),
+            "interactive hints carry no DIM: {shell:?}"
+        );
+
+        // A focused side panel disables both halves of each hint (text + DIM).
+        view.set_rail_interactive(false);
+        let frame = view.render_typed("", &[], false, &[]);
+        let dim: Vec<_> = view
+            .footer_span_styles()
+            .iter()
+            .filter(|style| style.1 as usize == frame.len() - 1 && style.4 == crate::native_ui_style::ATTR_DIM)
+            .collect();
+        assert!(!dim.is_empty(), "disabled hints carry DIM: {dim:?}");
+        assert!(dim.iter().all(|style| style.3 == Slot::Text));
+    }
+
     #[test]
     fn cp14_branch_is_appended_to_the_composer_idle_location() {
         // CP-14: the idle status slot is the home-abbreviated directory with
@@ -8231,6 +8579,18 @@ fn prompt_metadata_cells(text: &str) -> usize {
         cells += width;
     });
     cells
+}
+
+/// Display-cell width of `text` using the same grapheme segmentation the
+/// painter consumes, so a styled span's `(x, cells)` addresses real cells even
+/// when its text contains wide or combining glyphs. The budget is generous
+/// because a multi-byte glyph still occupies one cell.
+fn display_cells(text: &str) -> usize {
+    crate::native_view_layout::visit_unpadded_cells(
+        text,
+        text.len().saturating_mul(4).saturating_add(8),
+        |_, _| {},
+    )
 }
 
 fn truncate_prompt_metadata(text: &str, width: usize) -> String {

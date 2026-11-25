@@ -56,6 +56,8 @@
 
 use crate::native_status::live_counts_label;
 use crate::native_theme::Rgba;
+use crate::native_theme_runtime::Slot;
+use crate::native_ui_style::ATTR_DIM;
 
 /// Upstream `footer.tsx:59`: `Math.max(0, dimensions().width - 8)` — the
 /// fitting width is the terminal width minus the composer's horizontal
@@ -326,6 +328,20 @@ pub fn interrupt_flash_level(animations: bool, elapsed_since_arm_ms: u64) -> f32
 #[must_use]
 fn smoothstep(progress: f32) -> f32 {
     progress * progress * (3.0 - 2.0 * progress)
+}
+
+/// Whether the interrupt arm is inside its 0.22 s arming flash window at the
+/// render clock `now_ms`. With animations disabled the flash never lights.
+/// Expiry at 5000 ms is owned by [`InterruptArm::expire_at`]: an expired arm
+/// carries no `armed_at_ms`, so the window is already closed. This is the
+/// render-clock gate that drives the `WarningFlash` span role.
+#[must_use]
+pub fn interrupt_flash_on(animations: bool, interrupt: InterruptArm, now_ms: u64) -> bool {
+    animations
+        && interrupt.is_armed()
+        && interrupt
+            .armed_at_ms()
+            .is_some_and(|armed| interrupt_flash_level(true, now_ms.saturating_sub(armed)) > 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -843,6 +859,34 @@ impl RailRole {
             (false, _) => RailRole::TextDisabled,
         }
     }
+
+    /// The single `RailRole` -> theme-slot mapping used by the composer
+    /// footer's styled-span paint path. Each role resolves to one runtime
+    /// palette slot plus the OpenTUI attribute mask the painter applies over
+    /// that slot's foreground:
+    ///
+    /// - base/muted text map onto `text` / `textMuted`;
+    /// - the disabled hint role keeps its shortcut text but paints `text`
+    ///   + DIM (`footer.tsx:100-119`);
+    /// - the scanner/worktree accent paints `border` (upstream
+    ///   `theme.border.base` / agent colour);
+    /// - the armed interrupt paints `warning` (upstream
+    ///   `text.feedback.warning.base`). Both the steady arm and the flash
+    ///   window resolve to the warning slot: the 0.22 s arming flash is a
+    ///   *colour tween* (`index.tsx:117-136`, `0.75 * (1 - smoothstep)`) rather
+    ///   than a text attribute, so [`FooterPaintSpan::flash_level`] carries the
+    ///   tween for the painter to apply over the warning hue. BOLD is not the
+    ///   upstream flash mechanism and is deliberately not used here.
+    #[must_use]
+    pub fn theme_slot(self) -> (Slot, u32) {
+        match self {
+            RailRole::TextBase => (Slot::Text, 0),
+            RailRole::TextMuted => (Slot::TextMuted, 0),
+            RailRole::TextDisabled => (Slot::Text, ATTR_DIM),
+            RailRole::Accent => (Slot::Border, 0),
+            RailRole::Warning | RailRole::WarningFlash => (Slot::Warning, 0),
+        }
+    }
 }
 
 /// One painted span of the rail. `text` is the exact cell content; consecutive
@@ -1050,6 +1094,84 @@ pub fn slot_text(spans: &[RailSpan], slot: RailSlot) -> String {
         .iter()
         .filter(|span| span.slot() == slot)
         .map(|span| span.text.as_str())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Styled-span paint path (CP-13/CP-14/CP-20)
+// ---------------------------------------------------------------------------
+
+/// One painted span of the composer footer row. Unlike the whole-row
+/// `ChatRowClass::Metadata` fallback, each span carries the exact theme slot
+/// and attribute mask the painter must apply, so the interrupt arm, the
+/// hovered location and the disabled hints own their own style. `flash_level`
+/// is the render-clock colour tween for the arming flash (`f32`, hence only
+/// `PartialEq` is derived — it is never used as an `Eq`/`Hash` key).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FooterPaintSpan {
+    /// The rail segment that produced this span (its text identity).
+    pub segment: RailSegment,
+    /// Which composer slot the span belongs to (`status`/`file`/`footer`).
+    pub slot: RailSlot,
+    /// Exact cell content — byte-for-byte identical to [`rail_spans`].
+    pub text: String,
+    /// The semantic role, retained so callers can assert style ownership.
+    pub role: RailRole,
+    /// The resolved runtime palette foreground slot.
+    pub theme_slot: Slot,
+    /// OpenTUI attribute mask (e.g. DIM for a disabled hint).
+    pub attributes: u32,
+    /// The arming flash tween level in `0.0..=INTERRUPT_FLASH_PEAK`, driven by
+    /// the render clock. Zero except for the armed interrupt's spans inside
+    /// the 0.22 s window; the painter lifts the warning hue by this amount so
+    /// the flash fades with upstream's `0.75 * (1 - smoothstep)` ease.
+    pub flash_level: f32,
+}
+
+/// Styled-span paint path for the composer footer row. Builds the same rail
+/// spans as [`rail_spans`] — identical text, order and slot ownership — and
+/// resolves each span's [`RailRole`] onto a theme slot + attribute mask via
+/// [`RailRole::theme_slot`]. The interrupt arm's 0.22 s flash is carried by
+/// [`RailRole::WarningFlash`] plus [`FooterPaintSpan::flash_level`]: the level
+/// is the upstream `0.75 * (1 - smoothstep)` tween at the render clock, so the
+/// warning hue lifts at arming and decays to plain warning over the window.
+/// After the window the arm stays plain warning until the 5000 ms expiry
+/// removes it. Hover/disabled state reaches the location and hint spans
+/// through their already role-typed rail spans.
+///
+/// Text is never produced or altered here: the returned `text` fields are the
+/// exact segments from [`rail_spans`], so callers may build the row text from
+/// [`rail_spans`] and publish only styles from this path without any drift.
+#[must_use]
+pub fn footer_paint_spans(facts: &RailFacts<'_>) -> Vec<FooterPaintSpan> {
+    // The flash level is sampled once from the same render clock that selects
+    // `WarningFlash`, so the role and the tween can never disagree.
+    let flash_level = if interrupt_flash_on(facts.animations, facts.interrupt, facts.now_ms) {
+        facts.interrupt.armed_at_ms().map_or(0.0, |armed| {
+            interrupt_flash_level(true, facts.now_ms.saturating_sub(armed))
+        })
+    } else {
+        0.0
+    };
+    rail_spans(facts)
+        .into_iter()
+        .map(|span| {
+            let (theme_slot, attributes) = span.role.theme_slot();
+            let level = if span.role == RailRole::WarningFlash {
+                flash_level
+            } else {
+                0.0
+            };
+            FooterPaintSpan {
+                segment: span.segment,
+                slot: span.slot(),
+                text: span.text,
+                role: span.role,
+                theme_slot,
+                attributes,
+                flash_level: level,
+            }
+        })
         .collect()
 }
 
@@ -1575,6 +1697,42 @@ mod native_status_rail_tests {
             .unwrap_or_else(|| panic!("missing {segment:?} in {:?}", texts(spans)))
     }
 
+    /// `FooterPaintSpan` is a distinct type from `RailSpan` (it carries the
+    /// resolved theme slot/attributes/flash tween), so it needs its own
+    /// segment accessor. The styled-span paint path builds the same spans in
+    /// the same order as [`rail_spans`], so every segment still has exactly
+    /// one owner to find.
+    fn paint_span_of(spans: &[FooterPaintSpan], segment: RailSegment) -> &FooterPaintSpan {
+        spans
+            .iter()
+            .find(|span| span.segment == segment)
+            .unwrap_or_else(|| panic!("missing {segment:?} in footer paint spans"))
+    }
+
+    /// The role -> theme slot mapping is the contract the composer-footer
+    /// styled-span paint path publishes to the painter. Lock it directly so a
+    /// refactor cannot silently collapse per-span styles back into one flat
+    /// foreground: the warning arm (including its flash tint) must resolve to
+    /// the warning slot, a disabled hint must keep its text but carry DIM, and
+    /// base/muted text and the scanner accent keep their distinct slots.
+    #[test]
+    fn cp13_roles_resolve_to_distinct_theme_slots_and_attributes() {
+        assert_eq!(RailRole::TextBase.theme_slot(), (Slot::Text, 0));
+        assert_eq!(RailRole::TextMuted.theme_slot(), (Slot::TextMuted, 0));
+        assert_eq!(RailRole::TextDisabled.theme_slot(), (Slot::Text, ATTR_DIM));
+        assert_eq!(RailRole::Accent.theme_slot(), (Slot::Border, 0));
+        // Both the steady arm and the arming flash paint the warning hue; the
+        // flash difference is a colour tween carried by `flash_level`, not a
+        // different slot or a text attribute.
+        assert_eq!(RailRole::Warning.theme_slot(), (Slot::Warning, 0));
+        assert_eq!(RailRole::WarningFlash.theme_slot(), (Slot::Warning, 0));
+        assert_ne!(
+            RailRole::Warning.theme_slot().0,
+            RailRole::TextMuted.theme_slot().0,
+            "the armed interrupt must not fall back to the flat Metadata hue"
+        );
+    }
+
     // -- CP-11: running replaces idle directory -----------------------------
 
     #[test]
@@ -1881,6 +2039,314 @@ mod native_status_rail_tests {
         assert!(spans.iter().any(|span| span.segment == RailSegment::Usage));
         assert!(spans.iter().any(|span| span.segment == RailSegment::Commands));
         assert_eq!(span_of(&spans, RailSegment::Interrupt).role, RailRole::Warning);
+    }
+
+    /// The styled-span paint path resolves the armed interrupt label to the
+    /// warning hue, lifts that hue with the 0.22 s tween only inside the
+    /// window, and closes on the 5000 ms expiry.
+    #[test]
+    fn cp13_footer_paint_spans_interrupt_arm_warning_and_flash_window() {
+        let mut facts = RailFacts::new(80);
+        facts.running = true;
+        facts.now_ms = 0;
+        // Unarmed: the esc prefix and label are ordinary base/muted text.
+        let spans = footer_paint_spans(&facts);
+        let esc = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == " esc ")
+            .expect("esc prefix span");
+        assert_eq!((esc.theme_slot, esc.attributes, esc.flash_level), (Slot::Text, 0, 0.0));
+        let label = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == "interrupt")
+            .expect("unarmed label span");
+        assert_eq!(
+            (label.theme_slot, label.attributes, label.flash_level),
+            (Slot::TextMuted, 0, 0.0)
+        );
+        assert!(!interrupt_flash_on(facts.animations, facts.interrupt, facts.now_ms));
+
+        // Arm at t=0. Inside the flash window the arm paints warning + a
+        // non-zero tween level that decays from the 0.75 peak.
+        assert_eq!(
+            facts.interrupt.press(0, true, false, true, false, true),
+            InterruptOutcome::Armed(1)
+        );
+        assert!(interrupt_flash_on(facts.animations, facts.interrupt, 0));
+        assert!(interrupt_flash_on(facts.animations, facts.interrupt, INTERRUPT_FLASH_MS - 1));
+        let spans = footer_paint_spans(&facts);
+        let armed = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == "again to interrupt")
+            .expect("armed label span");
+        assert_eq!(armed.role, RailRole::WarningFlash);
+        assert_eq!((armed.theme_slot, armed.attributes), (Slot::Warning, 0));
+        assert!((armed.flash_level - INTERRUPT_FLASH_PEAK).abs() < 1e-6);
+        // The esc prefix shares the arm's warning tween.
+        let esc = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == " esc ")
+            .expect("armed esc span");
+        assert_eq!(esc.theme_slot, Slot::Warning);
+        assert!(esc.flash_level > 0.0);
+
+        // Mid-window the tween has decayed but is still lit.
+        facts.now_ms = 110;
+        let spans = footer_paint_spans(&facts);
+        let armed = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == "again to interrupt")
+            .expect("armed label span");
+        assert_eq!(armed.role, RailRole::WarningFlash);
+        assert!(armed.flash_level > 0.0 && armed.flash_level < INTERRUPT_FLASH_PEAK);
+
+        // At the flash boundary the tint is gone: plain warning hue remains.
+        facts.now_ms = INTERRUPT_FLASH_MS;
+        assert!(!interrupt_flash_on(facts.animations, facts.interrupt, facts.now_ms));
+        let spans = footer_paint_spans(&facts);
+        let armed = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == "again to interrupt")
+            .expect("armed label span");
+        assert_eq!(armed.role, RailRole::Warning);
+        assert_eq!(
+            (armed.theme_slot, armed.attributes, armed.flash_level),
+            (Slot::Warning, 0, 0.0)
+        );
+
+        // Disabled animations never light the flash.
+        facts.now_ms = 0;
+        facts.animations = false;
+        assert!(!interrupt_flash_on(facts.animations, facts.interrupt, facts.now_ms));
+        let spans = footer_paint_spans(&facts);
+        let armed = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == "again to interrupt")
+            .expect("armed label span");
+        assert_eq!(
+            (armed.theme_slot, armed.attributes, armed.flash_level),
+            (Slot::Warning, 0, 0.0)
+        );
+
+        // 5000 ms expiry removes the arm entirely; the label returns to muted.
+        facts.animations = true;
+        facts.interrupt.expire_at(INTERRUPT_EXPIRY_MS);
+        assert!(!facts.interrupt.is_armed());
+        let spans = footer_paint_spans(&facts);
+        let label = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Interrupt && span.text == "interrupt")
+            .expect("expired label span");
+        assert_eq!(
+            (label.theme_slot, label.attributes, label.flash_level),
+            (Slot::TextMuted, 0, 0.0)
+        );
+    }
+
+    /// The paint path changes styling ownership only: for any facts (armed
+    /// and narrow included) text, order, segment and slot must be byte-identical
+    /// to `rail_spans`. This is the guard that keeps "styling only" true — a
+    /// refactor must not make the paint path drop or rewrite text segments.
+    #[test]
+    fn cp13_paint_path_only_owns_style_not_text() {
+        let usage = usage();
+        for width in [80, 60] {
+            let mut facts = RailFacts::new(width);
+            facts.running = true;
+            facts.elapsed_ms = 40;
+            facts.subagents = 2;
+            facts.agent_shortcut = Some("tab");
+            facts.command_shortcut = Some("ctrl+p");
+            facts.usage = &usage;
+            assert_eq!(
+                facts.interrupt.press(0, true, false, true, false, true),
+                InterruptOutcome::Armed(1)
+            );
+            let rail = rail_spans(&facts);
+            let paint = footer_paint_spans(&facts);
+            assert_eq!(rail.len(), paint.len(), "width {width}");
+            for (r, p) in rail.iter().zip(paint.iter()) {
+                assert_eq!(r.text, p.text, "width {width}");
+                assert_eq!(r.segment, p.segment, "width {width}");
+                assert_eq!(r.slot(), p.slot, "width {width}");
+                assert_eq!(r.role, p.role, "width {width}");
+                let (slot, attrs) = r.role.theme_slot();
+                assert_eq!(p.theme_slot, slot, "width {width}");
+                assert_eq!(p.attributes, attrs, "width {width}");
+            }
+        }
+
+        // Hover / disabled styling never rewrites the hint text either.
+        let mut facts = RailFacts::new(80);
+        facts.command_shortcut = Some("ctrl+p");
+        facts.interactive = false;
+        let rail = rail_spans(&facts);
+        let paint = footer_paint_spans(&facts);
+        assert_eq!(
+            rail.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            paint.iter().map(|s| s.text.as_str()).collect::<Vec<_>>()
+        );
+        let commands: Vec<&FooterPaintSpan> = paint
+            .iter()
+            .filter(|span| span.segment == RailSegment::Commands)
+            .collect();
+        assert_eq!(
+            commands.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            vec!["ctrl+p ", "commands"]
+        );
+    }
+
+    /// The styled-span paint path resolves the scanner accent and live counts
+    /// onto their own slots rather than the flat Metadata foreground.
+    #[test]
+    fn cp13_footer_paint_spans_keep_text_identity_and_slot_ownership() {
+        let usage = usage();
+        let mut facts = RailFacts::new(80);
+        facts.running = true;
+        facts.elapsed_ms = 40;
+        facts.subagents = 2;
+        facts.agent_shortcut = Some("tab");
+        facts.command_shortcut = Some("ctrl+p");
+        facts.usage = &usage;
+        let rail = rail_spans(&facts);
+        let paint = footer_paint_spans(&facts);
+        assert_eq!(rail.len(), paint.len());
+        for (r, p) in rail.iter().zip(paint.iter()) {
+            assert_eq!(r.text, p.text);
+            assert_eq!(r.segment, p.segment);
+            assert_eq!(r.slot(), p.slot);
+            assert_eq!(r.role, p.role);
+            // No arm here, so no span carries a flash tween.
+            assert_eq!(p.flash_level, 0.0);
+        }
+        let spinner = paint_span_of(&paint, RailSegment::Spinner);
+        assert_eq!(spinner.theme_slot, Slot::Border);
+        let count = paint
+            .iter()
+            .filter(|span| span.segment == RailSegment::Live)
+            .nth(1)
+            .expect("muted live count span");
+        assert_eq!(count.theme_slot, Slot::TextMuted);
+    }
+
+    /// CP-14's location label is base-on-hover / muted otherwise, and CP-20's
+    /// hint halves are base+muted while interactive or text+DIM when a focused
+    /// side panel disables them — all carried as per-span styles with text
+    /// identity preserved.
+    #[test]
+    fn cp13_footer_paint_spans_location_hover_and_disabled_hints() {
+        let mut facts = RailFacts::new(80);
+        facts.location = Some("~/project");
+        facts.command_shortcut = Some("ctrl+p");
+        facts.agent_shortcut = Some("tab");
+        facts.location_hovered = false;
+        let spans = footer_paint_spans(&facts);
+        assert_eq!(
+            (
+                paint_span_of(&spans, RailSegment::Location).theme_slot,
+                paint_span_of(&spans, RailSegment::Location).attributes
+            ),
+            (Slot::TextMuted, 0)
+        );
+        facts.location_hovered = true;
+        let spans = footer_paint_spans(&facts);
+        assert_eq!(
+            (
+                paint_span_of(&spans, RailSegment::Location).theme_slot,
+                paint_span_of(&spans, RailSegment::Location).attributes
+            ),
+            (Slot::Text, 0)
+        );
+
+        // A focused side panel disables both halves of each hint — text slot
+        // + DIM — while the shortcut identity is preserved.
+        facts.location_hovered = false;
+        facts.interactive = false;
+        let spans = footer_paint_spans(&facts);
+        let disabled: Vec<&FooterPaintSpan> = spans
+            .iter()
+            .filter(|span| {
+                matches!(
+                    span.segment,
+                    RailSegment::Agents | RailSegment::Commands
+                )
+            })
+            .collect();
+        assert!(!disabled.is_empty());
+        assert!(disabled.iter().all(|span| {
+            span.theme_slot == Slot::Text && span.attributes == ATTR_DIM
+        }));
+        let commands: Vec<&str> = disabled
+            .iter()
+            .filter(|span| span.segment == RailSegment::Commands)
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(commands, vec!["ctrl+p ", "commands"]);
+
+        // Interactive again: the key is base, the label muted, neither DIM.
+        facts.interactive = true;
+        let spans = footer_paint_spans(&facts);
+        let key = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Commands && span.text == "ctrl+p ")
+            .unwrap();
+        let label = spans
+            .iter()
+            .find(|span| span.segment == RailSegment::Commands && span.text == "commands")
+            .unwrap();
+        assert_eq!((key.theme_slot, key.attributes), (Slot::Text, 0));
+        assert_eq!((label.theme_slot, label.attributes), (Slot::TextMuted, 0));
+    }
+
+    /// The styled paint path samples the flash tween from the live render
+    /// clock: it peaks at the upstream 0.75 (quantised 191 by the painter),
+    /// decays monotonically over the 0.22 s window, and closes exactly at the
+    /// boundary while the arm itself survives to expiry.
+    #[test]
+    fn cp13_footer_paint_spans_flash_window_follows_the_render_clock() {
+        let mut facts = RailFacts::new(80);
+        facts.running = true;
+        assert_eq!(
+            facts.interrupt.press(0, true, false, true, false, true),
+            InterruptOutcome::Armed(1)
+        );
+
+        let mut armed_level = |now_ms: u64| {
+            facts.now_ms = now_ms;
+            footer_paint_spans(&facts)
+                .into_iter()
+                .find(|span| {
+                    span.segment == RailSegment::Interrupt && span.text == "again to interrupt"
+                })
+                .expect("armed label span")
+                .flash_level
+        };
+
+        let peak = armed_level(0);
+        assert!((peak - INTERRUPT_FLASH_PEAK).abs() < 1e-6);
+        assert_eq!((peak * 255.0).round() as u8, 191);
+
+        let mut previous = peak;
+        for now in 1..INTERRUPT_FLASH_MS {
+            let level = armed_level(now);
+            assert!(level <= previous, "flash must not rise: {previous} -> {level} at {now} ms");
+            assert!(level > 0.0, "flash stays lit before the window closes at {now} ms");
+            previous = level;
+        }
+
+        let closed = armed_level(INTERRUPT_FLASH_MS);
+        assert_eq!(closed, 0.0, "tween closes exactly at the 220 ms boundary");
+        // The arm is still live past the flash window (until 5000 ms), so the
+        // label stays warning-hued with no tween.
+        let spans = footer_paint_spans(&facts);
+        let label = spans
+            .iter()
+            .find(|span| {
+                span.segment == RailSegment::Interrupt && span.text == "again to interrupt"
+            })
+            .expect("armed label span");
+        assert_eq!(label.role, RailRole::Warning);
+        assert!(facts.interrupt.is_armed());
     }
 
     // -- CP-14: directory/branch label, truncation, hover, actions ----------

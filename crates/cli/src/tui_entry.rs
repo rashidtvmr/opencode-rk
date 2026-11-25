@@ -2556,6 +2556,11 @@ struct PaintCtx {
     /// publishes one role per row, so per-span colour and the cancelled-todo
     /// strikethrough only reach the painter through this channel.
     sidebar_span_styles: Vec<(u16, u16, u16, crate::native_theme_runtime::Slot, u32)>,
+    /// CP-13/CP-14/CP-20: absolute per-span composer-footer and shell-statusline
+    /// styles `(x, y, cells, slot, attributes, flash_level)`, resolved from the
+    /// rail's styled-span paint path (warning interrupt + flash tween, hovered
+    /// location, disabled hints) instead of one flat Metadata row.
+    footer_span_styles: Vec<(u16, u16, u16, crate::native_theme_runtime::Slot, u32, u8)>,
     modal_underlay_rows: Vec<String>,
     page_panel: Option<(u16, u16, u16, u16)>,
     logo: Option<(u16, u16)>,
@@ -3092,6 +3097,7 @@ mod surface_paint_regressions {
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
             sidebar_span_styles: view.sidebar_span_styles().to_vec(),
+            footer_span_styles: view.footer_span_styles().to_vec(),
             ui_regions: view.ui_regions(),
             modal_underlay_rows: view.modal_underlay_rows(),
             page_panel: view.page_panel(),
@@ -3161,6 +3167,7 @@ mod surface_paint_regressions {
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
             sidebar_span_styles: view.sidebar_span_styles().to_vec(),
+            footer_span_styles: view.footer_span_styles().to_vec(),
             ui_regions: view.ui_regions(),
             modal_underlay_rows: view.modal_underlay_rows(),
             page_panel: view.page_panel(),
@@ -3259,6 +3266,7 @@ mod surface_paint_regressions {
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
             sidebar_span_styles: view.sidebar_span_styles().to_vec(),
+            footer_span_styles: view.footer_span_styles().to_vec(),
             ui_regions: view.ui_regions(),
             modal_underlay_rows: view.modal_underlay_rows(),
             page_panel: view.page_panel(),
@@ -3336,6 +3344,7 @@ mod surface_paint_regressions {
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
             sidebar_span_styles: view.sidebar_span_styles().to_vec(),
+            footer_span_styles: view.footer_span_styles().to_vec(),
             ui_regions: view.ui_regions(),
             modal_underlay_rows: view.modal_underlay_rows(),
             page_panel: view.page_panel(),
@@ -4139,6 +4148,7 @@ mod dialog19_chrome_paint_tests {
             action_states: Vec::new(),
                 context_usage_styles: Vec::new(),
                 sidebar_span_styles: Vec::new(),
+                footer_span_styles: Vec::new(),
                 ui_regions: Vec::new(),
                 modal_underlay_rows: Vec::new(),
                 page_panel: None,
@@ -4346,6 +4356,7 @@ mod chat_surface_inset_tests {
                 action_states: Vec::new(),
                 context_usage_styles: Vec::new(),
                 sidebar_span_styles: Vec::new(),
+                footer_span_styles: Vec::new(),
                 ui_regions: Vec::new(),
                 modal_underlay_rows: Vec::new(),
                 page_panel: None,
@@ -6292,6 +6303,130 @@ fn paint_color(
     Rgba::new(r, g, b, a)
 }
 
+/// Upstream `index.tsx:117-136`: the interrupt arming flash is a colour tween,
+/// not a text attribute. `level` is the quantised `0.75 * (1 - smoothstep)`
+/// peak carried by the footer span; lift the base (warning) hue toward a
+/// bright tint by that amount so the flash visibly decays over the 220 ms
+/// window. A zero level returns the base unchanged.
+#[cfg(feature = "native")]
+fn flash_tint(base: Rgba, level: u8) -> Rgba {
+    if level == 0 {
+        return base;
+    }
+    let t = u32::from(level);
+    let lift = |channel: u8| -> u8 {
+        let c = u32::from(channel);
+        (c + (255u32.saturating_sub(c)) * t / 255).min(255) as u8
+    };
+    Rgba::new(lift(base.r), lift(base.g), lift(base.b), base.a)
+}
+
+/// The exact foreground the painter applies to a footer span. Kept as one
+/// pure function so an executed test can assert the warning hue and the flash
+/// lift instead of inferring them from a channel of slots.
+#[cfg(feature = "native")]
+fn footer_span_foreground(
+    palette: crate::native_theme_runtime::Palette,
+    slot: crate::native_theme_runtime::Slot,
+    flash: u8,
+) -> Rgba {
+    let base = paint_color(palette, slot);
+    if slot == crate::native_theme_runtime::Slot::Warning && flash > 0 {
+        flash_tint(base, flash)
+    } else {
+        base
+    }
+}
+
+/// The painter's per-cell footer override: the first styled span covering
+/// `(x, y)` replaces the whole-row foreground and ORs in its attribute mask.
+/// This is the exact lookup `native_paint` calls; it intentionally has no
+/// `composer` gate so the in-body composer footer row (which lies inside the
+/// composer rectangle) receives warning/hover/DIM spans. The caller limits it
+/// to non-modal, non-sidebar cells.
+#[cfg(feature = "native")]
+fn footer_span_style_at(
+    styles: &[(u16, u16, u16, crate::native_theme_runtime::Slot, u32, u8)],
+    palette: crate::native_theme_runtime::Palette,
+    x: u32,
+    y: u32,
+    cells: u32,
+    fg: Rgba,
+    attributes: u32,
+) -> (Rgba, u32) {
+    if let Some((_, _, _, slot, attrs, flash)) = styles.iter().find(|(left, row, width, _, _, _)| {
+        u32::from(*row) == y
+            && x >= u32::from(*left)
+            && x.saturating_add(cells) <= u32::from(*left).saturating_add(u32::from(*width))
+    }) {
+        (footer_span_foreground(palette, *slot, *flash), attributes | *attrs)
+    } else {
+        (fg, attributes)
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod footer_span_paint_tests {
+    use super::*;
+    use crate::native_theme_runtime::{Palette, Slot};
+
+    #[test]
+    fn cp13_footer_span_foreground_warning_hue_and_flash_lift() {
+        let palette = Palette::opencode_dark();
+        let flat = paint_color(palette, Slot::TextMuted);
+        let steady = footer_span_foreground(palette, Slot::Warning, 0);
+        assert_ne!(steady, flat, "warning is a distinct hue from flat Metadata");
+        let peak = footer_span_foreground(palette, Slot::Warning, 191);
+        assert_ne!(peak, steady, "the flash tween lifts the warning hue");
+        assert!(
+            peak.r >= steady.r && peak.g >= steady.g && peak.b >= steady.b,
+            "flash brightens each warning channel: {steady:?} -> {peak:?}"
+        );
+        // A zero level and non-warning slots leave the base colour unchanged.
+        assert_eq!(footer_span_foreground(palette, Slot::Warning, 0), steady);
+        assert_eq!(
+            footer_span_foreground(palette, Slot::Text, 191),
+            paint_color(palette, Slot::Text)
+        );
+    }
+
+    #[test]
+    fn cp13_footer_span_painter_overrides_flat_metadata_on_the_composer_row() {
+        // The in-body composer footer row lies inside the composer rectangle.
+        // The painter's footer override must still win there (the old code
+        // gated it on `!composer`, which silently kept the flat Metadata run).
+        let palette = Palette::opencode_dark();
+        let flat = paint_color(palette, Slot::TextMuted);
+        let dim = crate::native_ui_style::ATTR_DIM;
+        // (x, y, cells, slot, attributes, flash)
+        let styles: Vec<(u16, u16, u16, Slot, u32, u8)> = vec![
+            (4, 36, 4, Slot::Warning, 0, 191), // armed interrupt (peak flash)
+            (10, 36, 9, Slot::Text, 0, 0),     // base-on-hover location
+            (30, 36, 8, Slot::Text, dim, 0),   // disabled + DIM hint
+        ];
+        let (fg, attrs) = footer_span_style_at(&styles, palette, 4, 36, 4, flat, 0);
+        assert_eq!(fg, footer_span_foreground(palette, Slot::Warning, 191));
+        assert_ne!(fg, flat, "warning+flash replaces the flat Metadata hue");
+        assert_eq!(attrs, 0);
+
+        let (fg, attrs) = footer_span_style_at(&styles, palette, 10, 36, 9, flat, 0);
+        assert_eq!(fg, paint_color(palette, Slot::Text));
+        assert_eq!(attrs, 0);
+
+        let (fg, attrs) = footer_span_style_at(&styles, palette, 30, 36, 8, flat, 0);
+        assert_eq!(fg, paint_color(palette, Slot::Text));
+        assert_eq!(attrs, dim, "disabled hint carries DIM over the row role");
+
+        // A cell outside every span keeps the row foreground untouched.
+        let (fg, attrs) = footer_span_style_at(&styles, palette, 25, 36, 1, flat, 0);
+        assert_eq!(fg, flat);
+        assert_eq!(attrs, 0);
+        // A different row is untouched too.
+        let (fg, _) = footer_span_style_at(&styles, palette, 4, 20, 4, flat, 0);
+        assert_eq!(fg, flat);
+    }
+}
+
 #[cfg(feature = "native")]
 fn sidebar_cell(presentation: crate::native_view::ViewPresentation, x: u32, y: u32) -> bool {
     presentation.sidebar_offset.is_some_and(|left| {
@@ -7063,6 +7198,28 @@ fn native_paint(
                             }
                         }
                     }
+                }
+                // CP-13/CP-14/CP-20: the composer footer's per-span styles win
+                // over the whole-row Metadata fallback for the cells they
+                // cover. The channel is empty on every other row, so gating on
+                // the matching absolute row is enough to keep transcript and
+                // modal content untouched. Both the in-body composer row and
+                // the shell statusline row publish here. Crucially this is NOT
+                // gated on `composer`: the in-body footer row lies inside the
+                // composer rectangle, and gating on `!composer` kept its flat
+                // Metadata run (the original defect).
+                if !in_modal && !sidebar {
+                    let (override_fg, override_attrs) = footer_span_style_at(
+                        &ctx.footer_span_styles,
+                        ctx.palette,
+                        x,
+                        y,
+                        u32::from(cells),
+                        fg,
+                        attributes,
+                    );
+                    fg = override_fg;
+                    attributes = override_attrs;
                 }
                 if let Some((_, text, last_fg, last_bg, last_attributes)) = spans.last_mut() {
                     if span_end == x
@@ -13828,6 +13985,7 @@ fn native_loop(
                     ui_regions: if help_open { help_regions.clone() } else { view.ui_regions() },
                     context_usage_styles: if help_open { Vec::new() } else { view.context_usage_styles().to_vec() },
                     sidebar_span_styles: if help_open { Vec::new() } else { view.sidebar_span_styles().to_vec() },
+                    footer_span_styles: if help_open { Vec::new() } else { view.footer_span_styles().to_vec() },
                     modal_underlay_rows: view.modal_underlay_rows(),
                     page_panel: if help_open { help_panel } else { view.page_panel() },
                     logo: if help_open {
