@@ -716,7 +716,6 @@ pub(crate) struct ShellRecord<'a> {
 /// Upstream `footer.tsx:29-35`: shells belonging to this session, counted by
 /// record identity (there is no status filter in the footer projection).
 #[must_use]
-#[allow(dead_code)]
 pub(crate) fn session_shell_count(records: &[ShellRecord<'_>], session_id: &str) -> usize {
     records
         .iter()

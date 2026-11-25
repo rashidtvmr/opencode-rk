@@ -10344,6 +10344,87 @@ fn usage_context_window(
         .filter(|window| *window > 0)
 }
 
+/// CP-16: derive one daemon `sessionId` per retained `GET /api/shell` row.
+/// `entries` is the parsed row list in listing order; `value["shells"]` is the
+/// raw wire array. A record's session is taken by POSITION first (the two lists
+/// are parallel), with an id-based lookup as fallback for a reordered listing;
+/// a record with no `sessionId` yields the empty (unattributed) id, which
+/// matches no real session scope and is therefore never counted. The returned
+/// vector is always exactly `entries.len()` long, so the footer's row/id zip
+/// can never silently drop tail rows and fabricate a lower count.
+fn shell_session_ids(
+    value: &serde_json::Value,
+    entries: &[crate::native_shell::ShellEntry],
+) -> Vec<String> {
+    let rows = value["shells"].as_array();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let by_position = rows
+                .and_then(|rows| rows.get(index))
+                .and_then(|row| row.get("sessionId"))
+                .and_then(serde_json::Value::as_str);
+            let by_id = rows.and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["id"] == serde_json::json!(entry.id.as_str()))
+            }).and_then(|row| row["sessionId"].as_str());
+            by_position.or(by_id).unwrap_or_default().to_owned()
+        })
+        .collect()
+}
+
+#[cfg(all(test, feature = "native"))]
+mod cp16_shell_producer_tests {
+    use super::shell_session_ids;
+    use crate::native_shell::ShellEntry;
+    use serde_json::json;
+
+    /// The common case: the parsed entries and the wire array are parallel, so
+    /// each row's `sessionId` is taken by position and the vector has exactly
+    /// one id per row.
+    #[test]
+    fn cp16_shell_session_ids_follow_listing_position() {
+        let value = json!({ "shells": [
+            { "id": "s1", "command": "a", "status": "running", "sessionId": "ses_A" },
+            { "id": "s2", "command": "b", "status": "completed", "sessionId": "ses_B" },
+            { "id": "s3", "command": "c", "status": "running", "sessionId": "ses_A" }
+        ]});
+        let entries = crate::native_shell::parse_live_shell_entries(&value).unwrap();
+        let ids = shell_session_ids(&value, &entries);
+        assert_eq!(ids.len(), entries.len(), "one id per row, no silent drop");
+        assert_eq!(ids, vec!["ses_A".to_owned(), "ses_B".to_owned(), "ses_A".to_owned()]);
+    }
+
+    /// When the wire row at a position carries no `sessionId`, an id-based
+    /// lookup recovers the attribution from the matching record instead of
+    /// fabricating an id.
+    #[test]
+    fn cp16_shell_session_ids_falls_back_to_record_id() {
+        let value = json!({ "shells": [
+            { "id": "other" },
+            { "id": "s1", "sessionId": "ses_A" }
+        ]});
+        let entries = vec![ShellEntry::new("s1", "a", "running")];
+        assert_eq!(shell_session_ids(&value, &entries), vec!["ses_A".to_owned()]);
+    }
+
+    /// A row with no attributable `sessionId` anywhere yields the empty id —
+    /// never a guessed one — and an over/under-provisioned wire array still
+    /// produces exactly one id per parsed entry.
+    #[test]
+    fn cp16_shell_session_ids_never_fabricate_and_stay_parallel() {
+        let value = json!({ "shells": [ { "id": "s1" } ] });
+        let entries = vec![
+            ShellEntry::new("s1", "a", "running"),
+            ShellEntry::new("s2", "b", "running"),
+        ];
+        let ids = shell_session_ids(&value, &entries);
+        assert_eq!(ids.len(), 2, "one id per row even when the wire list is shorter");
+        assert_eq!(ids, vec![String::new(), String::new()]);
+    }
+}
+
 fn native_loop(
     memory: &[MemoryFile],
     mut live: Option<LiveSnapshot>,
@@ -11334,6 +11415,7 @@ fn native_loop(
         // off (250 ms * 2^attempt, capped 5 s; `session-tabs.tsx:242-263`).
         if let Some(snapshot) = live.as_ref() {
             let shell_now = animation_start.now_ms() as u64;
+            let mut shell_rows_ok = false;
             if shell_now >= shell_scan_at_ms {
                 shell_scan_at_ms = shell_now.saturating_add(crate::native_shell::SHELL_POLL_INTERVAL_MS);
                 if let Ok(body) = http_request(&snapshot.origin, "GET", "/api/shell", None, auth) {
@@ -11404,10 +11486,33 @@ fn native_loop(
                         }
                         // The painted seam: the dock's Shell tab reads the
                         // live rows (command + status + output tail) that this
-                        // scan just advanced.
+                        // scan just advanced. CP-16: the footer count reads the
+                        // same rows but scoped to this session — the daemon
+                        // lists every session's shells, so the raw length would
+                        // attribute another session's shells here. Preserve the
+                        // daemon `sessionId` of each record (`footer.tsx:29-35`
+                        // filters by `metadata.sessionID`, no status filter).
                         if let Ok(entries) = crate::native_shell::parse_live_shell_entries(&value) {
-                            view.set_live_shell_rows(entries, &live_shells);
+                            let session_ids = shell_session_ids(&value, &entries);
+                            view.set_live_shell_rows_scoped(
+                                entries,
+                                &live_shells,
+                                session_ids,
+                                Some(snapshot.session_id.clone()),
+                            );
+                            shell_rows_ok = true;
                         }
+                    }
+                }
+                if !shell_rows_ok {
+                    // CP-16: a failed/unavailable listing must not leave a
+                    // stale shell count painted in the footer. Mirror the
+                    // children producer's error clearing so the fact is
+                    // retracted instead of silently retained. Repaint only on a
+                    // real change, so an empty steady state is not redrawn on
+                    // every poll tick.
+                    if view.clear_live_shell_rows() {
+                        needs_paint = true;
                     }
                 }
             }
@@ -11434,6 +11539,14 @@ fn native_loop(
                     }
                 }
             }
+        } else if view.clear_live_shell_rows() {
+            // CP-16: daemon unavailable — retract the shell fact just like the
+            // sibling children producer does, so a count from the last known
+            // listing is never painted as if it were still observed. The loop
+            // renders only under `needs_paint`, so the retraction must request a
+            // repaint or the previous count stays on screen until some unrelated
+            // event forces a frame. An empty steady state needs no repaint.
+            needs_paint = true;
         }
         // Persist the open-tab order/titles whenever open/close/move/rename
         // changed them. One small bounded write per actual change; titles are
@@ -11865,6 +11978,15 @@ fn native_loop(
         if view.bind_notice_session(live.as_ref().map(|snapshot| snapshot.session_id.as_str())) {
             live_notices.clear();
             live_notices_session = None;
+        }
+        // CP-16: rescope the footer's shell count on the same session boundary.
+        // Without this, the previous session's retained listing keeps painting
+        // its count under a newly selected route until the next `GET /api/shell`
+        // poll (up to SHELL_POLL_INTERVAL_MS later). `bind_shell_session`
+        // retracts the stale listing on a real change; the next poll reinstalls
+        // one scoped to the new session.
+        if view.bind_shell_session(live.as_ref().map(|snapshot| snapshot.session_id.as_str())) {
+            needs_paint = true;
         }
         // Children can only exist for a session whose history delegated, so a
         // session that never called `task` issues no `/children` request (the

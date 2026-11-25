@@ -309,6 +309,14 @@ pub struct NativeView {
     live_shell_rows: Vec<crate::native_shell::ShellEntry>,
     /// Last non-empty output line per shell id, from the held live shells.
     live_shell_tails: Vec<(String, String)>,
+    /// CP-16: daemon `sessionId` for each retained shell row, parallel to
+    /// `live_shell_rows`. The daemon lists every session's shells; the footer
+    /// must count only the composed session's records (`footer.tsx:29-35`).
+    live_shell_sessions: Vec<String>,
+    /// CP-16: the session whose shell records the footer counts. `None` means
+    /// no session scope was observed (a producer with no session fact), so the
+    /// whole retained listing is counted rather than a fabricated zero.
+    live_shell_scope_session: Option<String>,
     /// Painted dock pointer targets `(x, y, cells)` in frame coordinates.
     dock_hit: Vec<(u16, u16, u16)>,
     chat_row_classes: Vec<crate::native_view_chat::ChatRowClass>,
@@ -1432,6 +1440,8 @@ impl NativeView {
             live_child_rows: Vec::new(),
             live_shell_rows: Vec::new(),
             live_shell_tails: Vec::new(),
+            live_shell_sessions: Vec::new(),
+            live_shell_scope_session: None,
             dock_hit: Vec::new(),
             chat_row_classes: Vec::new(),
             chat_text_bounds: Vec::new(),
@@ -1833,11 +1843,29 @@ impl NativeView {
     }
 
     /// CP-16: real shell-record count from the acknowledged `GET /api/shell`
-    /// listing held by the Shell dock. Zero means no listing was observed —
-    /// never a fabricated count.
+    /// listing, scoped to the composed session exactly as upstream
+    /// `footer.tsx:29-35` filters by `metadata.sessionID` (there is no status
+    /// filter). The daemon returns every session's shells, so counting the raw
+    /// listing would paint another session's shells as this session's fact.
+    ///
+    /// When no session scope was observed by the producer, the whole retained
+    /// listing is counted (a real listing, never a fabricated zero). Retraction
+    /// clears the records, which honestly yields zero.
     #[must_use]
     pub fn live_shell_count(&self) -> usize {
-        self.live_shell_rows.len()
+        let Some(scope) = self.live_shell_scope_session.as_deref() else {
+            return self.live_shell_rows.len();
+        };
+        let records: Vec<crate::native_status::ShellRecord<'_>> = self
+            .live_shell_rows
+            .iter()
+            .zip(self.live_shell_sessions.iter())
+            .map(|(entry, session_id)| crate::native_status::ShellRecord {
+                session_id: session_id.as_str(),
+                status: entry.status.as_str(),
+            })
+            .collect();
+        crate::native_status::session_shell_count(&records, scope)
     }
 
     /// Borrow the retained editor fact as the rail's selection context.
@@ -2221,10 +2249,84 @@ impl NativeView {
         self.live_shell_tails = tails;
     }
 
+    /// CP-16: session-aware producer for the composer footer's shell count.
+    ///
+    /// The daemon's `GET /api/shell` returns every session's shells, so a plain
+    /// listing length would attribute other sessions' shells to this one.
+    /// `session_ids` is parallel to `entries` and holds the daemon `sessionId`
+    /// of each record; `scope_session` is the composed session id. The footer
+    /// count is derived from these through
+    /// [`crate::native_status::session_shell_count`] (upstream
+    /// `footer.tsx:29-35`), with no status filter.
+    ///
+    /// The session fields are installed even when the rows themselves are
+    /// unchanged, so a session switch rescopes the count on the next paint.
+    ///
+    /// The id vector is normalised to EXACTLY one entry per row before it is
+    /// retained. `live_shell_count` zips rows with ids, so a producer handing
+    /// over fewer ids would silently drop tail rows (a fabricated *lower*
+    /// count) and more ids would be inert; a missing id is stored as the empty
+    /// (unattributed) id, which matches no real session scope and is therefore
+    /// never counted. This keeps rows and attribution structurally aligned.
+    pub fn set_live_shell_rows_scoped(
+        &mut self,
+        entries: Vec<crate::native_shell::ShellEntry>,
+        shells: &[crate::native_shell::BackgroundShell],
+        session_ids: Vec<String>,
+        scope_session: Option<String>,
+    ) {
+        let mut sessions = session_ids;
+        sessions.resize(entries.len(), String::new());
+        sessions.truncate(entries.len());
+        self.live_shell_sessions = sessions;
+        self.live_shell_scope_session = scope_session;
+        self.set_live_shell_rows(entries, shells);
+    }
+
     /// The retained live background-shell rows (`GET /api/shell` order).
     #[must_use]
     pub fn live_shell_rows(&self) -> &[crate::native_shell::ShellEntry] {
         &self.live_shell_rows
+    }
+
+    /// CP-16: rebind the shell-count session scope on a session transition.
+    /// A session switch must not paint the previous session's shell count under
+    /// the new route during the up-to-one-poll-interval window before the next
+    /// `GET /api/shell`. On a real change the retained listing is retracted
+    /// (rows cannot be re-attributed to a different session); the next poll
+    /// reinstalls a fresh, correctly scoped listing. Mirrors
+    /// [`Self::bind_notice_session`]. Returns `true` when the scope changed and
+    /// stale facts were retracted, so the caller can repaint exactly then.
+    pub fn bind_shell_session(&mut self, session: Option<&str>) -> bool {
+        if self.live_shell_scope_session.as_deref() == session {
+            return false;
+        }
+        self.live_shell_scope_session = session.map(str::to_owned);
+        self.live_shell_sessions.clear();
+        self.live_shell_rows.clear();
+        self.live_shell_tails.clear();
+        true
+    }
+
+    /// CP-16: drop the retained shell facts when a `GET /api/shell` poll fails
+    /// or the daemon is unavailable. Unlike the unscoped getter this also
+    /// clears the session scope and the per-row session ids, so a stale count
+    /// can never stay painted in the composer footer. Mirrors
+    /// [`Self::clear_live_children_status`] for the sibling producer.
+    ///
+    /// Returns `true` when there was anything to retract, so the caller sets
+    /// `needs_paint` only for a real frame change (an empty steady state must
+    /// not repaint every frame).
+    pub fn clear_live_shell_rows(&mut self) -> bool {
+        let had_facts = !self.live_shell_sessions.is_empty()
+            || self.live_shell_scope_session.is_some()
+            || !self.live_shell_rows.is_empty()
+            || !self.live_shell_tails.is_empty();
+        self.live_shell_sessions.clear();
+        self.live_shell_scope_session = None;
+        self.live_shell_rows.clear();
+        self.live_shell_tails.clear();
+        had_facts
     }
 
     /// CP-24: mirror the dock's active tab into the model unconditionally, so
@@ -11586,6 +11688,279 @@ mod footer_facts_tests {
         let all = frame.join("\n");
         assert!(!all.contains("index.tsx"), "retracted editor fact: {all}");
         assert!(!all.contains("#7-9"), "retracted selection: {all}");
+    }
+
+    /// CP-16: the footer shell count is scoped to the composed session, exactly
+    /// as upstream `footer.tsx:29-35` filters records by `metadata.sessionID`.
+    /// The daemon lists every session's shells, so a raw listing length would
+    /// paint another session's shells as this session's fact (a fabricated
+    /// count). This test exercises the session-scoped producer seam directly,
+    /// which a plain `set_live_shell_rows` injection cannot.
+    #[test]
+    fn cp16_footer_counts_only_the_composed_sessions_shells() {
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        view.set_workspace("/fixture/project".to_owned());
+        view.set_live_children_status(&live_children_status());
+
+        // Three daemon records: two belong to `ses_current`, one to another
+        // session. Only the current session's two may reach the footer.
+        view.set_live_shell_rows_scoped(
+            vec![
+                crate::native_shell::ShellEntry::new("s1", "cargo test", "running"),
+                crate::native_shell::ShellEntry::new("s2", "tail -f log", "completed"),
+                crate::native_shell::ShellEntry::new("s3", "other session", "running"),
+            ],
+            &[],
+            vec![
+                "ses_current".to_owned(),
+                "ses_current".to_owned(),
+                "ses_other".to_owned(),
+            ],
+            Some("ses_current".to_owned()),
+        );
+        assert_eq!(
+            view.live_shell_count(),
+            2,
+            "only this session's shell records count"
+        );
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(row.contains("2 shells"), "session-scoped count: {row:?}");
+        assert!(!row.contains("3 shells"), "no global overcount: {row:?}");
+
+        // A status transition preserves identity: the count is unchanged even
+        // though the record is no longer running (no status filter upstream).
+        view.set_live_shell_rows_scoped(
+            vec![
+                crate::native_shell::ShellEntry::new("s1", "cargo test", "completed"),
+                crate::native_shell::ShellEntry::new("s2", "tail -f log", "completed"),
+                crate::native_shell::ShellEntry::new("s3", "other session", "running"),
+            ],
+            &[],
+            vec![
+                "ses_current".to_owned(),
+                "ses_current".to_owned(),
+                "ses_other".to_owned(),
+            ],
+            Some("ses_current".to_owned()),
+        );
+        assert_eq!(view.live_shell_count(), 2, "status never filters the count");
+
+        // Rescoping the same rows to the other session repaints its one shell.
+        let retained_rows = view.live_shell_rows().to_vec();
+        view.set_live_shell_rows_scoped(
+            retained_rows,
+            &[],
+            vec![
+                "ses_current".to_owned(),
+                "ses_current".to_owned(),
+                "ses_other".to_owned(),
+            ],
+            Some("ses_other".to_owned()),
+        );
+        assert_eq!(view.live_shell_count(), 1, "count follows the session scope");
+    }
+
+    /// CP-16: a failed/unavailable `GET /api/shell` poll retracts the shell
+    /// fact instead of leaving a stale count painted in the footer, mirroring
+    /// the children producer's `clear_live_children_status` error path.
+    #[test]
+    fn cp16_clearing_shell_facts_retracts_a_stale_footer_count() {
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        view.set_workspace("/fixture/project".to_owned());
+        view.set_live_children_status(&live_children_status());
+        view.set_live_shell_rows_scoped(
+            vec![crate::native_shell::ShellEntry::new(
+                "s1",
+                "cargo test",
+                "running",
+            )],
+            &[],
+            vec!["ses_current".to_owned()],
+            Some("ses_current".to_owned()),
+        );
+        assert_eq!(view.live_shell_count(), 1);
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(row.contains("1 shell"), "count present before error: {row:?}");
+
+        // Listing rejected: clear the session scope and per-row session ids
+        // alongside the rows so no stale count survives the next paint.
+        view.clear_live_shell_rows();
+        assert_eq!(view.live_shell_count(), 0, "count retracted on error");
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(!row.contains("shell"), "no stale shell label: {row:?}");
+        assert!(row.contains("2 subagents"), "unrelated facts remain: {row:?}");
+    }
+
+    /// CP-16: `clear_live_shell_rows` reports whether a retraction actually
+    /// changed the view, so the producer requests a repaint only for a real
+    /// change. An already-empty steady state must not repaint on every tick.
+    #[test]
+    fn cp16_clear_reports_whether_a_count_was_retracted() {
+        let mut view = NativeView::new(120, 32);
+        assert!(!view.clear_live_shell_rows(), "nothing installed yet");
+
+        view.set_live_shell_rows_scoped(
+            vec![crate::native_shell::ShellEntry::new("s1", "cargo", "running")],
+            &[],
+            vec!["ses_current".to_owned()],
+            Some("ses_current".to_owned()),
+        );
+        assert_eq!(view.live_shell_count(), 1);
+        assert!(view.clear_live_shell_rows(), "a real count was retracted");
+        assert_eq!(view.live_shell_count(), 0);
+        assert!(!view.clear_live_shell_rows(), "second clear is a no-op");
+    }
+
+    /// CP-16: a session switch must not keep the previous session's shell count
+    /// painted under the new route during the window before the next
+    /// `GET /api/shell` poll. The rebind hook retracts the stale listing at the
+    /// boundary, so the count drops on the very next frame, not up to a second
+    /// later.
+    #[test]
+    fn cp16_session_rebind_retracts_the_previous_sessions_count() {
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        view.set_workspace("/fixture/project".to_owned());
+        view.set_live_children_status(&live_children_status());
+        view.set_live_shell_rows_scoped(
+            vec![crate::native_shell::ShellEntry::new(
+                "s1",
+                "cargo test",
+                "running",
+            )],
+            &[],
+            vec!["ses_old".to_owned()],
+            Some("ses_old".to_owned()),
+        );
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(row.contains("1 shell"), "old session count: {row:?}");
+
+        // Switching session retracts the stale listing immediately.
+        assert!(view.bind_shell_session(Some("ses_new")));
+        assert_eq!(view.live_shell_count(), 0, "stale count gone at the boundary");
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(!row.contains("shell"), "no stale count under new route: {row:?}");
+        assert!(row.contains("2 subagents"), "unrelated facts remain: {row:?}");
+
+        // Rebinding the same session again is a no-op (no needless repaint).
+        assert!(!view.bind_shell_session(Some("ses_new")));
+        // The next poll reinstalls a listing scoped to the new session.
+        view.set_live_shell_rows_scoped(
+            vec![
+                crate::native_shell::ShellEntry::new("s2", "new a", "running"),
+                crate::native_shell::ShellEntry::new("s3", "new b", "running"),
+            ],
+            &[],
+            vec!["ses_new".to_owned(), "ses_new".to_owned()],
+            Some("ses_new".to_owned()),
+        );
+        assert_eq!(view.live_shell_count(), 2, "new session count follows the scope");
+        // Leaving to Home (no session) also retracts the scoped count.
+        assert!(view.bind_shell_session(None));
+        assert_eq!(view.live_shell_count(), 0, "no route, no scoped count");
+    }
+
+    /// CP-16: the per-row session-id vector is always kept exactly parallel to
+    /// the row list. A short producer vector must not be silently zipped away
+    /// (dropping tail rows and fabricating a lower count), and an over-long one
+    /// must not inflate it; missing ids are stored as explicit unattributed
+    /// ids that match no real session scope.
+    #[test]
+    fn cp16_scoped_rows_keep_exactly_one_id_per_row() {
+        let mut view = NativeView::new(120, 32);
+        let rows = || {
+            vec![
+                crate::native_shell::ShellEntry::new("s1", "a", "running"),
+                crate::native_shell::ShellEntry::new("s2", "b", "running"),
+                crate::native_shell::ShellEntry::new("s3", "c", "running"),
+            ]
+        };
+
+        // Fewer ids than rows: tail rows get an explicit empty id, not dropped.
+        view.set_live_shell_rows_scoped(
+            rows(),
+            &[],
+            vec!["ses_a".to_owned()],
+            Some("ses_a".to_owned()),
+        );
+        assert_eq!(view.live_shell_sessions.len(), 3, "one id per row");
+        assert_eq!(
+            view.live_shell_sessions,
+            vec!["ses_a".to_owned(), String::new(), String::new()],
+            "missing ids are explicit and unattributed"
+        );
+        assert_eq!(view.live_shell_count(), 1, "only the attributed row counts");
+
+        // More ids than rows: extras are truncated, cannot inflate the count.
+        view.set_live_shell_rows_scoped(
+            rows(),
+            &[],
+            vec!["ses_a".to_owned(); 5],
+            Some("ses_a".to_owned()),
+        );
+        assert_eq!(view.live_shell_sessions.len(), 3, "extras truncated");
+        assert_eq!(view.live_shell_count(), 3, "all rows attributed to the scope");
+
+        // A different scope with no attributed rows never fabricates a count.
+        view.set_live_shell_rows_scoped(
+            rows(),
+            &[],
+            vec!["ses_a".to_owned()],
+            Some("ses_other".to_owned()),
+        );
+        assert_eq!(view.live_shell_count(), 0, "unattributed rows count for nobody");
+    }
+
+    /// CP-15/CP-16: the editor file slot and the live counts share the same
+    /// `RailFacts`/footer row. Both ride one producer projection, paint once
+    /// each, and retract independently. The editor fact comes from the explicit
+    /// producer (`None` in this build); it is never derived from the draft.
+    #[test]
+    fn cp16_editor_file_and_live_counts_share_one_footer_row() {
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        view.set_workspace("/fixture/project".to_owned());
+        // Explicit no-selection producer paints no file label on its own.
+        view.set_editor_selection(None);
+        view.set_live_children_status(&live_children_status());
+        view.set_live_shell_rows_scoped(
+            vec![crate::native_shell::ShellEntry::new("s1", "cargo", "running")],
+            &[],
+            vec!["ses_current".to_owned()],
+            Some("ses_current".to_owned()),
+        );
+        view.set_editor_selection(Some((
+            "/fixture/project/src/app.tsx".to_owned(),
+            vec![EditorRange {
+                start_line: 4,
+                start_character: 0,
+                end_line: 4,
+                end_character: 6,
+            }],
+            EditorState::Attached,
+        )));
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(row.contains("2 subagents"), "children live: {row:?}");
+        assert!(row.contains("1 shell"), "shells live: {row:?}");
+        assert!(row.contains("app.tsx#4"), "editor fact live: {row:?}");
+        let all = frame.join("\n");
+        assert_eq!(all.matches("app.tsx#4").count(), 1, "editor paints once");
+        assert_eq!(all.matches("1 shell").count(), 1, "count paints once");
+
+        // Retracting the editor fact leaves the live counts intact.
+        view.set_editor_selection(None);
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(!row.contains("app.tsx"), "editor retracted: {row:?}");
+        assert!(row.contains("1 shell"), "count survives: {row:?}");
     }
 }
 
