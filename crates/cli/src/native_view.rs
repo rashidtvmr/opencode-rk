@@ -206,6 +206,34 @@ pub struct NativeView {
     /// CP-08: the last resolved prompt labels (`PromptDisplay`,
     /// `index.tsx:1537-1572`), advanced by `next_prompt_display`.
     composer_display: crate::native_prompt_pane::PromptDisplay,
+    /// CP-09: raw session-binding key for the metadata-reveal WeakSet
+    /// equivalent. This is the *un-canonicalized* binding id (unlike
+    /// `status.session_id()`, which rejects non-UUID ids), so switching to a
+    /// genuinely different session registers as a fresh WeakSet key and starts
+    /// a new 160 ms tween. `None` keys the Home composer.
+    metadata_reveal_key: Option<String>,
+    /// CP-09: live metadata-reveal tween for the mounted composer
+    /// (`component/prompt/index.tsx:1594-1608`). Advanced on the live render
+    /// clock by `advance_metadata_reveal`; its alpha drives both the border
+    /// rail color (`border_highlight`) and the in-box metadata text tint.
+    metadata_reveal: crate::native_prompt_pane::MetadataReveal,
+    /// CP-09: WeakSet equivalent for `revealedPromptMetadata`, keyed by the raw
+    /// session id above (`None` keys the Home composer). A remount of a session
+    /// whose reveal already completed jumps straight to full alpha, while a
+    /// genuinely new session starts a fresh 160 ms tween (`index.tsx:1594-1595,
+    /// 1606-1608`).
+    metadata_revealed_sessions: std::collections::HashSet<Option<String>>,
+    /// CP-09: session key that owns the current tween. `None` means the view has
+    /// never advanced a reveal; a change of key is the composer mount/remount
+    /// seam that reseeds the tween from the WeakSet above.
+    metadata_reveal_session: Option<Option<String>>,
+    /// CP-09: last computed reveal alpha for this frame (border + tint source).
+    metadata_reveal_alpha: f64,
+    /// CP-09: whether the metadata is currently visible (mounted composer).
+    metadata_reveal_visible: bool,
+    /// CP-09: live `muted()` border fact (`index.tsx:1588`): a non-prompt owner
+    /// mutes the rail to `border.base` instead of the agent/shell highlight.
+    composer_muted: bool,
     /// CP-42: streaming/retry chrome of the mounted prompt
     /// (`index.tsx:1674-1983`); driven by the live worker edges.
     prompt_surface: crate::native_composer::PromptSurface,
@@ -1023,6 +1051,105 @@ mod page_spacing_tests {
 }
 
 #[cfg(test)]
+mod cp09_composer_metadata_reveal_tests {
+    use super::*;
+
+    fn session_view() -> NativeView {
+        let mut view = NativeView::new(120, 30);
+        view.set_session_route(true);
+        view
+    }
+
+    /// CP-09: the live view owns the 160 ms tween. The first mounted frame
+    /// paints at alpha 0, the midpoint at 0.5, and it reaches 1 once; a hidden
+    /// composer drops back to 0, and re-showing jumps (no second tween).
+    #[test]
+    fn cp09_composer_reveal_tween_is_driven_by_the_render_clock() {
+        let mut view = session_view();
+        view.set_session_binding(Some("session-a".into()), None, Some(0));
+        view.advance_metadata_reveal(1_000, true, true, false);
+        assert_eq!(view.metadata_reveal_alpha(), 0.0, "mount starts transparent");
+        assert!(view.metadata_reveal_in_progress());
+
+        view.advance_metadata_reveal(1_080, true, true, false);
+        assert!((view.metadata_reveal_alpha() - 0.5).abs() < 1e-9);
+        view.advance_metadata_reveal(1_160, true, true, false);
+        assert!((view.metadata_reveal_alpha() - 1.0).abs() < f64::EPSILON);
+        assert!(!view.metadata_reveal_in_progress(), "done tween needs no tick");
+
+        view.advance_metadata_reveal(2_000, false, true, false);
+        assert_eq!(view.metadata_reveal_alpha(), 0.0, "hidden composer is transparent");
+        assert!(!view.metadata_reveal_in_progress());
+        view.advance_metadata_reveal(2_001, true, true, false);
+        assert!(
+            (view.metadata_reveal_alpha() - 1.0).abs() < f64::EPSILON,
+            "re-show jumps to the target, no replay"
+        );
+    }
+
+    /// CP-09: the reveal is keyed to the session (the WeakSet equivalent).
+    /// A genuinely new session starts its own fresh tween, while remounting a
+    /// session whose reveal already completed jumps straight to full alpha.
+    /// This guards the exact defect where the canonicalized `session_id()`
+    /// collapsed every session to `None`, making every remount jump and no new
+    /// session ever animate.
+    #[test]
+    fn cp09_a_new_session_tweens_but_a_revealed_session_remount_jumps() {
+        let mut view = session_view();
+        view.set_session_binding(Some("session-a".into()), None, Some(0));
+        view.advance_metadata_reveal(1_000, true, true, false);
+        assert_eq!(
+            view.metadata_reveal_alpha(),
+            0.0,
+            "first-ever mount starts a fresh tween"
+        );
+        view.advance_metadata_reveal(1_160, true, true, false);
+        assert!((view.metadata_reveal_alpha() - 1.0).abs() < f64::EPSILON);
+
+        // A genuinely new session is a WeakSet miss: it gets a fresh tween,
+        // not an instant jump. This is the observable mount animation.
+        view.set_session_binding(Some("session-b".into()), None, Some(0));
+        view.advance_metadata_reveal(2_000, true, true, false);
+        assert_eq!(
+            view.metadata_reveal_alpha(),
+            0.0,
+            "a brand-new session starts a fresh tween"
+        );
+        view.advance_metadata_reveal(2_080, true, true, false);
+        assert!((view.metadata_reveal_alpha() - 0.5).abs() < 1e-9);
+        view.advance_metadata_reveal(2_160, true, true, false);
+        assert!((view.metadata_reveal_alpha() - 1.0).abs() < f64::EPSILON);
+
+        // Returning to the already-revealed session-a is a WeakSet hit: the
+        // remount jumps to full alpha instead of replaying the fade.
+        view.set_session_binding(Some("session-a".into()), None, Some(0));
+        view.advance_metadata_reveal(3_000, true, true, false);
+        assert!(
+            (view.metadata_reveal_alpha() - 1.0).abs() < f64::EPSILON,
+            "remount of a revealed session must not replay the fade"
+        );
+
+        // Reduced motion also jumps regardless of the WeakSet.
+        let mut reduced = session_view();
+        reduced.advance_metadata_reveal(0, true, false, true);
+        assert!((reduced.metadata_reveal_alpha() - 1.0).abs() < f64::EPSILON);
+    }
+
+    /// CP-09: the live muted and shell facts are carried onto the reveal state
+    /// so the painter can pick border.base / action color / agent color.
+    #[test]
+    fn cp09_composer_reveal_carries_muted_and_shell_border_facts() {
+        let mut view = session_view();
+        view.set_prompt_mode(true);
+        view.advance_metadata_reveal(10, true, true, true);
+        assert!(view.prompt_is_shell(), "shell fact reaches the reveal state");
+        assert!(view.composer_is_muted(), "muted fact reaches the reveal state");
+        view.advance_metadata_reveal(11, true, true, false);
+        assert!(!view.composer_is_muted(), "muted fact tracks the live owner");
+    }
+}
+
+#[cfg(test)]
 mod native_home_feedback_tests {
     use super::*;
     #[test]
@@ -1398,6 +1525,13 @@ impl NativeView {
             composer_effort: None,
             composer_loading: false,
             composer_display: crate::native_prompt_pane::PromptDisplay::default(),
+            metadata_reveal_key: None,
+            metadata_reveal: crate::native_prompt_pane::MetadataReveal::new(false),
+            metadata_revealed_sessions: std::collections::HashSet::new(),
+            metadata_reveal_session: None,
+            metadata_reveal_alpha: 0.0,
+            metadata_reveal_visible: false,
+            composer_muted: false,
             prompt_surface: crate::native_composer::PromptSurface::new(),
             live_subagents: 0,
             rail_editor: None,
@@ -1753,6 +1887,67 @@ impl NativeView {
 
     pub fn set_prompt_mode(&mut self, shell: bool) {
         self.shell_mode = shell;
+    }
+
+    /// CP-09: advance the composer metadata reveal against the live render
+    /// clock. `visible` is the mounted-composer fact, `animations_enabled` is
+    /// `config.animations`, and `muted` is the live prompt-focus fact (a
+    /// non-prompt owner mutes the rail to `border.base`).
+    ///
+    /// The composer's reveal is keyed to the raw session binding: when it
+    /// changes (the mount/remount seam) the tween is reseeded from the
+    /// `revealedPromptMetadata` WeakSet equivalent. A session that already
+    /// completed its reveal jumps to full alpha with no replay; a brand-new
+    /// session starts a fresh smoothstep tween. Completion is recorded against
+    /// the session that actually owns the tween so returning to it later is a
+    /// WeakSet hit.
+    pub fn advance_metadata_reveal(
+        &mut self,
+        now_ms: u64,
+        visible: bool,
+        animations_enabled: bool,
+        muted: bool,
+    ) {
+        let session = self.metadata_reveal_key.clone();
+        if self.metadata_reveal_session.as_ref() != Some(&session) {
+            let already_revealed = self.metadata_revealed_sessions.contains(&session);
+            self.metadata_reveal =
+                crate::native_prompt_pane::MetadataReveal::new(already_revealed);
+            self.metadata_reveal_session = Some(session.clone());
+        }
+        let alpha = self.metadata_reveal.alpha(now_ms, visible, animations_enabled);
+        if alpha >= 1.0 {
+            self.metadata_revealed_sessions.insert(session);
+        }
+        self.metadata_reveal_alpha = alpha;
+        self.metadata_reveal_visible = visible;
+        self.composer_muted = muted;
+    }
+
+    /// CP-09: true while the reveal tween still needs frames to reach full
+    /// alpha, so the live loop keeps repainting on its shared animation tick.
+    #[must_use]
+    pub fn metadata_reveal_in_progress(&self) -> bool {
+        self.metadata_reveal_visible && self.metadata_reveal_alpha < 1.0
+    }
+
+    /// CP-09: last computed reveal alpha (border + metadata tint source).
+    #[must_use]
+    pub fn metadata_reveal_alpha(&self) -> f64 {
+        self.metadata_reveal_alpha
+    }
+
+    /// CP-09: live `muted()` border fact fed by `advance_metadata_reveal`.
+    #[must_use]
+    pub fn composer_is_muted(&self) -> bool {
+        self.composer_muted
+    }
+
+    /// CP-09: live shell prompt fact (`index.tsx:1589`), owned by
+    /// `set_prompt_mode` and consumed by the reveal color composition.
+    #[must_use]
+    pub fn prompt_is_shell(&self) -> bool {
+        self.shell_mode
     }
 
     pub fn set_placeholder_index(&mut self, index: usize) {
@@ -3502,6 +3697,9 @@ impl NativeView {
     }
 
     pub fn set_session(&mut self, session: Option<String>) {
+        // CP-09: key the reveal WeakSet off the raw binding, not the
+        // canonicalized status id (which collapses short/legacy ids to None).
+        self.metadata_reveal_key = session.clone();
         self.status.set_session(session);
     }
 
@@ -3526,6 +3724,12 @@ impl NativeView {
         title: Option<String>,
         message_count: Option<usize>,
     ) {
+        // CP-09: capture the raw binding id so the reveal tween can tell a
+        // genuinely new session (fresh tween) from a remount of one that was
+        // already revealed (jump to full alpha). `status.session_id()` cannot
+        // serve as this key because it canonicalizes to a UUID and drops
+        // non-UUID ids.
+        self.metadata_reveal_key = session.clone();
         if self.status.session_id() != session.as_deref() {
             self.status.clear_usage();
             self.status.clear_mcp_inclusion();

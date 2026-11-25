@@ -2544,6 +2544,13 @@ struct PaintCtx {
     rail_prompt: bool,
     composer: Option<(u16, u16, u16, u16)>,
     composer_agent_color: Option<[u8; 4]>,
+    /// CP-09: live metadata-reveal alpha driven by the render clock
+    /// (`NativeView::advance_metadata_reveal`); 0 at mount, 1 once revealed.
+    metadata_reveal_alpha: f64,
+    /// CP-09: live `muted()` border fact (a non-prompt owner mutes the rail).
+    metadata_reveal_muted: bool,
+    /// CP-09: live shell prompt fact (`index.tsx:1589`).
+    metadata_reveal_shell: bool,
     completion: Option<crate::native_completion::Panel>,
     /// THEME-05: per-select-row upstream `ActionState` maps
     /// (`theme/src/tui/schema.ts:10`, `resolve.ts:168` statefulColor), threaded
@@ -3088,6 +3095,9 @@ mod surface_paint_regressions {
             rail_prompt: view.session_prompt_rail("draft"),
             composer: Some(composer),
             composer_agent_color: None,
+            metadata_reveal_alpha: 0.0,
+            metadata_reveal_muted: false,
+            metadata_reveal_shell: false,
             completion: None,
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
@@ -3157,6 +3167,9 @@ mod surface_paint_regressions {
             rail_prompt: view.session_prompt_rail("draft"),
             composer: None,
             composer_agent_color: None,
+            metadata_reveal_alpha: 0.0,
+            metadata_reveal_muted: false,
+            metadata_reveal_shell: false,
             completion: None,
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
@@ -3255,6 +3268,9 @@ mod surface_paint_regressions {
             rail_prompt: view.session_prompt_rail("draft"),
             composer: None,
             composer_agent_color: None,
+            metadata_reveal_alpha: 0.0,
+            metadata_reveal_muted: false,
+            metadata_reveal_shell: false,
             completion: None,
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
@@ -3332,6 +3348,9 @@ mod surface_paint_regressions {
             rail_prompt: view.session_prompt_rail(""),
             composer: None,
             composer_agent_color: None,
+            metadata_reveal_alpha: 0.0,
+            metadata_reveal_muted: false,
+            metadata_reveal_shell: false,
             completion: None,
             action_states: Vec::new(),
             context_usage_styles: view.context_usage_styles().to_vec(),
@@ -3846,7 +3865,7 @@ fn home_composer_border_cell_style(
     accent: Rgba,
     root: Rgba,
     palette: crate::native_theme_runtime::Palette,
-    agent_color: Option<[u8; 4]>,
+    revealed_border_color: Option<[u8; 4]>,
 ) -> Option<(Rgba, Rgba)> {
     use crate::native_theme_runtime::Slot;
     if appearance.home_composer_outline() {
@@ -3856,11 +3875,72 @@ fn home_composer_border_cell_style(
         return Some((accent, root));
     }
     if matches!(glyph, "┃" | "╹") {
-        let border = agent_color.map_or_else(|| paint_color(palette, Slot::Border), |[r, g, b, a]| Rgba::new(r, g, b, a));
+        // CP-09: the live path supplies the reveal-tinted rail color
+        // (`border_highlight`); `None` keeps the static `border.base` role for
+        // legacy/test fallthrough before any reveal has been advanced.
+        let border = revealed_border_color.map_or_else(|| paint_color(palette, Slot::Border), |[r, g, b, a]| Rgba::new(r, g, b, a));
         Some((border, root))
     } else {
         None
     }
+}
+
+/// CP-09: resolve the reveal-driven composer colors
+/// (`component/prompt/index.tsx:1588-1608`). `prompt_highlight` picks the
+/// pre-tint highlight — muted → `border.base`, shell → the resolved action
+/// color, else the agent color — then the reveal alpha drives both the border
+/// `highlight` on the rail and the matching tint on the metadata foreground.
+/// Returns `(rail_color, metadata_color)`.
+#[cfg(feature = "native")]
+fn cp09_reveal_colors(
+    border_base: [u8; 4],
+    shell_color: [u8; 4],
+    muted_base: [u8; 4],
+    agent_color: Option<[u8; 4]>,
+    alpha: f64,
+    muted: bool,
+    shell: bool,
+) -> ([u8; 4], [u8; 4]) {
+    use crate::native_prompt_pane::{border_highlight, prompt_highlight, tint};
+    let highlight = prompt_highlight(muted, shell, agent_color, shell_color, border_base);
+    (
+        border_highlight(border_base, highlight, alpha),
+        tint(muted_base, highlight, alpha),
+    )
+}
+
+/// CP-09: whether the composer rail is muted on a painted frame. Upstream
+/// (`component/prompt/index.tsx:1588`) mutes the rail when the prompt does not
+/// own focus. These four overlay facts are exactly the interception predicate
+/// the input arm uses to sync focus (`index.tsx:752-770`). The caller only
+/// applies them on a session route: a mounted, unobstructed Home composer owns
+/// its rail so the reveal is actually visible.
+#[cfg(feature = "native")]
+fn cp09_prompt_is_muted(
+    dialogs_intercept_input: bool,
+    help_open: bool,
+    setup_dialog_open: bool,
+    page_open: bool,
+) -> bool {
+    dialogs_intercept_input || help_open || setup_dialog_open || page_open
+}
+
+/// CP-09: the reveal metadata tint belongs only to the in-box composer
+/// metadata row. `ChatRowClass::Metadata` also tags compaction, tool/agent,
+/// dock and image-strip rows; tinting all of them regresses the transcript at
+/// full reveal. A row qualifies only when it is geometrically inside the
+/// composer box *and* carries the metadata class.
+#[cfg(feature = "native")]
+fn cp09_row_uses_reveal_metadata(
+    class: Option<&crate::native_view_chat::ChatRowClass>,
+    composer: Option<(u16, u16, u16, u16)>,
+    y: u32,
+) -> bool {
+    let composer_row = composer.is_some_and(|(_, top, _, height)| {
+        y >= u32::from(top)
+            && y < u32::from(top).saturating_add(u32::from(height))
+    });
+    composer_row && class == Some(&crate::native_view_chat::ChatRowClass::Metadata)
 }
 
 /// Resolved diff-token paint (`theme.semantic.diff`) for the transcript row
@@ -4135,6 +4215,9 @@ mod dialog19_chrome_paint_tests {
                 rail_prompt: view.session_prompt_rail("draft"),
                 composer: None,
                 composer_agent_color: None,
+                metadata_reveal_alpha: 0.0,
+                metadata_reveal_muted: false,
+                metadata_reveal_shell: false,
                 completion: None,
             action_states: Vec::new(),
                 context_usage_styles: Vec::new(),
@@ -4342,6 +4425,9 @@ mod chat_surface_inset_tests {
                 rail_prompt: view.session_prompt_rail(""),
                 composer: None,
                 composer_agent_color: None,
+                metadata_reveal_alpha: 0.0,
+                metadata_reveal_muted: false,
+                metadata_reveal_shell: false,
                 completion: None,
                 action_states: Vec::new(),
                 context_usage_styles: Vec::new(),
@@ -6737,6 +6823,23 @@ fn native_paint(
     let error = paint_color(ctx.palette, Slot::Error);
     let warning = paint_color(ctx.palette, Slot::Warning);
     let accent = paint_color(ctx.palette, Slot::Primary);
+    // CP-09: animate the composer rail and the in-box metadata text against
+    // the reveal clock carried on `ctx` (`index.tsx:1588-1608`). `border.base`
+    // is the rail tint base, the resolved action color (Slot::Primary) stands
+    // in for `text.action.primary.selected`, and muted text is the metadata
+    // base.
+    let cp09_border = paint_color(ctx.palette, Slot::Border);
+    let (cp09_rail, cp09_metadata) = cp09_reveal_colors(
+        [cp09_border.r, cp09_border.g, cp09_border.b, cp09_border.a],
+        [accent.r, accent.g, accent.b, accent.a],
+        [muted.r, muted.g, muted.b, muted.a],
+        ctx.composer_agent_color,
+        ctx.metadata_reveal_alpha,
+        ctx.metadata_reveal_muted,
+        ctx.metadata_reveal_shell,
+    );
+    let cp09_rail = Rgba::new(cp09_rail[0], cp09_rail[1], cp09_rail[2], cp09_rail[3]);
+    let cp09_metadata = Rgba::new(cp09_metadata[0], cp09_metadata[1], cp09_metadata[2], cp09_metadata[3]);
     fn dim(color: Rgba, alpha: u8) -> Rgba {
         let [r, g, b, a] =
             crate::native_theme_runtime::dim([color.r, color.g, color.b, color.a], alpha);
@@ -6835,10 +6938,21 @@ fn native_paint(
             ctx.modal.content_x,
             ctx.modal.content_width,
         );
-        let normal_fg = match ctx.chat_row_classes.get(row) {
-            Some(class) => chat_row_foreground(class, text_color, muted, error, warning, ctx.diff.as_ref()),
-            None if ctx.home => home_row_fg(lines, row, ctx.palette),
-            None => text_color,
+        // CP-09: only the in-box composer metadata row follows the reveal
+        // tint. `ChatRowClass::Metadata` also marks unrelated transcript rows
+        // (compaction/tool/dock/image-strip); the geometric composer gate and
+        // the session-route gate keep the tint from bleeding across the whole
+        // transcript or over the Home composer at full reveal.
+        let normal_fg = if !ctx.home
+            && cp09_row_uses_reveal_metadata(ctx.chat_row_classes.get(row), ctx.composer, y)
+        {
+            cp09_metadata
+        } else {
+            match ctx.chat_row_classes.get(row) {
+                Some(class) => chat_row_foreground(class, text_color, muted, error, warning, ctx.diff.as_ref()),
+                None if ctx.home => home_row_fg(lines, row, ctx.palette),
+                None => text_color,
+            }
         };
         let mut spans: Vec<(u32, String, Rgba, Rgba, u32)> = Vec::with_capacity(8);
         // A styled run may only merge *adjacent display cells*. Modal masks
@@ -6965,7 +7079,10 @@ fn native_paint(
                                     accent,
                                     background,
                                     ctx.palette,
-                                    ctx.composer_agent_color,
+                                    // CP-09: paint the reveal-tinted rail at
+                                    // this frame's live alpha, not the static
+                                    // agent color (`index.tsx:1608`).
+                                    Some([cp09_rail.r, cp09_rail.g, cp09_rail.b, cp09_rail.a]),
                                 ))
                                 .flatten();
                             if let Some((rail_fg, rail_bg)) = rail_style {
@@ -8202,6 +8319,156 @@ mod cp09_agent_color_tests {
         assert_eq!(composer_agent_color(&facts, None, Some(&semantic), false), None);
         // No semantic palette: nothing to index.
         assert_eq!(composer_agent_color(&facts, Some("build"), None, false), None);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod cp09_composer_reveal_paint_tests {
+    use super::{
+        cp09_prompt_is_muted, cp09_reveal_colors, cp09_row_uses_reveal_metadata,
+        home_composer_border_cell_style, paint_color,
+    };
+    use crate::native_theme_runtime::Palette;
+    use opencode_rk_opentui_bridge::Rgba;
+
+    const BORDER: [u8; 4] = [0x48, 0x48, 0x48, 0xff];
+    const SHELL: [u8; 4] = [0xfa, 0xb2, 0x83, 0xff];
+    const AGENT: [u8; 4] = [0x5c, 0x9c, 0xf5, 0xff];
+    const MUTED: [u8; 4] = [0x80, 0x80, 0x80, 0xff];
+
+    /// RED before: the live rail painted a static `Slot::Border`; the reveal
+    /// model had no paint consumer. GREEN after: alpha 0 keeps the base states
+    /// (`border.base` rail + muted metadata) at mount.
+    #[test]
+    fn cp09_reveal_alpha_zero_paints_base_states() {
+        let (rail, meta) = cp09_reveal_colors(BORDER, SHELL, MUTED, Some(AGENT), 0.0, false, false);
+        assert_eq!(rail, BORDER, "mount starts at border.base");
+        assert_eq!(meta, MUTED, "metadata starts muted");
+    }
+
+    /// Full alpha resolves the `prompt_highlight` precedence — muted beats
+    /// shell beats agent — on both the rail and the metadata foreground.
+    #[test]
+    fn cp09_reveal_alpha_one_paints_agent_shell_muted_highlights() {
+        let (rail, meta) = cp09_reveal_colors(BORDER, SHELL, MUTED, Some(AGENT), 1.0, false, false);
+        assert_eq!(rail, AGENT, "agent highlight at full reveal");
+        assert_eq!(meta, AGENT);
+
+        let (shell_rail, _) = cp09_reveal_colors(BORDER, SHELL, MUTED, Some(AGENT), 1.0, false, true);
+        assert_eq!(shell_rail, SHELL, "shell beats the agent color");
+
+        let (muted_rail, muted_meta) =
+            cp09_reveal_colors(BORDER, SHELL, MUTED, Some(AGENT), 1.0, true, true);
+        assert_eq!(muted_rail, BORDER, "muted beats shell and agent");
+        assert_eq!(muted_meta, BORDER);
+    }
+
+    /// Mid-alpha interpolates both channels off their bases toward the agent
+    /// highlight and stays opaque (`tint` returns RGBA with alpha 255).
+    #[test]
+    fn cp09_reveal_midpoint_interpolates_toward_highlight() {
+        let (rail, meta) = cp09_reveal_colors(BORDER, SHELL, MUTED, Some(AGENT), 0.5, false, false);
+        assert_ne!(rail, BORDER);
+        assert_ne!(rail, AGENT);
+        assert_ne!(meta, MUTED);
+        assert_eq!(rail[3], 255);
+        assert_eq!(meta[3], 255);
+    }
+
+    /// The live border rail actually uses the reveal-tinted color when the
+    /// paint path supplies it; `None` keeps the legacy static Border role.
+    #[test]
+    fn cp09_border_rail_uses_the_revealed_color_when_supplied() {
+        let appearance = crate::native_box_style::BoxAppearance::default();
+        let style = appearance.effective(crate::native_box_style::BoxId::ChatComposer);
+        assert!(style.has_border(), "default composer style is bordered");
+        let palette = Palette::opencode_dark();
+        let root = paint_color(palette, crate::native_theme_runtime::Slot::Background);
+        let (fg, bg) = home_composer_border_cell_style(
+            &appearance, style, "┃", Rgba::rgb(1, 2, 3), root, palette, Some(AGENT),
+        )
+        .expect("bordered rail glyph keeps its explicit style");
+        assert_eq!(
+            fg,
+            Rgba::new(AGENT[0], AGENT[1], AGENT[2], AGENT[3]),
+            "the reveal-tinted color is painted on the rail"
+        );
+        assert_eq!(bg, root);
+
+        // `None` (no reveal advanced yet) keeps the static border.base role.
+        let (static_fg, _) = home_composer_border_cell_style(
+            &appearance, style, "┃", Rgba::rgb(1, 2, 3), root, palette, None,
+        )
+        .expect("bordered rail glyph keeps its explicit style");
+        assert_eq!(static_fg, paint_color(palette, crate::native_theme_runtime::Slot::Border));
+
+        // An explicit framed outline still owns its own rail glyphs.
+        let framed = crate::native_box_style::BoxAppearance {
+            preset: crate::native_box_style::RadiusPreset::Rounded,
+            ..Default::default()
+        };
+        let framed_style = framed.effective(crate::native_box_style::BoxId::ChatComposer);
+        assert!(
+            home_composer_border_cell_style(
+                &framed, framed_style, "┃", Rgba::rgb(1, 2, 3), root, palette, Some(AGENT),
+            )
+            .is_none(),
+            "framed outline rails are unchanged by the reveal"
+        );
+    }
+
+    /// CP-09 (mount focus): a mounted, unobstructed prompt owns focus even
+    /// while the input-synced `PromptFocus` snapshot is still `Nowhere`; a
+    /// modal/help/setup/page overlay mutes the rail to `border.base`.
+    #[test]
+    fn cp09_prompt_mute_facts_drive_the_border_state() {
+        assert!(!cp09_prompt_is_muted(false, false, false, false), "mount owns the rail");
+        assert!(cp09_prompt_is_muted(false, true, false, false), "help mutes");
+        assert!(cp09_prompt_is_muted(true, false, false, false), "a dialog mutes");
+        assert!(cp09_prompt_is_muted(false, false, true, false), "setup mutes");
+        assert!(cp09_prompt_is_muted(false, false, false, true), "a page mutes");
+
+        // The muted rail and metadata stay at border.base even at full alpha.
+        let (rail, meta) = cp09_reveal_colors(BORDER, SHELL, MUTED, Some(AGENT), 1.0, true, false);
+        assert_eq!(rail, BORDER);
+        assert_eq!(meta, BORDER);
+    }
+
+    /// CP-09 (live wiring, scoping): the reveal tint touches only the in-box
+    /// composer metadata row. A transcript `ChatRowClass::Metadata` row keeps
+    /// its normal foreground even at full reveal, so the whole transcript is
+    /// not tinted (the over-broad-tint regression).
+    #[test]
+    fn cp09_metadata_tint_is_scoped_to_the_composer_row() {
+        use crate::native_view_chat::ChatRowClass;
+        // `composer` is (x, top, width, height): rows top..top+height.
+        let composer = Some((10u16, 20u16, 100u16, 10u16));
+
+        assert!(cp09_row_uses_reveal_metadata(
+            Some(&ChatRowClass::Metadata), composer, 20,
+        ));
+        assert!(cp09_row_uses_reveal_metadata(
+            Some(&ChatRowClass::Metadata), composer, 29,
+        ));
+
+        // The same class outside the composer box (a transcript row) keeps its
+        // normal foreground — this is the over-broad-tint regression guard.
+        assert!(!cp09_row_uses_reveal_metadata(
+            Some(&ChatRowClass::Metadata), composer, 19,
+        ));
+        assert!(!cp09_row_uses_reveal_metadata(
+            Some(&ChatRowClass::Metadata), composer, 30,
+        ));
+
+        assert!(!cp09_row_uses_reveal_metadata(
+            Some(&ChatRowClass::Thinking), composer, 25,
+        ));
+        assert!(!cp09_row_uses_reveal_metadata(
+            None, composer, 25,
+        ));
+        assert!(!cp09_row_uses_reveal_metadata(
+            Some(&ChatRowClass::Metadata), None, 25,
+        ));
     }
 }
 
@@ -12781,7 +13048,10 @@ fn native_loop(
         let tab_spinner_animation = animations && crate::native_tabs::any_running(&navigation);
         let busy_animation = worker.is_some() || model_load.is_some() || title_animation
             || toast.current().is_some()
-            || tab_spinner_animation;
+            || tab_spinner_animation
+            // CP-09: keep the shared 80 ms tick alive while the composer
+            // metadata reveal is still tweening toward full alpha.
+            || view.metadata_reveal_in_progress();
         let next_tick = u128::from(animation_start.now_ms()) / 80;
         if busy_animation && next_tick != animation_tick {
             animation_tick = next_tick;
@@ -13775,6 +14045,28 @@ fn native_loop(
             // the pointer is stationary (`routes/session/index.tsx:2390`).
             hovered_row = last_pointer
                 .and_then(|(px, py)| user_card_row_under_pointer(&view, px, py));
+            // CP-09: advance the composer metadata reveal on the SAME render
+            // clock this frame uses. The view owns the 160 ms tween and the
+            // per-session WeakSet remount flag (set on session-binding
+            // transitions); `visible` is the live composer presence (the help
+            // overlay hides it), `animations` is `config.animations`, and
+            // `muted` is the live prompt-focus owner. The overlay facts are
+            // applied only on a session route: a mounted, unobstructed Home
+            // composer owns its rail so the reveal stays visible there, and
+            // the recorded static Home fixtures keep their exact cell colors.
+            let metadata_visible = !help_open && view.composer_region(draft_echo).is_some();
+            let metadata_muted = !home && cp09_prompt_is_muted(
+                view.dialogs.intercepts_input(),
+                help_open,
+                !matches!(dialog, native_setup::Dialog::None),
+                !matches!(view.page(), crate::native_view_pages::Page::Chat),
+            );
+            view.advance_metadata_reveal(
+                animation_start.now_ms() as u64,
+                metadata_visible,
+                animations,
+                metadata_muted,
+            );
             // DIALOG-20 crash half: the frame paint is the one loop region
             // where a panic would otherwise unwind out of `native_loop` and
             // abort bare (the renderer Drop restores the terminal, but no
@@ -13823,6 +14115,9 @@ fn native_loop(
                         theme.semantic.as_ref(),
                         new_designs,
                     ),
+                    metadata_reveal_alpha: view.metadata_reveal_alpha(),
+                    metadata_reveal_muted: view.composer_is_muted(),
+                    metadata_reveal_shell: view.prompt_is_shell(),
                     completion: completion_panel,
                     action_states: completion_action_states,
                     ui_regions: if help_open { help_regions.clone() } else { view.ui_regions() },
