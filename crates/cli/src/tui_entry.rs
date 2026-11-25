@@ -5321,6 +5321,28 @@ fn permission_modal_key(
         return (false, false);
     }
     match event {
+        // FORM-002: `ctrl+f` toggles the tested fullscreen state of the live
+        // `PermissionPrompt` (`permission.tsx:454-464`, binding
+        // `config/keybind.ts:281`). Only the live upstream prompt owns this key:
+        // legacy and generic permission dialogs keep their reviewed flat,
+        // non-fullscreen chrome, so their ctrl-f passes through untouched.
+        native_input_decoder::InputEvent::Byte(6) => {
+            if view.dialogs.live_permission_prompt() {
+                (true, view.dialogs.permission_toggle_fullscreen())
+            } else {
+                (false, false)
+            }
+        }
+        // FORM-002: Escape minimizes fullscreen first and only the next Escape
+        // reaches the broker reject path (`permission.tsx:432-438,493-495`).
+        // A bare ESC decodes to `InputEvent::Escape`; the non-minimizing case
+        // falls through to the shared reject dispatch in the modal byte block.
+        native_input_decoder::InputEvent::Escape => {
+            match view.dialogs.permission_escape() {
+                crate::native_view_dialogs::PermissionEscape::Minimized => (true, true),
+                _ => (false, false),
+            }
+        }
         native_input_decoder::InputEvent::ArrowLeft
         | native_input_decoder::InputEvent::Byte(b'h') => {
             (true, view.dialogs.permission_cycle(false))
@@ -15283,6 +15305,15 @@ fn native_loop(
         if view.dialogs.intercepts_input()
             && matches!(event, native_input_decoder::InputEvent::Escape
                 | native_input_decoder::InputEvent::Byte(3))
+            // FORM-002: a live permission prompt's Escape is owned by
+            // `permission_modal_key` (minimize when fullscreen). The
+            // non-minimizing case must reach the broker reject dispatch in the
+            // modal byte block below, never close the card locally. Legacy and
+            // generic permission dialogs keep the generic Escape/deny route.
+            && !(matches!(event, native_input_decoder::InputEvent::Escape)
+                && view.dialogs.open_kind()
+                    == Some(crate::native_view_dialogs::DialogKind::Permission)
+                && view.dialogs.live_permission_prompt())
         {
             let has_selection = selection.has_selection();
             let editor_has_text = view.dialogs.prompt_value().is_some_and(|text| !text.is_empty());
@@ -23202,6 +23233,133 @@ mod permission_modal_key_tests {
             assert!(!handled, "{event:?} is not the permission prompt's key");
             assert!(!paint);
         }
+    }
+
+    /// FORM-002: the exact live key dispatch routes `ctrl+f` to fullscreen and
+    /// Escape to minimize-before-reject on the tested `PermissionPrompt` model.
+    #[test]
+    fn f002_permission_live_ctrl_f_and_escape_minimize_before_reject() {
+        let mut view = open_permission();
+        assert!(!view.dialogs.permission_fullscreen());
+
+        // ctrl+f toggles fullscreen and repaints.
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Byte(6));
+        assert!(handled, "ctrl-f is owned by the live permission prompt");
+        assert!(paint, "fullscreen toggle repaints");
+        assert!(view.dialogs.permission_fullscreen(), "ctrl-f expanded the prompt");
+
+        // Escape minimizes first: owned, repainted, no decision issued.
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
+        assert!(handled, "Escape is owned while fullscreen");
+        assert!(paint, "minimizing repaints");
+        assert!(!view.dialogs.permission_fullscreen(), "Escape minimized first");
+        assert!(view.dialogs.is_open(), "minimizing keeps the prompt open");
+        assert!(!view.dialogs.pending(), "minimizing issues no decision");
+
+        // A second Escape falls through to the broker reject dispatch.
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
+        assert!(!handled, "minimized Escape reaches the reject dispatch");
+        assert!(!paint);
+    }
+
+    /// FORM-002: the fullscreen geometry is applied at the seam the production
+    /// painter actually consumes. `native_view.rs::render_content` derives the
+    /// modal box from `NativeView::modal_presentation()`, which reads
+    /// `DialogView::dialog_size()`; rewriting only the inert `DialogFrame.panel`
+    /// field would never widen the real box. This test drives the real rendered
+    /// frame and the live geometry so an inert-only implementation fails it.
+    #[test]
+    fn f002_permission_live_ctrl_f_paints_fullscreen_geometry_in_real_frame() {
+        use crate::native_modal_layer::DialogSize;
+
+        let mut view = open_permission();
+
+        // Minimized live prompt keeps the reviewed centered Medium box.
+        assert!(!view.dialogs.permission_fullscreen());
+        assert_eq!(view.dialogs.dialog_size(), DialogSize::Medium);
+        let normal = view.modal_presentation();
+        assert_eq!(normal.width, 60);
+        assert_eq!(normal.x, 30);
+        let normal_frame = view.render("", &[], false, &[]);
+        assert!(
+            normal_frame.iter().any(|row| row.contains("ctrl+f fullscreen")),
+            "normal footer painted\n{}",
+            normal_frame.join("\n")
+        );
+
+        // ctrl-f expands the tested model; the live prompt reports XLarge so the
+        // production box spans the tested full-viewport width/left inset.
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Byte(6));
+        assert!(handled, "ctrl-f owned by the live prompt");
+        assert!(paint, "ctrl-f repaints");
+        assert!(view.dialogs.permission_fullscreen());
+        assert_eq!(view.dialogs.dialog_size(), DialogSize::XLarge);
+
+        let expanded = view.modal_presentation();
+        assert_eq!(expanded.width, 116, "fullscreen modal uses the tested width");
+        assert_eq!(expanded.x, 2, "fullscreen modal uses the tested left inset");
+        assert_eq!(expanded.content_x, 4, "content starts at the tested inset");
+        assert_ne!(expanded.x, normal.x, "fullscreen box is wider than the centered box");
+
+        // Assert at the real rendered frame, not the inert wrapper panel: the
+        // footer word flips and its text is painted from the fullscreen origin.
+        let frame = view.render("", &[], false, &[]);
+        let joined = frame.join("\n");
+        assert!(joined.contains("ctrl+f minimize"), "\n{joined}");
+        assert!(!joined.contains("ctrl+f fullscreen"), "\n{joined}");
+        let footer_row = frame
+            .iter()
+            .position(|row| row.contains("ctrl+f minimize"))
+            .expect("minimize footer painted");
+        let footer_col = frame[footer_row]
+            .find("ctrl+f minimize")
+            .expect("minimize footer column");
+        assert_eq!(
+            footer_col,
+            usize::from(expanded.content_x),
+            "footer painted at the fullscreen content origin\n{joined}"
+        );
+
+        // Escape minimizes first: geometry and footer return to normal, no
+        // decision issued.
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
+        assert!(handled, "Escape owned while fullscreen");
+        assert!(paint, "minimizing repaints");
+        assert!(!view.dialogs.permission_fullscreen());
+        assert_eq!(view.dialogs.dialog_size(), DialogSize::Medium);
+        assert_eq!(view.modal_presentation().width, 60);
+        assert!(view.dialogs.is_open());
+        assert!(!view.dialogs.pending());
+    }
+
+    /// FORM-002: a legacy/generic permission dialog does not own ctrl-f or
+    /// Escape. It keeps its reviewed flat chrome and the shared deny route,
+    /// so an invisible fullscreen flag can never swallow those keys.
+    #[test]
+    fn f002_non_live_permission_passes_ctrl_f_and_escape_through() {
+        let mut view = crate::native_view::NativeView::new(120, 30);
+        view.dialogs
+            .open_request(crate::native_view_dialogs::DialogRequest {
+                id: "req".into(),
+                session_id: "ses".into(),
+                kind: DialogKind::Permission,
+                title: "bash".into(),
+                choices: vec!["Allow once".into(), "Reject".into()],
+                message: None,
+                disabled: Vec::new(),
+                error: None,
+                description: None,
+            })
+            .expect("generic permission dialog opens");
+        assert!(!view.dialogs.live_permission_prompt());
+        for event in [InputEvent::Byte(6), InputEvent::Escape] {
+            let (handled, paint) = permission_modal_key(&mut view, &event);
+            assert!(!handled, "{event:?} passes through on a non-live prompt");
+            assert!(!paint, "{event:?} cannot repaint a non-live prompt");
+        }
+        assert!(!view.dialogs.permission_fullscreen());
+        let rows = view.dialogs.render(80, 24).join("\n");
+        assert!(!rows.contains("ctrl+f fullscreen"), "\n{rows}");
     }
 }
 
