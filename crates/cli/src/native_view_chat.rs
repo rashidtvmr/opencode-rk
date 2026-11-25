@@ -111,6 +111,19 @@ fn clip_utf8_prefix_bytes(text: &str, max: usize) -> &str {
 pub struct ChatView {
     /// Rows above the tail; clamped to [`MAX_SCROLL_ROWS`].
     scroll: Cell<usize>,
+    /// FFI-09 live wheel state. Fractional row deltas are retained across
+    /// wheel events until they form whole rows and consecutive events
+    /// accelerate up to a cap (`ScrollBox::wheel`, audit [S1]
+    /// `packages/core/src/renderables/ScrollBox.ts:510-712`). Stored as `f32`
+    /// bit patterns in integer cells so `ChatView` keeps its `Eq` derive.
+    wheel_frac_y_bits: Cell<u32>,
+    wheel_frac_x_bits: Cell<u32>,
+    wheel_accel_factor_bits: Cell<u32>,
+    /// Wheel acceleration step/max, mirroring the public `ScrollBox::accel`.
+    /// Tests neutralize both to `1.0` to isolate fractional accumulation;
+    /// production uses the bridge `ACCEL_STEP` / `ACCEL_MAX` defaults.
+    wheel_accel_step_bits: u32,
+    wheel_accel_max_bits: u32,
     prompt_cursor: Option<usize>,
     markdown_mode: crate::markdown_runs::MarkdownMode,
     /// Full terminal width used by the composer inset rule. Upstream keys the
@@ -213,6 +226,11 @@ impl Default for ChatView {
     fn default() -> Self {
         Self {
             scroll: Cell::new(0),
+            wheel_frac_y_bits: Cell::new(0),
+            wheel_frac_x_bits: Cell::new(0),
+            wheel_accel_factor_bits: Cell::new(1.0f32.to_bits()),
+            wheel_accel_step_bits: opencode_rk_opentui_bridge::scroll::ACCEL_STEP.to_bits(),
+            wheel_accel_max_bits: opencode_rk_opentui_bridge::scroll::ACCEL_MAX.to_bits(),
             prompt_cursor: None,
             markdown_mode: Default::default(),
             terminal_width: None,
@@ -522,6 +540,111 @@ impl ChatView {
     /// a second scrolling policy.
     pub(crate) fn set_scroll(&mut self, rows: usize) {
         self.scroll.set(rows.min(MAX_SCROLL_ROWS));
+    }
+
+    /// FFI-09: set the wheel acceleration step/max (mirrors the public
+    /// `ScrollBox::accel`). Tests pass `1.0`/`1.0` to isolate fractional
+    /// accumulation; production uses the bridge `ACCEL_STEP`/`ACCEL_MAX`
+    /// defaults. Also starts a fresh gesture (idle) with neutral factor.
+    pub fn set_wheel_acceleration(&mut self, step: f32, max: f32) {
+        self.wheel_accel_step_bits = step.to_bits();
+        self.wheel_accel_max_bits = max.to_bits();
+        self.wheel_idle();
+    }
+
+    /// FFI-09: route one live wheel event through the tested ScrollBox model.
+    /// `dy`/`dx` are fractional cell deltas (positive = down / right); `shift`
+    /// swaps the two axes, matching the audited controller. Fractional
+    /// remainders are retained until they make a whole row and consecutive
+    /// events accelerate up to a cap. Returns the whole-cell movement applied
+    /// on each axis `(dx, dy)` in the bridge's axis convention (positive = down
+    /// / right), mirroring `ScrollBox::wheel`. This is the tail-relative port of
+    /// the live scroll state; the CLI loop (`tui_entry.rs`) drives the shared
+    /// bridge `ScrollBox` and applies its whole-row result through this same
+    /// tail-relative scroll, then paints via [`ChatView::render`].
+    pub fn wheel(&mut self, dy: f32, dx: f32, shift: bool) -> (i32, i32) {
+        let (vertical, horizontal) = if shift { (dx, dy) } else { (dy, dx) };
+        let step = f32::from_bits(self.wheel_accel_step_bits);
+        let max = f32::from_bits(self.wheel_accel_max_bits);
+        let factor = (f32::from_bits(self.wheel_accel_factor_bits.get()) * step).min(max);
+        self.wheel_accel_factor_bits.set(factor.to_bits());
+        let moved_y = self.apply_wheel_fractional(vertical * factor, true);
+        let moved_x = self.apply_wheel_fractional(horizontal * factor, false);
+        (moved_x, moved_y)
+    }
+
+    /// Retain/add one fractional wheel delta on an axis, returning the whole
+    /// cells actually applied. Non-finite deltas are ignored (fail closed).
+    fn apply_wheel_fractional(&mut self, delta: f32, vertical: bool) -> i32 {
+        use opencode_rk_opentui_bridge::scroll::MAX_FRACTIONAL;
+        if !delta.is_finite() {
+            return 0;
+        }
+        let frac = f32::from_bits(if vertical {
+            self.wheel_frac_y_bits.get()
+        } else {
+            self.wheel_frac_x_bits.get()
+        });
+        let total = (frac + delta).clamp(-MAX_FRACTIONAL, MAX_FRACTIONAL);
+        let whole_f = total.trunc();
+        let remainder_bits = (total - whole_f).to_bits();
+        if vertical {
+            self.wheel_frac_y_bits.set(remainder_bits);
+        } else {
+            self.wheel_frac_x_bits.set(remainder_bits);
+        }
+        let whole = whole_f as i32;
+        if whole == 0 {
+            return 0;
+        }
+        if !vertical {
+            // The live chat has no horizontal viewport; report the applied
+            // whole cells so Shift-wheel axis parity stays observable (it
+            // mirrors `ScrollBox::offset_x`).
+            return whole;
+        }
+        // Tail-relative convention: positive dy moves toward the tail, which
+        // LOWERS the rows-above-tail offset; negative dy moves toward oldest.
+        let before = self.scroll.get();
+        if whole > 0 {
+            self.scroll_down(whole as usize);
+        } else {
+            self.scroll_up(whole.unsigned_abs() as usize);
+        }
+        before as i32 - self.scroll.get() as i32
+    }
+
+    /// Reset wheel acceleration and retained fractions (idle timeout / a new
+    /// gesture), mirroring `ScrollBox::idle`.
+    pub fn wheel_idle(&mut self) {
+        self.wheel_accel_factor_bits.set(1.0f32.to_bits());
+        self.wheel_frac_x_bits.set(0);
+        self.wheel_frac_y_bits.set(0);
+    }
+
+    /// FFI-09: time-based drag-selection autoscroll, mirroring
+    /// `ScrollBox::autoscroll`. `elapsed_ms` is the time since the previous
+    /// frame; `direction` is `-1` (toward the oldest rows) / `1` (toward the
+    /// tail) / `0` (no edge). Returns the rows actually scrolled this frame,
+    /// bounded by `AUTOSCROLL_MAX_STEP`, so a held drag past a viewport edge
+    /// advances the transcript at a constant rate independent of frame rate.
+    pub fn autoscroll(&mut self, elapsed_ms: u32, direction: i32) -> u32 {
+        use opencode_rk_opentui_bridge::scroll::{AUTOSCROLL_CELLS_PER_SECOND, AUTOSCROLL_MAX_STEP};
+        if direction == 0 {
+            return 0;
+        }
+        let rows = (elapsed_ms as f32 / 1000.0 * AUTOSCROLL_CELLS_PER_SECOND).round() as u32;
+        let rows = rows.min(AUTOSCROLL_MAX_STEP);
+        if rows == 0 {
+            return 0;
+        }
+        let before = self.scroll.get();
+        if direction > 0 {
+            self.scroll_down(rows as usize);
+        } else {
+            self.scroll_up(rows as usize);
+        }
+        before.abs_diff(self.scroll.get()) as u32
     }
 
     /// Render one center pane as exactly `height` rows (0 renders nothing)
@@ -10431,5 +10554,97 @@ mod tool011_tests {
         let bare_rendered = bare.render_typed("", &[tool_message(String::new())], false, &[]);
         let bare_painted = bare_rendered.join("\n");
         assert!(!bare_painted.contains("[images]"), "no gallery without metadata: {bare_painted}");
+    }
+}
+
+/// FFI-09: the live chat scroll state must route wheel deltas and drag
+/// autoscroll through the same tested model as the bridge `ScrollBox`. These
+/// tests assert the ported `ChatView` behavior against the exact numeric
+/// expectations of the `ffi09_*` bridge tests (audit [S1]
+/// `packages/core/src/renderables/ScrollBox.ts:510-712`).
+#[cfg(test)]
+mod ffi09_live_scroll_tests {
+    use super::*;
+    use opencode_rk_opentui_bridge::scroll::{ACCEL_MAX, AUTOSCROLL_MAX_STEP};
+
+    /// Port of `ffi09_wheel_retains_fractional_delta`: sub-cell deltas are
+    /// retained until they make a whole row, in both directions.
+    #[test]
+    fn ffi09_live_wheel_retains_fractional_delta() {
+        let mut view = ChatView::new();
+        view.set_wheel_acceleration(1.0, 1.0); // neutral, isolates fractions
+        view.set_scroll(40); // start away from both edges
+        assert_eq!(view.wheel(0.4, 0.0, false).1, 0);
+        assert_eq!(view.scroll_offset(), 40);
+        assert_eq!(view.wheel(0.4, 0.0, false).1, 0);
+        assert_eq!(view.wheel(0.4, 0.0, false).1, 1);
+        assert_eq!(view.scroll_offset(), 39, "one whole row toward the tail");
+        // Direction reversal accumulates the same way.
+        view.wheel_idle();
+        assert_eq!(view.wheel(-0.6, 0.0, false).1, 0);
+        assert_eq!(view.wheel(-0.6, 0.0, false).1, -1);
+        assert_eq!(view.scroll_offset(), 40, "one whole row toward the oldest");
+        // Non-finite deltas never move the live view (ffi09 non-finite case).
+        assert_eq!(view.wheel(f32::NAN, 0.0, false).1, 0);
+        assert_eq!(view.wheel(f32::INFINITY, 0.0, false).1, 0);
+        assert_eq!(view.scroll_offset(), 40);
+        // Whole cells are not applied past the tail edge.
+        view.follow_tail();
+        assert_eq!(view.wheel(5.0, 0.0, false).1, 0);
+        assert_eq!(view.scroll_offset(), 0);
+    }
+
+    /// Port of `ffi09_wheel_acceleration_is_capped`: a burst accelerates and
+    /// saturates at `ACCEL_MAX`; idle starts a fresh, unaccelerated gesture.
+    #[test]
+    fn ffi09_live_wheel_acceleration_is_capped() {
+        let mut view = ChatView::new();
+        view.set_scroll(MAX_SCROLL_ROWS); // ample room toward the tail
+        let first = view.wheel(1.0, 0.0, false).1;
+        let second = view.wheel(1.0, 0.0, false).1;
+        let third = view.wheel(1.0, 0.0, false).1;
+        assert_eq!(first, 1, "first event is unaccelerated");
+        assert!(second > first, "acceleration applies on a burst");
+        assert!(third >= second);
+        for _ in 0..40 {
+            let moved = view.wheel(1.0, 0.0, false).1;
+            assert!(moved <= ACCEL_MAX as i32, "moved {moved} exceeds cap");
+        }
+        view.wheel_idle();
+        assert_eq!(view.wheel(1.0, 0.0, false).1, 1);
+    }
+
+    /// Port of `ffi09_shift_wheel_swaps_axis`: Shift routes the vertical delta
+    /// to the horizontal axis, leaving the live tail-relative scroll untouched.
+    #[test]
+    fn ffi09_live_shift_wheel_swaps_axis() {
+        let mut view = ChatView::new();
+        view.set_wheel_acceleration(1.0, 1.0);
+        view.set_scroll(20);
+        assert_eq!(view.wheel(2.0, 0.0, false), (0, 2));
+        assert_eq!(view.scroll_offset(), 18, "plain wheel moves rows only");
+        view.wheel_idle();
+        assert_eq!(view.wheel(3.0, 0.0, true), (3, 0));
+        assert_eq!(view.scroll_offset(), 18, "shift wheel leaves row scroll alone");
+    }
+
+    /// Port of `ffi09_autoscroll_is_time_based_and_bounded`: drag autoscroll
+    /// scales with elapsed time, is capped per frame, honors direction, and
+    /// reports zero at either edge.
+    #[test]
+    fn ffi09_live_autoscroll_is_time_based_and_bounded() {
+        let mut view = ChatView::new();
+        view.set_scroll(45);
+        assert_eq!(view.autoscroll(10, 1), 0, "10 ms rounds to zero rows");
+        assert_eq!(view.autoscroll(500, 1), AUTOSCROLL_MAX_STEP);
+        assert_eq!(view.scroll_offset(), 45 - AUTOSCROLL_MAX_STEP as usize);
+        assert_eq!(view.autoscroll(100, -1), 2, "upward drag scrolls back");
+        assert_eq!(view.autoscroll(100, 0), 0, "no direction is a no-op");
+        // Edge: at the tail, a downward drag cannot scroll further.
+        view.follow_tail();
+        assert_eq!(view.autoscroll(1000, 1), 0);
+        // Edge: at the oldest row, an upward drag cannot scroll further.
+        view.set_scroll(MAX_SCROLL_ROWS);
+        assert_eq!(view.autoscroll(1000, -1), 0);
     }
 }

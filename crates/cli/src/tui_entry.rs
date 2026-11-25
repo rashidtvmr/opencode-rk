@@ -898,6 +898,110 @@ fn composer_pointer_event(
     event
 }
 
+/// FFI-09: build the live wheel model from the shared bridge `ScrollBox`
+/// (audit [S1] `packages/core/src/renderables/ScrollBox.ts:510-712`). The
+/// content is effectively unbounded so its whole-cell `wheel`/`autoscroll`
+/// results are never clamped by the model; the chat view's own tail-relative
+/// scroll remains the authority for what is actually painted.
+#[cfg(feature = "native")]
+fn live_scroll_box() -> opencode_rk_opentui_bridge::scroll::ScrollBox {
+    use opencode_rk_opentui_bridge::{layout::Rect, scroll::ScrollBox};
+    let mut model = ScrollBox::new(Rect::new(0, 0, 1, 1));
+    model.set_content_size(1, opencode_rk_opentui_bridge::scroll::MAX_SCROLL_EXTENT);
+    // Start mid-document so both directions have ample headroom.
+    model.scroll_to_y(opencode_rk_opentui_bridge::scroll::MAX_SCROLL_EXTENT / 2);
+    model
+}
+
+/// FFI-09: route a live wheel delta through `ScrollBox::wheel(dy, dx, shift)`
+/// and apply its whole-row result to the chat view. Positive `dy` (down /
+/// toward the tail) lowers the tail-relative offset; Shift swaps the axes.
+/// Returns the rows actually applied to the view.
+#[cfg(feature = "native")]
+fn apply_live_wheel(
+    view: &mut crate::native_view::NativeView,
+    model: &mut opencode_rk_opentui_bridge::scroll::ScrollBox,
+    dy: f32,
+    dx: f32,
+    shift: bool,
+) -> usize {
+    let (_moved_x, moved_y) = model.wheel(dy, dx, shift);
+    if moved_y > 0 {
+        view.scroll_down(moved_y as usize);
+    } else if moved_y < 0 {
+        view.scroll_up(moved_y.unsigned_abs() as usize);
+    }
+    moved_y.unsigned_abs() as usize
+}
+
+/// FFI-09: call `ScrollBox::autoscroll` for a drag held past a viewport edge
+/// and apply the bounded whole-row result to the chat view.
+#[cfg(feature = "native")]
+fn apply_live_autoscroll(
+    view: &mut crate::native_view::NativeView,
+    model: &mut opencode_rk_opentui_bridge::scroll::ScrollBox,
+    elapsed_ms: u32,
+    direction: i32,
+) -> u32 {
+    let rows = model.autoscroll(elapsed_ms, direction);
+    if rows > 0 {
+        if direction > 0 {
+            view.scroll_down(rows as usize);
+        } else {
+            view.scroll_up(rows as usize);
+        }
+    }
+    rows
+}
+
+#[cfg(all(test, feature = "native"))]
+mod ffi09_live_wiring_tests {
+    use super::{apply_live_autoscroll, apply_live_wheel, live_scroll_box};
+
+    /// The live wheel is routed through the tested `ScrollBox` model: a burst
+    /// accelerates and its whole-row result actually moves the painted chat
+    /// view's tail-relative offset.
+    #[test]
+    fn ffi09_live_wheel_routes_accelerated_deltas_into_the_view() {
+        let mut view = crate::native_view::NativeView::new(80, 24);
+        let mut model = live_scroll_box();
+        view.set_chat_scroll_offset(40);
+        let first = apply_live_wheel(&mut view, &mut model, 1.0, 0.0, false);
+        let second = apply_live_wheel(&mut view, &mut model, 1.0, 0.0, false);
+        assert_eq!(first, 1, "first wheel event is unaccelerated");
+        assert!(second > first, "a burst accelerates");
+        assert_eq!(
+            view.chat_scroll_offset(),
+            40 - (first + second),
+            "whole-row wheel movement is applied to the live view"
+        );
+    }
+
+    /// Shift routes the vertical wheel delta to the horizontal axis, so the
+    /// live tail-relative row offset is unchanged.
+    #[test]
+    fn ffi09_live_shift_wheel_does_not_move_rows() {
+        let mut view = crate::native_view::NativeView::new(80, 24);
+        let mut model = live_scroll_box();
+        view.set_chat_scroll_offset(20);
+        let rows = apply_live_wheel(&mut view, &mut model, 3.0, 0.0, true);
+        assert_eq!(rows, 0);
+        assert_eq!(view.chat_scroll_offset(), 20);
+    }
+
+    /// Drag autoscroll is time-based and bounded and moves the live view.
+    #[test]
+    fn ffi09_live_autoscroll_moves_view_by_bounded_elapsed_rows() {
+        let mut view = crate::native_view::NativeView::new(80, 24);
+        let mut model = live_scroll_box();
+        view.set_chat_scroll_offset(40);
+        assert_eq!(apply_live_autoscroll(&mut view, &mut model, 10, 1), 0);
+        let moved = apply_live_autoscroll(&mut view, &mut model, 500, 1);
+        assert_eq!(moved, opencode_rk_opentui_bridge::scroll::AUTOSCROLL_MAX_STEP);
+        assert_eq!(view.chat_scroll_offset(), 40 - moved as usize);
+    }
+}
+
 // ---------- live daemon state ----------
 
 /// Real session state fetched from the daemon. No field is fabricated; every
@@ -10709,6 +10813,13 @@ fn native_loop(
     let mut history_browsing = false;
     let mut history_tail_refresh_pending = false;
     let mut last_history_refresh = Instant::now();
+    // FFI-09: monotonic clock (ms) of the last drag-autoscroll frame. Reset on
+    // a fresh pointer press so time-based edge autoscroll starts from the
+    // gesture, not from process start; `ChatView::autoscroll` turns the elapsed
+    // time into bounded whole-row movement.
+    let mut last_drag_autoscroll_ms: u64 = 0;
+    // FFI-09: the live wheel/autoscroll model shared by wheel and drag events.
+    let mut live_scroll = live_scroll_box();
     // CP-11: monotonic start of the current provider turn, used only to
     // advance the running scanner frame in the shared footer status slot.
     let mut busy_since: Option<Instant> = None;
@@ -16444,8 +16555,38 @@ fn native_loop(
                 match kind {
                     0 => {
                         selection.press(u32::from(x), u32::from(y));
+                        // FFI-09: start a fresh time-based drag-autoscroll gesture.
+                        last_drag_autoscroll_ms = animation_start.now_ms() as u64;
                     }
-                    1 => selection.drag(u32::from(x), u32::from(y)),
+                    1 => {
+                        selection.drag(u32::from(x), u32::from(y));
+                        // FFI-09: a drag held past a viewport edge scrolls the
+                        // transcript with the tested `ScrollBox::autoscroll`
+                        // timing. A pointer within `edge` rows of the top walks
+                        // toward the oldest rows (-1); near the bottom it walks
+                        // toward the tail (+1). Elapsed time accumulates until a
+                        // bounded whole-row step is produced, and resets when the
+                        // pointer returns to the interior.
+                        let edge: u16 = 2;
+                        let direction = if y < edge {
+                            -1
+                        } else if y.saturating_add(edge) >= viewport.1 {
+                            1
+                        } else {
+                            0
+                        };
+                        let now_ms = animation_start.now_ms() as u64;
+                        if direction == 0 {
+                            last_drag_autoscroll_ms = now_ms;
+                        } else if apply_live_autoscroll(
+                            &mut view,
+                            &mut live_scroll,
+                            now_ms.saturating_sub(last_drag_autoscroll_ms) as u32,
+                            direction,
+                        ) > 0 {
+                            last_drag_autoscroll_ms = now_ms;
+                        }
+                    }
                     2 => selection.release(),
                     3 if !view.dialogs.is_open()
                         && !view.command_palette_open()
@@ -16453,7 +16594,11 @@ fn native_loop(
                         && !help_open =>
                      {
                          selection.clear();
-                         view.scroll_up(3);
+                         // FFI-09: route the live wheel through the tested
+                         // ScrollBox model (fractional retention + capped
+                         // acceleration + Shift axis swap). Up is a negative
+                         // vertical delta; SGR mouse modifier bit 4 is Shift.
+                         let _ = apply_live_wheel(&mut view, &mut live_scroll, -3.0, 0.0, modifiers & 4 != 0);
                          history_browsing = true;
                          history_navigation_revision = history_navigation_revision.wrapping_add(1);
                          blocked_history_scroll = None;
@@ -16478,7 +16623,13 @@ fn native_loop(
                              view.chat_rendered_anchor(&entries)
                          });
                          let mut cached_advance = false;
-                         view.scroll_down(3);
+                         // FFI-09: route the live wheel delta through the
+                         // tested ScrollBox model; keep its whole-row result
+                         // so the page transition below re-applies exactly the
+                         // same movement, without re-accelerating.
+                         let wheel_rows = apply_live_wheel(
+                             &mut view, &mut live_scroll, 3.0, 0.0, modifiers & 4 != 0,
+                         );
                          if view.chat_at_tail() {
                              if let Some(window) = history_window.as_mut() {
                                  let previous_window = window.clone();
@@ -16507,12 +16658,12 @@ fn native_loop(
                                      }
                                      // Re-apply the user's gesture after the
                                      // coordinate-preserving page transition.
-                                     view.scroll_down(3);
+                                     view.scroll_down(wheel_rows);
                                      cached_advance = true;
                                   } else if history_browsing && window.begin_newer_recovery().is_ok() {
                                        history_navigation_request = Some(HistoryRequestKind::Newer);
                                        if gesture_blocked {
-                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: 3 });
+                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: wheel_rows });
                                        }
                                  }
                              }
