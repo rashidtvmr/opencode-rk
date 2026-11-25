@@ -33,6 +33,138 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vt_screen import Screen  # noqa: E402
 
 
+SEMANTIC_SCHEMA = "oc2.ui-parity.semantic/v1"
+
+# The producer's fixed transport vocabulary. A semantic action record whose
+# type is outside this set, or which lacks a non-empty outcome, is an
+# unknown/partial observation. `handled` is always a boolean in well-formed
+# producer records, so it cannot by itself detect partial records; coverage
+# is computed from the full record shape instead.
+KNOWN_SEMANTIC_TYPES = frozenset({
+    "control", "text", "paste", "up", "down", "page-up", "page-down", "home",
+    "end", "alt-up", "alt-down", "alt-shift-up", "alt-shift-down", "tab-next",
+    "tab-previous", "tab-slot", "tab-reopen", "agent-cycle", "left", "right",
+    "escape", "mouse", "focus-gained", "focus-lost", "palette-reply", "key",
+})
+
+
+def parse_semantic_jsonl(text: str) -> list[dict]:
+    """Parse only well-formed records of the pinned semantic schema.
+
+    Bounded to 512 lines so an unexpectedly chatty producer cannot inflate a
+    capture. Malformed or foreign records are skipped, not fatal.
+    """
+    records = []
+    for line in text.splitlines()[:512]:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and record.get("schema") == SEMANTIC_SCHEMA:
+            records.append(record)
+    return records
+
+
+def is_known_semantic_action(action) -> bool:
+    if not isinstance(action, dict):
+        return False
+    if action.get("type") not in KNOWN_SEMANTIC_TYPES:
+        return False
+    outcome = action.get("outcome")
+    return isinstance(outcome, str) and bool(outcome) and outcome != "unknown"
+
+
+def adapter_outcomes(actions) -> list[dict]:
+    """Describe adapter-side delivery failures separately from native records."""
+    outcomes = []
+    for record in actions or []:
+        if record.get("applied") is True:
+            continue
+        if record.get("reason") == "unsupported_event_type":
+            outcomes.append({
+                "seq": record.get("seq"),
+                "type": record.get("type"),
+                "transport_written": False,
+                "handled": False,
+                "outcome": "unsupported_event_type",
+                "provenance": "adapter",
+            })
+        elif record.get("error"):
+            outcomes.append({
+                "seq": record.get("seq"),
+                "type": record.get("type"),
+                "transport_written": False,
+                "handled": False,
+                "outcome": "transport_error",
+                "provenance": "adapter",
+            })
+    return outcomes
+
+
+def semantic_summary(semantic, actions=None) -> dict:
+    """Project the semantic JSONL onto the comparator-facing frame fields.
+
+    The `actions` protocol channel stays the raw PTY input-application trace;
+    semantic observations are exposed separately as `semantic_actions` so the
+    upstream (which does not capture app-semantic actions) remains comparable.
+    """
+    presents = [record for record in semantic if record.get("phase") == "present"]
+    semantic_actions = [
+        record["action"] for record in semantic if isinstance(record.get("action"), dict)
+    ]
+    native_actions = [a for a in semantic_actions if is_known_semantic_action(a)]
+    unknown_actions = [a for a in semantic_actions if not is_known_semantic_action(a)]
+    return {
+        "focus": (presents[-1].get("focus") if presents
+                  else {"value": None, "source": "semantic_channel_missing"}),
+        "hit_targets": (presents[-1].get("hit_targets") if presents else []),
+        "semantic_actions": native_actions,
+        "semantic_unknown_actions": unknown_actions,
+        "semantic_coverage": {
+            "complete": bool(presents) and not unknown_actions,
+            "unknown_count": len(unknown_actions),
+        },
+        "adapter_outcomes": adapter_outcomes(actions),
+        "semantic_channel": bool(presents and semantic_actions),
+    }
+
+
+def mouse_event_bytes(event) -> bytes | None:
+    """Encode an SGR pointer event, or None for an unsupported mouse kind."""
+    x = int(event.get("x", 0))
+    y = int(event.get("y", 0))
+    mouse_kind = int(event.get("kind", 0))
+    if x < 0 or y < 0 or x >= 223 or y >= 223:
+        raise ValueError("mouse coordinate out of SGR range")
+    if mouse_kind == 0:
+        button, suffix = 0, "M"
+    elif mouse_kind == 2:
+        button, suffix = 0, "m"
+    elif mouse_kind == 7:
+        button, suffix = 35, "M"
+    else:
+        return None
+    return f"\x1b[<{button};{x + 1};{y + 1}{suffix}".encode("ascii")
+
+
+def copy_semantic_evidence(semantic_path: Path, evidence_path) -> bool:
+    """Copy the raw JSONL to a requested durable path, without clobbering.
+
+    Returns True only when a copy was made. The destination is created
+    exclusively so an existing evidence artifact is never overwritten.
+    """
+    if not evidence_path or not semantic_path.is_file():
+        return False
+    destination = Path(evidence_path).expanduser()
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with semantic_path.open("rb") as source, destination.open("xb") as target:
+            shutil.copyfileobj(source, target, length=1 << 16)
+    except (OSError, FileExistsError):
+        return False
+    return True
+
+
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
@@ -90,6 +222,9 @@ def isolated_env(request, root: Path):
             "TZ": "UTC",
         }
     )
+    # The native process writes this only when the capture adapter opts in.
+    # It is separate from terminal bytes: `applied` remains transport status.
+    env["OC2_UI_PARITY_SEMANTICS"] = str(root / "semantic.jsonl")
     fixture_env = request.get("environment") or {}
     inline = fixture_env.get("inline_cli_config")
     if inline:
@@ -253,13 +388,21 @@ def replay_events(master, screen, proc, events, quiet: float):
                 time.sleep(float(event.get("ms", 100)) / 1000.0)
             elif kind == "text":
                 text = event.get("text", "")
-                entry["text"] = text
+                entry["text_length"] = len(text)
+                entry["text_payload_redacted"] = True
                 os.write(master, text.encode("utf-8"))
             elif kind == "key":
                 key = event.get("key") or event.get("name") or ""
                 entry["key"] = key
                 sequence = event.get("sequence") or key_sequence(key)
                 os.write(master, sequence.encode("utf-8"))
+            elif kind == "mouse":
+                sequence = mouse_event_bytes(event)
+                if sequence is None:
+                    applied = False
+                    entry["reason"] = "unsupported_mouse_kind"
+                else:
+                    os.write(master, sequence)
             else:
                 applied = False
                 entry["reason"] = "unsupported_event_type"
@@ -325,6 +468,12 @@ def capture(request, binary: Path, min_total: float, quiet: float, max_total: fl
         workdir_token = f"oc2-ui-parity-slots/{safe_fixture_id(request['fixture']['id'])}/run/work"
         redact_workdir(screen, workdir_token)
         snapshot = screen.snapshot()
+        semantic_path = root / "semantic.jsonl"
+        copy_semantic_evidence(semantic_path, request.get("semantic_evidence_path"))
+        semantic = []
+        if semantic_path.is_file():
+            semantic = parse_semantic_jsonl(semantic_path.read_text(encoding="utf-8"))
+        summary = semantic_summary(semantic, actions)
         version = ""
         try:
             version_result = subprocess.run(
@@ -346,16 +495,20 @@ def capture(request, binary: Path, min_total: float, quiet: float, max_total: fl
                 "schema": "oc2.ui-parity.screen/v1",
                 "fixture_id": request["fixture"]["id"],
                 "theme": theme,
-                "focus": {
-                    "value": None,
-                    "source": "terminal_has_no_focus_channel",
-                },
-                # PAR-04: the PTY channel exposes no pointer/mouse events, so the
-                # live native app cannot report hit targets here. The key is
-                # emitted (empty) so the transport matches Frame.hit_targets and
-                # the comparator member is exercised by the static renderer.
-                "hit_targets": [],
+                "focus": summary["focus"],
+                "hit_targets": summary["hit_targets"],
+                # The protocol `actions` channel is the PTY input-application
+                # trace ({seq,type,key,applied,cursor_after}), the exact shape
+                # upstream's protocolActions emits and par03 compares. Semantic
+                # observations travel in dedicated channels so this comparator
+                # contract is never replaced by backend-specific objects.
+                "transport_actions": actions,
                 "actions": actions,
+                "semantic_actions": summary["semantic_actions"],
+                "semantic_unknown_actions": summary["semantic_unknown_actions"],
+                "semantic_coverage": summary["semantic_coverage"],
+                "adapter_outcomes": summary["adapter_outcomes"],
+                "semantic_channel": summary["semantic_channel"],
                 "environment": {
                     "adapter": "oc2-pty",
                     "product": {
@@ -402,7 +555,82 @@ def capture(request, binary: Path, min_total: float, quiet: float, max_total: fl
         lock_handle.close()
 
 
+def selftest() -> int:
+    """Exercise the semantic adapter logic without launching a PTY.
+
+    This covers the opt-in JSONL parsing, unknown/partial detection, mouse
+    injection encoding, evidence copying and adapter failure projection that
+    a live capture would otherwise leave untested.
+    """
+    present = {
+        "schema": SEMANTIC_SCHEMA, "phase": "present",
+        "focus": {"value": "Prompt", "source": "native_prompt_focus"},
+        "hit_targets": [{"x": 1, "y": 2, "width": 3, "height": 1, "action": "tab.new"}],
+    }
+    known = {
+        "schema": SEMANTIC_SCHEMA, "phase": "after_dispatch",
+        "action": {"type": "key", "transport_written": True, "handled": True,
+                   "outcome": "composer.insert"},
+    }
+    unknown_type = {
+        "schema": SEMANTIC_SCHEMA, "phase": "after_dispatch",
+        "action": {"type": "unknown", "transport_written": True, "handled": True,
+                   "outcome": "unhandled"},
+    }
+    partial = {
+        "schema": SEMANTIC_SCHEMA, "phase": "after_dispatch",
+        "action": {"type": "key", "handled": True},  # missing outcome
+    }
+    wire = "\n".join(json.dumps(row) for row in (present, known)) + "\nnot-json\n" + "\n"
+    records = parse_semantic_jsonl(wire)
+    assert len(records) == 2, records
+
+    good = semantic_summary(records, [])
+    assert good["focus"]["value"] == "Prompt"
+    assert good["semantic_channel"] is True
+    assert good["semantic_coverage"] == {"complete": True, "unknown_count": 0}
+    assert good["semantic_actions"] and not good["semantic_unknown_actions"]
+
+    bad = semantic_summary([present, known, unknown_type, partial], [])
+    assert bad["semantic_coverage"]["complete"] is False
+    assert bad["semantic_coverage"]["unknown_count"] == 2, bad
+    assert len(bad["semantic_unknown_actions"]) == 2
+
+    assert mouse_event_bytes({"x": 0, "y": 0, "kind": 0}) == b"\x1b[<0;1;1M"
+    assert mouse_event_bytes({"x": 2, "y": 3, "kind": 2}) == b"\x1b[<0;3;4m"
+    assert mouse_event_bytes({"x": 1, "y": 1, "kind": 7}) == b"\x1b[<35;2;2M"
+    assert mouse_event_bytes({"x": 1, "y": 1, "kind": 9}) is None
+    try:
+        mouse_event_bytes({"x": 500, "y": 0, "kind": 0})
+        raise AssertionError("mouse coordinate range not enforced")
+    except ValueError:
+        pass
+
+    outcomes = adapter_outcomes([
+        {"applied": True, "type": "key"},
+        {"applied": False, "type": "key", "reason": "unsupported_event_type"},
+        {"applied": False, "type": "key", "error": "boom"},
+    ])
+    assert [row["outcome"] for row in outcomes] == [
+        "unsupported_event_type", "transport_error"
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / "semantic.jsonl"
+        source.write_text("evidence-line\n", encoding="utf-8")
+        destination = root / "evidence" / "copy.jsonl"
+        assert copy_semantic_evidence(source, destination) is True
+        assert destination.read_text(encoding="utf-8") == "evidence-line\n"
+        assert copy_semantic_evidence(root / "missing.jsonl", destination) is False
+
+    print("oc2_pty selftest: OK")
+    return 0
+
+
 def main() -> int:
+    if "--selftest" in sys.argv:
+        return selftest()
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", required=True)
     parser.add_argument("--min-ms", type=float, default=900)

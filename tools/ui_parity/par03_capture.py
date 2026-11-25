@@ -34,7 +34,43 @@ def run(argv: list[str], request: dict, cwd: Path) -> dict:
     return result
 
 
+def semantic_diffs(rust: dict) -> list[str]:
+    """Validate that semantic evidence is present, non-empty and complete.
+
+    Kept separate from the ordinary field comparison so a parity driver cannot
+    accidentally rebuild `diffs` and drop these gates. They inspect the Rust
+    adapter's dedicated semantic channels, never the protocol `actions`
+    channel (which is the comparable PTY input-application trace).
+    """
+    diffs = []
+    if rust.get("semantic_channel") is not True:
+        diffs.append("semantic_channel")
+    if not rust.get("semantic_actions"):
+        diffs.append("semantic_actions")
+    coverage = rust.get("semantic_coverage") or {}
+    if coverage.get("complete") is not True or coverage.get("unknown_count", 0):
+        diffs.append("semantic_coverage")
+    return diffs
+
+
+def selftest() -> int:
+    good = {
+        "semantic_channel": True,
+        "semantic_actions": [{"type": "key"}],
+        "semantic_coverage": {"complete": True, "unknown_count": 0},
+    }
+    assert semantic_diffs(good) == []
+    assert semantic_diffs({**good, "semantic_channel": False}) == ["semantic_channel"]
+    assert semantic_diffs({**good, "semantic_actions": []}) == ["semantic_actions"]
+    assert semantic_diffs({**good, "semantic_coverage": {"complete": False, "unknown_count": 0}}) == ["semantic_coverage"]
+    assert semantic_diffs({**good, "semantic_coverage": {"complete": True, "unknown_count": 1}}) == ["semantic_coverage"]
+    print("par03_capture selftest: OK")
+    return 0
+
+
 def main() -> int:
+    if "--selftest" in sys.argv:
+        return selftest()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--rust-bin", required=True, type=Path)
@@ -60,6 +96,10 @@ def main() -> int:
     rust = run([sys.executable, str(args.repo / "tools/ui_parity/renderers/oc2_pty.py"), "--bin", str(args.rust_bin)], request, args.repo)
     comparable = ("viewport", "default_style", "rows", "cursor", "focus", "hit_targets", "actions")
     diffs = [key for key in comparable if up.get(key) != rust.get(key)]
+    # Semantic-channel gates are separate from the comparable field list: the
+    # protocol `actions` trace stays comparable with upstream, while presence
+    # and completeness of the semantic evidence are asserted independently.
+    diffs.extend(semantic_diffs(rust))
     result = {"schema": "oc2.ui-parity.par03/v1", "fixture_id": fixture["id"],
               "upstream": up, "rust": rust, "diff_keys": diffs,
               "identical": not diffs}

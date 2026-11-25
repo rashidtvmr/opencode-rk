@@ -438,6 +438,30 @@ pub enum RailRowKind {
     Empty,
 }
 
+impl RailRowKind {
+    /// Stable semantic action label for the interactive rail rows.
+    ///
+    /// These mirror the concrete targets the pointer dispatcher resolves for
+    /// the three hit kinds in [`RailFrame::hit`] (Session / New / Search), so
+    /// the opt-in action trace identifies the actual target rather than a
+    /// single coarse "tab.rail" label. Non-interactive rows (padding, caps,
+    /// gaps, hover overlays, empty) have no click target and return `None`.
+    #[must_use]
+    pub const fn semantic_action(&self) -> Option<&'static str> {
+        match self {
+            Self::Session(_) => Some("tab.session"),
+            Self::New => Some("tab.new"),
+            Self::Search => Some("tab.search"),
+            Self::Padding
+            | Self::SearchHover
+            | Self::CapTop
+            | Self::CapBottom
+            | Self::Gap
+            | Self::Empty => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RailRow {
     pub kind: RailRowKind,
@@ -1206,6 +1230,25 @@ fn truncate_width_cells(value: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_semantics_rail_row_kinds_map_to_concrete_actions() {
+        // The semantic action trace identifies the concrete pointer target
+        // for each interactive rail row, not a single coarse "tab.rail" label.
+        assert_eq!(
+            RailRowKind::Session(crate::native_navigation::SessionRef("s".into())).semantic_action(),
+            Some("tab.session")
+        );
+        assert_eq!(RailRowKind::New.semantic_action(), Some("tab.new"));
+        assert_eq!(RailRowKind::Search.semantic_action(), Some("tab.search"));
+        // Non-interactive rows are not click targets.
+        assert_eq!(RailRowKind::Padding.semantic_action(), None);
+        assert_eq!(RailRowKind::SearchHover.semantic_action(), None);
+        assert_eq!(RailRowKind::CapTop.semantic_action(), None);
+        assert_eq!(RailRowKind::CapBottom.semantic_action(), None);
+        assert_eq!(RailRowKind::Gap.semantic_action(), None);
+        assert_eq!(RailRowKind::Empty.semantic_action(), None);
+    }
 
     #[test]
     fn rail_text_and_busy_indicator_match_pinned_reference_frame() {

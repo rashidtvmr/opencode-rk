@@ -20,6 +20,9 @@ use crate::daemon_client;
 #[path = "native_input_decoder.rs"]
 mod native_input_decoder;
 #[cfg(feature = "native")]
+#[path = "native_capture_semantics.rs"]
+mod native_capture_semantics;
+#[cfg(feature = "native")]
 #[path = "native_setup.rs"]
 mod native_setup;
 #[cfg(feature = "native")]
@@ -13887,6 +13890,76 @@ fn native_loop(
                 "ui.frame",
                 serde_json::json!({"cols":renderer.cols(),"rows":renderer.rows(),"paint_us":paint_started.elapsed().as_micros()}),
             );
+            // Opt-in semantic capture observes the already-painted geometry and
+            // focus owner. It is inert in normal runs and never participates in
+            // dispatch or hit testing (PAR02/PAR03/PAR06).
+            if native_capture_semantics::enabled() {
+                let mut hits = Vec::new();
+                if let Some(tabs) = rendered_tabs.as_ref() {
+                    for (_, rect) in &tabs.rects {
+                        hits.push(native_capture_semantics::HitRegion {
+                            x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                            action: "tab.session".to_owned(),
+                        });
+                    }
+                    if let Some(rect) = tabs.add_rect {
+                        hits.push(native_capture_semantics::HitRegion {
+                            x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+                            action: "tab.new".to_owned(),
+                        });
+                    }
+                }
+                if let Some(rail) = rendered_rail.as_ref() {
+                    for row in &rail.rows {
+                        // Use the concrete action the pointer dispatcher would
+                        // actuate for this row (session / new / search), never a
+                        // coarse "tab.rail" label, so the action trace identifies
+                        // the real target.
+                        if let Some(action) = row.kind.semantic_action() {
+                            hits.push(native_capture_semantics::HitRegion {
+                                x: row.rect.x, y: row.rect.y, width: row.rect.width, height: row.rect.height,
+                                action: action.to_owned(),
+                            });
+                        }
+                    }
+                }
+                // Dialog choice targets are projected from the same metrics
+                // and row layout used by the painter and pointer dispatcher.
+                // Keep the modal origin in full-viewport coordinates; the
+                // choice helper itself returns content-relative cells.
+                if view.dialogs.is_open() {
+                    let modal = view.modal_presentation();
+                    let metrics = view.dialog_layout_metrics(modal.content_width);
+                    let rows = view.dialogs.render_with_metrics(metrics);
+                    // `render_with_metrics` can yield more rows than fit before
+                    // the shared footer (e.g. SelectTerminal viewports). Clip to
+                    // exactly what the painter paints so a row below the footer
+                    // is never reported as a clickable target.
+                    let visible_rows = native_capture_semantics::modal_visible_row_limit(
+                        view.modal_content_height(),
+                        modal.bottom_padding,
+                    );
+                    for row in 0..rows.len().min(visible_rows) {
+                        if let Some((index, start, span)) =
+                            view.dialogs.choice_region_at_row_with_metrics(metrics, row)
+                        {
+                            hits.push(native_capture_semantics::HitRegion {
+                                x: modal.content_x.saturating_add(u16::try_from(start).unwrap_or(u16::MAX)),
+                                y: modal.content_y.saturating_add(u16::try_from(row).unwrap_or(u16::MAX)),
+                                width: u16::try_from(span).unwrap_or(u16::MAX),
+                                height: 1,
+                                action: format!("dialog.choice:{index}"),
+                            });
+                        }
+                    }
+                }
+                let focus = match prompt_focus.target() {
+                    crate::native_composer::FocusTarget::Prompt => native_capture_semantics::Focus::Prompt,
+                    crate::native_composer::FocusTarget::Dialog => native_capture_semantics::Focus::Dialog,
+                    crate::native_composer::FocusTarget::Nowhere => native_capture_semantics::Focus::Nowhere,
+                };
+                native_capture_semantics::present(focus, &hits);
+            }
             // THEME-13: once the first frame is out, palette queries may run
             // (upstream `afterPaint` -> `refreshPalette`); the OSC 10/11 probe
             // reaches the same stdout transport as the OSC 52 copy frame.
@@ -13978,66 +14051,11 @@ fn native_loop(
             input.push(byte[0], Instant::now());
         }
         let Some(mut event) = input.pop() else { continue };
-        // DIALOG-03: the modal layer snapshots the currently focused shell
-        // target on first open.  Keep that snapshot meaningful while the
-        // shell is visible, and consume the one-shot refocus timer after a
-        // close.  The binding generation is the prompt's route identity;
-        // `live.is_some()` is the attachment test, so a closed/deleted route
-        // cannot receive a stale focus restoration.
-        if !view.dialogs.is_open() {
-            view.dialogs.set_focus_target(crate::native_modal_layer::ModalFocus {
-                id: binding_generation,
-                destroyed: false,
-                attached: live.is_some(),
-            });
-            let _ = view.dialogs.take_refocus_at(&animation_start);
-        }
-        // THEME-13: terminal OSC 10/11 color replies are protocol, never
-        // composer input; they advance the live `system` palette probe.
-        if let native_input_decoder::InputEvent::OscColorReply { index, rgb } = event {
-            match index {
-                10 => reply_foreground = Some(rgb),
-                11 => reply_background = Some(rgb),
-                _ => {}
-            }
-            if system_theme_apply_replies(
-                &mut theme_probe,
-                reply_foreground,
-                reply_background,
-                &mut theme,
-            ) {
-                needs_paint = true;
-            }
-            continue;
-        }
-        // Search owns cancellation until its captured pointer gesture settles.
-        // Consume the cancel key before generic Ctrl-C can exit the client.
-        if rail_search_press.is_some()
-            && matches!(&event, native_input_decoder::InputEvent::Byte(3)
-                | native_input_decoder::InputEvent::Escape)
-        {
-            rail_search_press = None;
-            utf8.reset();
-            needs_paint = true;
-            continue;
-        }
-        // A keyboard event cancels an owned resize rather than also reaching
-        // the composer (in particular Ctrl-C must not exit during a drag).
-        if !matches!(&event, native_input_decoder::InputEvent::Mouse { .. })
-            && rail_resize.is_resizing()
-        {
-            rail_resize.cancel();
-            needs_paint = true;
-            continue;
-        }
-        let leader_followup_pending = leader_pending && leader_followup_key(&event);
-        // Every popped event expires pending state; Ctrl-X re-arms in dispatch below.
-        leader_pending = false;
-        let memory_source_direction = match &event {
-            native_input_decoder::InputEvent::ArrowUp => Some(false),
-            native_input_decoder::InputEvent::ArrowDown => Some(true),
-            _ => None,
-        };
+        let _semantic_event_guard = native_capture_semantics::begin_event();
+        // Label the transport category *before* any owner can return early.
+        // This is derived only from the decoded event, never from user data,
+        // and guarantees the semantic guard's terminal fallthrough carries a
+        // real type instead of an "unknown" placeholder (PAR03/PAR06).
         let (kind, size, control) = match &event {
             native_input_decoder::InputEvent::Byte(byte) if *byte < 32 || *byte == 127 => {
                 ("control", 1, Some(*byte))
@@ -14071,6 +14089,72 @@ fn native_loop(
             native_input_decoder::InputEvent::FocusGained => ("focus-gained", 0, None),
             native_input_decoder::InputEvent::FocusLost => ("focus-lost", 0, None),
             native_input_decoder::InputEvent::OscColorReply { .. } => ("palette-reply", 0, None),
+        };
+        native_capture_semantics::set_event_type(kind);
+        // DIALOG-03: the modal layer snapshots the currently focused shell
+        // target on first open.  Keep that snapshot meaningful while the
+        // shell is visible, and consume the one-shot refocus timer after a
+        // close.  The binding generation is the prompt's route identity;
+        // `live.is_some()` is the attachment test, so a closed/deleted route
+        // cannot receive a stale focus restoration.
+        if !view.dialogs.is_open() {
+            view.dialogs.set_focus_target(crate::native_modal_layer::ModalFocus {
+                id: binding_generation,
+                destroyed: false,
+                attached: live.is_some(),
+            });
+            let _ = view.dialogs.take_refocus_at(&animation_start);
+        }
+        // THEME-13: terminal OSC 10/11 color replies are protocol, never
+        // composer input; they advance the live `system` palette probe.
+        if let native_input_decoder::InputEvent::OscColorReply { index, rgb } = event {
+            match index {
+                10 => reply_foreground = Some(rgb),
+                11 => reply_background = Some(rgb),
+                _ => {}
+            }
+            if system_theme_apply_replies(
+                &mut theme_probe,
+                reply_foreground,
+                reply_background,
+                &mut theme,
+            ) {
+                needs_paint = true;
+            }
+            // The palette probe owns this protocol reply. Record it as handled
+            // so the guard does not turn it into a spurious "unhandled" key.
+            native_capture_semantics::action("palette-reply", None, false, true, Some("protocol.owned"));
+            continue;
+        }
+        // Search owns cancellation until its captured pointer gesture settles.
+        // Consume the cancel key before generic Ctrl-C can exit the client.
+        if rail_search_press.is_some()
+            && matches!(&event, native_input_decoder::InputEvent::Byte(3)
+                | native_input_decoder::InputEvent::Escape)
+        {
+            rail_search_press = None;
+            utf8.reset();
+            needs_paint = true;
+            native_capture_semantics::action(kind, None, false, true, Some("search.cancel"));
+            continue;
+        }
+        // A keyboard event cancels an owned resize rather than also reaching
+        // the composer (in particular Ctrl-C must not exit during a drag).
+        if !matches!(&event, native_input_decoder::InputEvent::Mouse { .. })
+            && rail_resize.is_resizing()
+        {
+            rail_resize.cancel();
+            needs_paint = true;
+            native_capture_semantics::action(kind, None, false, true, Some("resize.cancel"));
+            continue;
+        }
+        let leader_followup_pending = leader_pending && leader_followup_key(&event);
+        // Every popped event expires pending state; Ctrl-X re-arms in dispatch below.
+        leader_pending = false;
+        let memory_source_direction = match &event {
+            native_input_decoder::InputEvent::ArrowUp => Some(false),
+            native_input_decoder::InputEvent::ArrowDown => Some(true),
+            _ => None,
         };
         crate::native_debug::event(
             "input.event",
@@ -14442,6 +14526,9 @@ fn native_loop(
                         let scroll = view.chat_scroll_offset();
                         if let Ok(result) = select_tab_transition(&mut view, &mut transcript, &mut navigation, &draft, draft_cursor, daemon_origin, auth, binding_generation, &target, selected.as_ref().map(|m| m.qualified()), scroll) {
                             apply_close_tab_result(result, &mut view, &mut live, &mut history_window, &mut binding_generation, &mut draft, &mut draft_cursor, &mut selected, &models, &mut session_route, &mut compact_worker);
+                            // Keyboard dock navigation: report the real
+                            // transport category, never "mouse".
+                            native_capture_semantics::action(kind, None, true, true, Some("tab.close"));
                         }
                     }
                     needs_paint = true;
@@ -14454,6 +14541,7 @@ fn native_loop(
                         let scroll = view.chat_scroll_offset();
                         if let Ok(result) = select_tab_transition(&mut view, &mut transcript, &mut navigation, &draft, draft_cursor, daemon_origin, auth, binding_generation, &target, selected.as_ref().map(|m| m.qualified()), scroll) {
                             apply_close_tab_result(result, &mut view, &mut live, &mut history_window, &mut binding_generation, &mut draft, &mut draft_cursor, &mut selected, &models, &mut session_route, &mut compact_worker);
+                            native_capture_semantics::action(kind, None, true, true, Some("tab.select"));
                         }
                     }
                     needs_paint = true;
@@ -14834,6 +14922,23 @@ fn native_loop(
                 None => {}
             }
             if handled {
+                // Emit exactly one acceptance-facing record, after the form
+                // owner has completed its transition. Declined events remain
+                // eligible for the real final fallthrough below.
+                native_capture_semantics::action(
+                    kind,
+                    None,
+                    true,
+                    true,
+                    native_capture_semantics::form_outcome(
+                        handled,
+                        action.map(|value| match value {
+                            FormKeyAction::Submit => "form.submit",
+                            FormKeyAction::Cancel => "form.cancel",
+                            FormKeyAction::Validation => "form.validation",
+                        }),
+                    ),
+                );
                 needs_paint = true;
                 utf8.reset();
                 continue;
@@ -14892,6 +14997,15 @@ fn native_loop(
                 == Some(crate::native_view_dialogs::DialogKind::Permission)
         {
             let (handled, paint) = permission_modal_key(&mut view, &event);
+            if native_capture_semantics::enabled() && handled {
+                native_capture_semantics::action(
+                    "key",
+                    None,
+                    true,
+                    true,
+                    Some("permission.dispatch"),
+                );
+            }
             if paint {
                 needs_paint = true;
             }
@@ -14903,6 +15017,15 @@ fn native_loop(
         // DIALOG-17: stash navigation must run through its reversed-index
         // model, before the generic modal direction arm can call `step()`.
         let (handled, paint) = stash_modal_key(&mut view, &event);
+        if native_capture_semantics::enabled() && handled {
+            native_capture_semantics::action(
+                "key",
+                None,
+                true,
+                true,
+                Some("stash.move"),
+            );
+        }
         if paint {
             needs_paint = true;
         }
@@ -15588,6 +15711,7 @@ fn native_loop(
                             match close_tab_transition(&mut view, &mut transcript, &mut navigation, &draft, draft_cursor, daemon_origin, auth, binding_generation, &session, selected.as_ref().map(|m| m.qualified()), close_scroll) {
                                 Ok(result) => {
                                     apply_close_tab_result(result, &mut view, &mut live, &mut history_window, &mut binding_generation, &mut draft, &mut draft_cursor, &mut selected, &models, &mut session_route, &mut compact_worker);
+                                    native_capture_semantics::action("mouse", None, true, true, Some("tab.close"));
                                     completion.sync(&draft);
                                     history_pending = false; history_active = None; history_navigation_request = None; blocked_history_scroll = None; history_tail_refresh_pending = false; history_browsing = false;
                                 }
@@ -15690,6 +15814,15 @@ fn native_loop(
                             }
                         }
                         if tab_press.is_some() || add_press.is_some() || home_press.is_some() || rail_search_press.is_some() {
+                            if native_capture_semantics::enabled() {
+                                native_capture_semantics::action(
+                                    "mouse",
+                                    None,
+                                    true,
+                                    true,
+                                    Some(if add_press.is_some() { "tab.new.press" } else { "mouse.capture" }),
+                                );
+                            }
                             continue;
                         }
                     }
@@ -15865,6 +15998,7 @@ fn native_loop(
                                 session_route = false;
                                 view.reset_to_home_after_tab_close();
                                 view.set_chat_scroll_offset(0);
+                                native_capture_semantics::action("mouse", None, true, true, Some("tab.new"));
                                 needs_paint = true;
                             }
                             continue;
@@ -19878,17 +20012,37 @@ fn native_loop(
                                 // ranges to the current draft so a later
                                 // paste/expansion cannot use stale offsets.
                                 crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
+                                native_capture_semantics::action("text", None, true, true, Some("composer.insert"));
+                            } else {
+                                native_capture_semantics::action("text", None, true, false, Some("composer.limit"));
                             }
                         } else if matches!(dialog, native_setup::Dialog::ApiKey) {
-                            if key_input.len().checked_add(width).is_some_and(|len| len <= 16 * 1024) { key_input.push(character); }
+                            // Mirror the composer/filter contract: report the
+                            // real outcome, so a length-capped key is never
+                            // mislabelled as a successful insert in the PAR03
+                            // action channel.
+                            if key_input.len().checked_add(width).is_some_and(|len| len <= 16 * 1024) {
+                                key_input.push(character);
+                                native_capture_semantics::action("text", None, true, true, Some("api-key.insert"));
+                            } else {
+                                native_capture_semantics::action("text", None, true, false, Some("api-key.limit"));
+                            }
                         } else if filter_input.len().checked_add(width).is_some_and(|len| len <= MAX_NATIVE_DRAFT_BYTES) {
                             filter_input.push(character);
                             model_row = 0;
+                            native_capture_semantics::action("text", None, true, true, Some("filter.insert"));
+                        } else {
+                            native_capture_semantics::action("text", None, true, false, Some("filter.limit"));
                         }
                     }
                 }
             }
             _ => {
+                // This is the terminal fallthrough after all modal, page,
+                // palette, completion, navigation, and composer owners have
+                // declined the decoded event. It is the only place where a
+                // globally-unhandled semantic outcome is emitted.
+                native_capture_semantics::action(kind, None, true, false, Some("unhandled"));
                 utf8.reset();
             }
         }
@@ -20582,6 +20736,8 @@ pub fn run_with_dir(
     data_dir: Option<&Path>,
     startup_view: Option<crate::app_start::StartupView>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "native")]
+    native_capture_semantics::init_from_env();
     let owned_data_dir;
     let effective_data_dir = match data_dir {
         Some(path) => path,
