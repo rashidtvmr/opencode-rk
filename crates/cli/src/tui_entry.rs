@@ -6292,6 +6292,86 @@ fn paint_color(
     Rgba::new(r, g, b, a)
 }
 
+/// LAY-13: clip a handle cell rectangle to the renderer viewport. Extracted as
+/// a pure helper so the exact clipping the live paint path applies is executed
+/// by a unit test without needing a renderer/PTY. Returns `(x, y, w, h)` or
+/// `None` when the rect is degenerate or entirely outside the viewport.
+#[cfg(feature = "native")]
+fn clip_pane_resize_rect(
+    rect: crate::native_pane_resize::CellRect,
+    cols: u32,
+    rows: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let x = u32::from(rect.x);
+    let y = u32::from(rect.y);
+    if x >= cols || y >= rows {
+        return None;
+    }
+    let width = u32::from(rect.width).min(cols - x);
+    let height = u32::from(rect.height).min(rows - y);
+    (width > 0 && height > 0).then_some((x, y, width, height))
+}
+
+/// LAY-13: paint the live right-pane resize handle above the composed frame.
+/// The 2-cell target is the grab region (`zIndex 10`); upstream paints only
+/// the 1-cell inner highlight while hovered or resizing
+/// (`pane-resize-handle.tsx:23-30`). A faint target fill keeps the band
+/// discoverable without inventing a colour token. Every rectangle is clipped
+/// to the renderer viewport so a stale handle can never paint outside it.
+#[cfg(feature = "native")]
+fn paint_pane_resize_handle(
+    renderer: &NativeRenderer,
+    handle: crate::native_pane_resize::PaneHandleTarget,
+    active: bool,
+    target_color: Rgba,
+    highlight_color: Rgba,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fn fill(
+        renderer: &NativeRenderer,
+        rect: crate::native_pane_resize::CellRect,
+        color: Rgba,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (cols, rows) = (renderer.cols(), renderer.rows());
+        if let Some((x, y, width, height)) = clip_pane_resize_rect(rect, cols, rows) {
+            renderer.fill_rect(x, y, width, height, color)?;
+        }
+        Ok(())
+    }
+    fill(renderer, handle.target, target_color)?;
+    if active {
+        fill(renderer, handle.highlight, highlight_color)?;
+    }
+    Ok(())
+}
+
+/// LAY-13: resolve the target/highlight colours from the live theme
+/// (`background.raised.base` / `background.raised.high`, falling back to the
+/// palette slots for a theme without a semantic table).
+#[cfg(feature = "native")]
+fn pane_resize_handle_colors(
+    theme: &crate::native_theme_runtime::RuntimeTheme,
+) -> (Rgba, Rgba) {
+    use crate::native_theme_runtime::Slot;
+    let base = theme.semantic.as_ref().map_or_else(
+        || paint_color(theme.palette, Slot::BackgroundPanel),
+        |semantic| {
+            let [r, g, b, a] = semantic.background_raised_base.rgba;
+            Rgba::new(r, g, b, a)
+        },
+    );
+    let high = theme.semantic.as_ref().map_or_else(
+        || paint_color(theme.palette, Slot::BackgroundElement),
+        |semantic| {
+            let [r, g, b, a] = semantic.background_raised_high.rgba;
+            Rgba::new(r, g, b, a)
+        },
+    );
+    (base, high)
+}
+
 #[cfg(feature = "native")]
 fn sidebar_cell(presentation: crate::native_view::ViewPresentation, x: u32, y: u32) -> bool {
     presentation.sidebar_offset.is_some_and(|left| {
@@ -6317,6 +6397,46 @@ mod sidebar_paint_geometry_tests {
         assert!(super::sidebar_cell(narrow, 99, 10));
         assert!(!super::sidebar_cell(narrow, 100, 10));
         assert!(!super::sidebar_cell(wide, 105, 10));
+    }
+}
+
+/// LAY-13: the live paint path's exact clipping geometry. The 2-cell target
+/// and its 1-cell highlight are clipped to the viewport (the pure helper the
+/// paint function calls), so a stale/narrow frame can never paint outside it.
+#[cfg(all(test, feature = "native"))]
+mod lay13_pane_resize_paint_tests {
+    use crate::native_pane_resize::CellRect;
+
+    #[test]
+    fn clip_keeps_two_cell_target_and_one_cell_highlight_inside_viewport() {
+        // The handle straddles a 160-column frame's session/dock boundary:
+        // target columns 109..110, highlight column 110.
+        let target = CellRect::new(109, 0, 2, 30);
+        let highlight = CellRect::new(110, 0, 1, 30);
+        assert_eq!(target.width, 2, "2-cell grab target");
+        assert_eq!(highlight.width, 1, "1-cell highlight");
+        assert_eq!(
+            super::clip_pane_resize_rect(target, 160, 30),
+            Some((109, 0, 2, 30))
+        );
+        assert_eq!(
+            super::clip_pane_resize_rect(highlight, 160, 30),
+            Some((110, 0, 1, 30))
+        );
+        // At the right edge the 2-cell target clipped to the visible cell and
+        // the fully-outside highlight is dropped — no paint past the viewport.
+        assert_eq!(
+            super::clip_pane_resize_rect(target, 110, 30),
+            Some((109, 0, 1, 30))
+        );
+        assert_eq!(super::clip_pane_resize_rect(highlight, 110, 30), None);
+        // Degenerate viewports and zero-area rects paint nothing.
+        assert_eq!(super::clip_pane_resize_rect(target, 0, 30), None);
+        assert_eq!(super::clip_pane_resize_rect(target, 160, 0), None);
+        assert_eq!(
+            super::clip_pane_resize_rect(CellRect::new(0, 0, 0, 0), 160, 30),
+            None
+        );
     }
 }
 
@@ -10996,6 +11116,19 @@ fn native_loop(
         TabReservation::VERTICAL_WIDTH,
         cols.min(u32::from(u16::MAX)) as u16,
     );
+    // LAY-13: the live right-pane resize producer. The clamp basis is refined
+    // from the composed frame each rendered frame; the persisted committed
+    // width (from `state["layout"]["paneWidth"]`) seeds `preferred` so a
+    // restart paints the width the user last released.
+    let lay13_cols = cols.min(u32::from(u16::MAX)) as u16;
+    let lay13_available = lay13_cols.saturating_sub(TabReservation::VERTICAL_WIDTH);
+    let loaded_pane_width = crate::native_tab_resize::load_pane_width(&state_path);
+    let mut pane_resize_active = loaded_pane_width.is_some();
+    let mut pane_resize = crate::native_pane_resize::PaneResize::new(
+        lay13_available,
+        lay13_cols,
+        loaded_pane_width,
+    );
     let (cli_theme, cli_theme_diagnostics) =
         crate::native_ui_preferences::UiPreferences::cli_theme(
             cli_path.as_deref(),
@@ -13160,6 +13293,21 @@ fn native_loop(
             );
         }
         view.set_tab_reservation(tab_reservation);
+        // LAY-13: refine the pane-resize clamp basis from this frame's geometry
+        // and publish the live handle size + hover/resizing facts. The render
+        // path then places the handle using the same numbers the mouse loop
+        // hit-tests, so the boundary follows the pointer on the very frame a
+        // drag moves it — before the width is committed (`pane_resize_active`).
+        pane_resize.set_geometry(
+            viewport.0.saturating_sub(tab_reservation.x_offset()),
+            viewport.0,
+        );
+        view.set_pane_handle_size(pane_resize.size());
+        // `0` until an explicit/persisted resize: the dock is oc2's panel
+        // producer but it is painted in the composer area, so reserving a
+        // default half-width pane on every dock open would blank real content.
+        view.set_pane_resize_width(if pane_resize_active { pane_resize.size() } else { 0 });
+        view.set_pane_resize_hover(pane_resize.hovered(), pane_resize.resizing());
         // A pending permission decision is the "!" attention flag upstream
         // derives from `permission.list(session).length > 0`, and a pending
         // question is "?" from `form.list(session).length > 0`
@@ -13865,7 +14013,16 @@ fn native_loop(
             scrollbar_thumb: paint_color(theme.palette, crate::native_theme_runtime::Slot::Border),
         };
         let paint_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            native_paint(&mut renderer, &lines, paint_ctx)
+            native_paint(&mut renderer, &lines, paint_ctx)?;
+            // LAY-13: paint the live right-pane resize handle over the frame.
+            // The 2-cell target is the hit region; only the 1-cell highlight
+            // brightens while hovered or resizing (`pane-resize-handle.tsx`).
+            if let Some(handle) = view.pane_handle() {
+                let (target, high) = pane_resize_handle_colors(&theme);
+                let (hovered, resizing) = view.pane_resize_facts();
+                paint_pane_resize_handle(&renderer, handle, hovered || resizing, target, high)?;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
         }));
         let paint_panicked = paint_outcome.is_err();
         let paint_result = paint_outcome.unwrap_or_else(|_| Ok(()));
@@ -15318,8 +15475,70 @@ fn native_loop(
                     && import_dialog.as_ref().is_none_or(|import| !import.is_open());
                 if !resize_allowed || modifiers != 0 {
                     rail_resize.cancel();
+                    // LAY-13: a modal/modifier change ending an OWNED pane drag
+                    // must commit at the pointer exactly like a normal release.
+                    // Dropping it here would let the next frame's `0` gate
+                    // reset the width in memory and on restart on a first drag.
+                    if pane_resize.resizing() {
+                        // End the captured drag even when it never moved, so a
+                        // later pointer event is not swallowed by a stale drag.
+                        let moved = pane_resize.moved();
+                        let handled = pane_resize.on_mouse_drag_end(x, animation_start.now_ms());
+                        let width = pane_resize.size();
+                        view.set_pane_handle_size(width);
+                        view.set_pane_resize_hover(pane_resize.hovered(), pane_resize.resizing());
+                        // Only a real drag commits/persists here; a plain press
+                        // interrupted by a modal must not reserve or write.
+                        if handled && moved {
+                            pane_resize_active = true;
+                            view.set_pane_resize_width(width);
+                            if let Err(error) = crate::native_tab_resize::persist_pane_width(&state_path, width) {
+                                append_transcript(&mut transcript, format!("error: pane width: {error}"));
+                            }
+                        }
+                        needs_paint = true;
+                    }
                 } else {
                     let now_ms = animation_start.now_ms();
+                    // LAY-13: the painted 2-cell right-pane handle owns the
+                    // gesture before the rail/tab dispatch. The model captures
+                    // the drag so motion past the band keeps resizing; only a
+                    // real drag's release commits and persists the width.
+                    let lay13_hit = view.pane_resize_hit(x, y);
+                    // Keep consuming pointer motion while hovered so leaving
+                    // the band clears the highlight instead of stranding it.
+                    let lay13_consumed = lay13_hit || pane_resize.resizing()
+                        || (kind == 7 && pane_resize.hovered());
+                    if lay13_consumed {
+                        let outcome = crate::native_tab_resize::dispatch_pane_resize_mouse(
+                            &mut pane_resize,
+                            lay13_hit,
+                            kind,
+                            x,
+                            now_ms,
+                            viewport.0.saturating_sub(tab_reservation.x_offset()),
+                            viewport.0,
+                        );
+                        // Publish the live handle size on every dispatched
+                        // event so the boundary follows the pointer during the
+                        // first drag, before a width is committed.
+                        view.set_pane_handle_size(pane_resize.size());
+                        view.set_pane_resize_hover(pane_resize.hovered(), pane_resize.resizing());
+                        if let Some(width) = outcome.committed {
+                            pane_resize_active = true;
+                            view.set_pane_resize_width(width);
+                            if let Err(error) = crate::native_tab_resize::persist_pane_width(&state_path, width) {
+                                append_transcript(&mut transcript, format!("error: pane width: {error}"));
+                            }
+                        }
+                        tab_press = None;
+                        add_press = None;
+                        home_press = None;
+                        rail_search_press = None;
+                        tab_hovered = None;
+                        needs_paint = true;
+                        continue;
+                    }
                     let mut resize_consumed = false;
                     let mut commit_width = None;
                     if rail_resize.is_resizing() {

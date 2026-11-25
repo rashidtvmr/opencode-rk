@@ -9,6 +9,52 @@
   This is **not** captured-golden acceptance: no matched styled-cell/cursor
   captures were produced. Verdicts below are source-backed, not runtime-proven.
 
+## 2026-11-25 — LAY-13 right-pane resize gets a live producer (UI-PARITY-LAY13-RESIZE-PRODUCER-20261121)
+
+Dispatch-declared base `1632bdd0e0fa556f09c0b33ffcc9d0d1881dedc1`; selected
+upstream pin `450e7b92412c780a7b5a75226bb8d49aaca24e22`. The worktree Git
+metadata is outside this workspace's readable scope, so HEAD was not re-read;
+the base above is the one named by this dispatch (earlier draft notes in this
+file cite other SHAs and are superseded by it). The previously test-only
+`native_pane_resize` model is now consumed by the running TUI. This change is
+source/test-backed only — no installed-terminal or matched styled-cell golden
+was captured, and this worker does not self-accept. The upstream file/symbol
+mapping (`packages/tui/src/ui/pane-resize.ts`,
+`ui/pane-resize-handle.tsx`, `component/session-frame.tsx`) is reused from the
+exact-pin citations already in `crates/cli/src/native_pane_resize.rs`; the
+upstream checkout itself was not re-inspected in this bounded producer task.
+The task-cited gap evidence (`evidence/session-20261121/GAPS_ACTIONABLE.md`
+and `verify/batch-04-LAY-13-20.md`) is absent from this workspace, so the gap
+claim was taken from the dispatch text and the existing LAY-13 model/tests,
+not cross-checked against those specific files.
+
+| Piece | Live wiring |
+| --- | --- |
+| Mouse producer | `tui_entry.rs::native_loop` owns a `PaneResize` seeded from the persisted width. The mouse loop dispatches `on_mouse_down` / `on_mouse_drag` / `on_mouse_drag_end` and hover through the shared `native_tab_resize::dispatch_pane_resize_mouse`; `on_mouse_down` consults `double_click_armed`, so a second boundary press inside 300 ms resets to the live `defaultPaneWidth`. A modal/modifier ending an owned drag commits and persists at the pointer instead of dropping the width. |
+| Render-path placement | `native_view.rs::refresh_pane_handle` calls `native_pane_resize::frame_resize_handle` from the same `FrameDescriptor` geometry the shell composer uses, producing the 2-cell grab target (`zIndex 10`, `width=2`) and its 1-cell (`highlight="right"`) inner cell. `pane_resize_hit` uses that same painted rect. The handle size tracks the live producer on every frame — including during the first drag, before any width is committed — so the boundary follows the pointer; frame LAYOUT stays unreserved until a real resize so transcript columns are not blanked. |
+| Paint | `tui_entry.rs::paint_pane_resize_handle` fills the 2-cell target from `background.raised.base` and brightens only the 1-cell highlight from `background.raised.high` while hovered/resizing (`pane-resize-handle.tsx:23-30`), clipped to the viewport. |
+| Persistence | `native_tab_resize::{persist_pane_width, load_pane_width}` write/read `state["layout"]["paneWidth"]` (bounded, fail-closed). Only a real drag release or a double-click reset persists; a plain click on the band does not. This mutates the SAME `data_dir/state/kv.json` as every other TUI setting, so it uses a local copy of `native_ui_preferences`' hardened `StateLocation` pattern: anchored no-follow directory walk from `/`, no-follow file identity, private 0600 temp file, `fsync` + atomic `renameat`, and re-validation before replace — not raw `std::fs`. A symlinked/replaced path is refused and a crash mid-write cannot truncate the shared file. |
+| Tests | `native_tab_resize`: `clamp_and_fit_live_pane_width_roundtrip`, `drag_release_cancel_live_pane_resize_producer` (the exact shared dispatcher the loop runs, including beyond-bounds drags, the plain-click no-commit case and the strict double-click window), `pane_width_state_refuses_symlink_redirection`. `native_view::lay13_pane_resize_live_tests`: the live `render` paints the 2-cell/1-cell target, the committed width moves the boundary, the first-drag handle follows the pointer before commit, and resize/hide invalidate stale geometry. `tui_entry::lay13_pane_resize_paint_tests`: executes the exact viewport-clipping helper the live paint path calls. |
+
+**Paint evidence limit (kept honest).** `lay13_pane_resize_paint_tests` executes
+the clipping geometry of the live paint path, and the live `render` tests read
+back the painted 2-cell/1-cell handle, but no matched styled-cell capture or
+installed-terminal golden was captured. Styled colours and the completed drag
+are therefore source/test-backed only, not runtime-proven paint parity.
+
+**Remaining deviation (recorded, not hidden).** The live plugin/terminal right
+pane (LAY-10) still does not exist: `compose_shell`/`panel_open` have no
+production caller and oc2's dock is painted inside the composer, not as a
+docked right-side box. Consequently the handle is placed only for the dock
+panel producer, and the committed width is applied to frame layout only after
+an explicit drag or a persisted width — feeding the default half-width pane on
+every dock open would reserve columns that no live pane paints and blank real
+content. Full upstream parity (a handle for every docked terminal/panel pane,
+with the pane actually composed at the committed width) needs the LAY-10
+composition migration, which is outside this bounded producer task. LAY-13
+moves from `MODEL LANDED` to `LIVE PRODUCER (partial: dock panel)`, not to
+`ACCEPTED`.
+
 ## 2026-11-21 (re-verified 2026-11-22) — PAR-02 bridge inventory re-issued under the exact pin (PAR-24)
 
 Documentation-only task `UI-PARITY-PAR24-BRIDGE-INVENTORY-20261121` (base
@@ -352,7 +398,7 @@ goldens; this is source inspection plus the named focused tests.
 | `DIFF-001` | `BLOCKED` | `LANDED` | preference threaded live (`native_view.rs:97,2784-2790`), inline resolution `native_view_chat.rs:3557`, viewer route `tui_entry.rs:15616` |
 | `DIFF-003` | `BLOCKED` | `LANDED` | chunk virtualization live (same `visible_chunk_range` consumers) |
 | `LAY-11` | `REAL_GAP` | `LANDED` | `DiffPanelState`/`diff_panel_layout` live in `native_view.rs`, `native_view_layout.rs`, `native_pane_resize.rs`, `/diff` dispatch in `tui_entry.rs`; candidate `25fc5236` |
-| `LAY-13` | `REAL_GAP` | `MODEL LANDED` | `pane_resize_handle` live `native_pane_resize.rs:236,637` |
+| `LAY-13` | `REAL_GAP` | `LIVE PRODUCER (partial: dock panel)` | live handle in `native_view.rs::refresh_pane_handle` + `tui_entry.rs::paint_pane_resize_handle`; mouse/persistence producer in `native_loop`; see 2026-11-25 section above |
 | `THEME-13` | `REAL_GAP` | `LANDED` | `SystemThemeState` live `tui_entry.rs:9428,10479` |
 | `THEME-14` | `REAL_GAP` | `LANDED` | `SyntaxStyleArena` live `tui_entry.rs:10466-10468` |
 
@@ -826,7 +872,7 @@ This pass **finalizes** the following IDs and supersedes their earlier entries.
 | LAY-10 | `REAL_GAP` | 107/108 fullscreen threshold + tabs-hide rule model-complete (`native_pane_resize.rs:551/558/586`, `native_host.rs:684/691`) but `NativeHost::new` is `#[cfg(test)]`-only (`native_host.rs:755,772`); `NativeView` carries no plugin-panel/terminal pane state; seam `tui_entry.rs:8334` |
 | LAY-11 | `REAL_GAP` | Precedence single-valued island-only; seam `native_view_layout.rs:808 right_pane` |
 | LAY-12 | `REAL_GAP` | Enter/permission guard in unstepped `native_host.rs:324-433`; only cosmetic `set_rail_interactive` live |
-| LAY-13 | `REAL_GAP` | handle/drag/double-click in `native_pane_resize.rs:276,308`, test-only |
+| LAY-13 | `REAL_GAP` | live producer landed (partial): handle painted from `native_view.rs::refresh_pane_handle`, mouse dispatch + persistence in `tui_entry.rs::native_loop`; model `native_pane_resize.rs:276,308`; see 2026-11-25 section |
 | LAY-14 | `ALREADY_CORRECT` | Independent scroll live-wired; consumed `tui_entry.rs:10010,7160,10196` |
 | LAY-15 | `REAL_GAP` | Reserved action row const self-asserted only (`native_view_layout.rs:1898`), not painted live |
 | SIDE-01 | `ALREADY_CORRECT` | `native_sidebar.rs:48-88,1346-1385`; live `native_view.rs:3356-3574` |
@@ -1048,9 +1094,10 @@ MSG-001, MSG-002, MSG-003, MSG-005,
 TOOL-006, TOOL-011, DIFF-001, DIFF-003, FFI-02, FFI-03, FFI-04, FFI-06,
 FFI-07, FFI-08, FFI-11, THEME-13, THEME-14,
 DIALOG-07, DIALOG-13, DIALOG-14, DIALOG-15, DIALOG-17, DIALOG-18,
-LAY-10, LAY-11, LAY-13, MD-007, MD-008, MD-009, MEDIA-001`.
-(`CP-07`/`CP-09` moved to `LANDED` in wave-80; `TAB-21`, `THEME-08`,
-`DIALOG-06/08/09/16/19`, `DIFF-005`, `CP-34`, `CP-37` moved to `LANDED` in
+LAY-10, LAY-11, MD-007, MD-008, MD-009, MEDIA-001`.
+(`LAY-13` moved to `LIVE PRODUCER (partial: dock panel)` on 2026-11-25 — see
+top section and the per-ID rows. `CP-07`/`CP-09` moved to `LANDED` in wave-80;
+`TAB-21`, `THEME-08`, `DIALOG-06/08/09/16/19`, `DIFF-005`, `CP-34`, `CP-37` moved to `LANDED` in
 wave-81 — see the wave-81 section at the top. `PAR-07`, `PAR-09` and `DIFF-001`
 remain `UNCLEAR` pending a fresh trace check.)
 
@@ -1062,7 +1109,7 @@ remain `UNCLEAR` pending a fresh trace check.)
 | CP-09 | The composer border highlight (`prompt_highlight` `native_prompt_pane.rs:137`, `border_highlight` `:155`, `MetadataReveal`/`fade_alpha` `:693-737`) needs a live agent-color source; the live rail paints static `Slot::Border` (`tui_entry.rs:2822`). The agent catalogue parser extracts only name/description/read_only/aliases (`tui_entry.rs:5434-5473`, no `color`), and `set_composer_agent` carries name+variant only (`native_view.rs:1191/161`), so `agent_color` (`native_prompt_pane.rs:619`) has no producer. Needs a `color` field on the agent-catalogue contract plus a view setter. |
 | DIALOG-06..10 | Select/Prompt/Confirm controllers (`native_palette.rs:1251-1295,1922-1933`) are fully ported + tested, but the live dialog body is a generic placeholder (`native_view_dialogs.rs:1393-1511`) and the live event handler opens only `Permission` (`tui_entry.rs:7868-7874`); there is no live `Select`/`Prompt` producer or route into `DialogView::open_request`. Needs a live route/host for those dialog kinds. |
 | DIALOG-12..20 | The live dialog surface is `native_setup::Dialog` (`native_setup.rs:184`), and only the model-picker base rows are wired (`tui_entry.rs:8056`). Every assigned palette/settings/overlay/toast model has zero non-test callers and no producer for its driving facts: favorites/variants (`native_setup.rs:117`, `native_palette.rs:2344`), session-picker debounce/scope/armed-delete (`native_palette.rs:2505`), drill-down (`:1785`), MCP-status palette (`:2797`), numeric limits/experiments (`native_settings.rs:509/561`), stash/workspaces (`native_palette.rs:2999`), diff dialog (`native_view_dialogs.rs:3767`), overlay `ChromeModel::new` (`native_modal_layer.rs:775`), and the toast sink (`native_toast.rs:418`; `native_shell.rs:1755 set_toast` never called). |
-| LAY-10 / LAY-11 / LAY-13 | `panel_can_split`/`panel_presentation`/`panel_toggle_fullscreen` (`native_pane_resize.rs:551-586`), `right_pane` (`native_view_layout.rs:808`) and `pane_resize_handle`/`PaneResize` (`native_pane_resize.rs:276/308`) are test-only; the live render composes only the sidebar (`native_view.rs:3602`). The seam is the missing live plugin-panel/terminal producer `panel_open`/`terminal_selected` (`native_shell_frame.rs:122-124`). |
+| LAY-10 / LAY-11 / LAY-13 | LAY-13 is now a LIVE PRODUCER (partial: dock panel; see 2026-11-25 section): handle painted from `native_view.rs::refresh_pane_handle`, mouse dispatch/persistence in `tui_entry.rs::native_loop`. LAY-10/11 residual: `panel_can_split`/`panel_presentation`/`panel_toggle_fullscreen` (`native_pane_resize.rs:551-586`) and `right_pane` (`native_view_layout.rs:808`) still lack a live plugin-panel/terminal producer `panel_open`/`terminal_selected` (`native_shell_frame.rs:122-124`); the dock is painted inside the composer, not as a docked right-side box. |
 | PAR-09 | Live code/patch render is plain `sanitize_code` text (`native_view_chat.rs:1273`); no syntax-highlight `HighlightedText` producer (tree-sitter/syntect) exists, and `HighlightService::complete` (`opentui-bridge/src/highlight.rs:782`) has no live call site. |
 | PAR-10 | The live SSE consumer appends raw bytes to a draft `String` (`tui_entry.rs:917,920`) with no per-delta `stream_id`/`seq`, so `StreamAccumulator` (`native_transcript.rs:73`) / `TokenDelta` have no ordered-delta producer. |
 | PAR-19 | **stale (2026-11-07)** — the bounded-work model is consumed live by the diff viewer (`visible_chunk_range` + `placeholder_height`, `native_view_dialogs.rs:3722-3781` in both the split and virtual added-file branches). `relative_scroll_top` remains unused because that scroll area carries no virtual-root offset, making the raw `execute_scroll` already root-relative — an identity, not a missing producer. The remaining inline transcript patch is tail-anchored and bounded by `MAX_DIFF_LINES` plus the real `[diff truncated]` row. |
@@ -1246,8 +1293,10 @@ following as genuinely missing producers (not bounded wiring):
   blocked** (wave-112): the `RowMessage` model is the marker-era algorithm,
   which native sessions cannot drive (no persisted `Idle` rows); the live path
   is `project_with_turn_duration` + `AssistantFacts::tokens_per_second`.
-- `LAY-10` / `LAY-11` / `LAY-13` — no live plugin-panel/terminal producer feeding
-  `panel_open`/`terminal_selected` (`native_shell_frame.rs:122-124`).
+- `LAY-10` / `LAY-11` — no live plugin-panel/terminal producer feeding
+  `panel_open`/`terminal_selected` (`native_shell_frame.rs:122-124`). LAY-13 has
+  a live producer since 2026-11-25 (partial: dock panel; see top section) but
+  cannot reach full parity until the LAY-10 composition migration lands.
 
 `THEME-05` was reclassified `ALREADY_CORRECT`: upstream product code never calls
 the `state()` precedence combinator either (its only callers are upstream's own
