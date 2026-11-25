@@ -197,6 +197,16 @@ pub struct NativeView {
     /// row above the terminal bottom (`routes/home.tsx:109-116`, reduced by
     /// [`crate::native_home::form_overlay`]).
     global_forms: usize,
+    /// CP-22: the active session's daemon-reported working directory is
+    /// unavailable. Published from the live snapshot each painted frame;
+    /// false until a bound session actually reports a missing directory. This
+    /// CLI has no `currentLocation.error` fact, so directory absence is a
+    /// disclosed proxy (see `docs/ui-parity/PARITY_STATUS.md`).
+    session_location_missing: bool,
+    /// CP-22: `!disabled()` for the session route — whether it still owns
+    /// input. Published from live binding facts each painted frame; true by
+    /// default so callers that never run the loop keep the editable prompt.
+    session_input_enabled: bool,
     composer_variant: Option<String>,
     composer_model: Option<(String, String)>,
     composer_effort: Option<String>,
@@ -1393,6 +1403,8 @@ impl NativeView {
             context_usage_hit: None,
             home_plugins_failed: 0,
             global_forms: 0,
+            session_location_missing: false,
+            session_input_enabled: true,
             composer_variant: None,
             composer_model: None,
             composer_effort: None,
@@ -3185,11 +3197,12 @@ impl NativeView {
     }
 
     /// CP-22: resolve the live session composer slot through the shared
-    /// `native_status_rail::bottom_slot` precedence authority.
-    /// `composer_open` is the auxiliary composer/dock; a child session with no
-    /// forms also takes the auxiliary slot; `form_pending` is the global form
-    /// count. Upstream has no session-route location-missing or disabled fact
-    /// reaching this view, so those two inputs stay false (honest-capability).
+    /// `native_status_rail::bottom_slot` precedence authority. Every input is
+    /// a live fact, never a constant: the auxiliary composer/dock
+    /// (`dock.visible()`), a child session without forms, the live global-form
+    /// count (published each painted frame from the active form-dialog state),
+    /// pending permissions, the bound session's missing-directory fact and the
+    /// route's `!disabled()` fact while a session is bound.
     fn session_prompt_slot(&self, permission_pending: bool) -> crate::native_prompt_pane::PromptSlot {
         use crate::native_prompt_pane::PromptSlot;
         let facts = crate::native_status_rail::BottomFacts {
@@ -3197,8 +3210,8 @@ impl NativeView {
             child_session: self.parent_session,
             forms: self.global_forms,
             permissions: usize::from(permission_pending),
-            location_missing: false,
-            enabled: true,
+            location_missing: self.session_location_missing,
+            enabled: self.session_input_enabled,
         };
         match crate::native_status_rail::bottom_slot(&facts) {
             crate::native_status_rail::BottomSlot::Composer => PromptSlot::AuxiliaryComposer,
@@ -3361,14 +3374,16 @@ impl NativeView {
         self.home_plugins_failed = failed;
     }
 
-    /// Feed the Home global-forms count: `forms()` in `routes/home.tsx:36-38`,
-    /// the `"global"`-owner elicitation forms
-    /// (`packages/client/src/solid/data.ts:129-130`). No elicitation feed
-    /// reaches the cli yet — `crates/server/src/mcp_runtime.rs:178` exposes
-    /// captured MCP `elicitation/create` requests but nothing consumes them,
-    /// and no `.../form` route is registered (`crates/server/src/lib.rs:299`
-    /// has only the permission routes) — so production leaves this 0 and the
-    /// prompt stays enabled.
+    /// Feed the global-forms count: `forms()` in `routes/home.tsx:36-38` and
+    /// the form branch of the session composer Switch
+    /// (`routes/session/index.tsx:1622-1629`). The live loop publishes this
+    /// each painted frame from the active form-dialog state
+    /// (`view.dialogs.form()`), so a pending form owns the prompt slot rather
+    /// than an always-enabled constant. The `"global"`-owner MCP elicitation
+    /// feed (`packages/client/src/solid/data.ts:129-130`) is still unwired on
+    /// the cli (`crates/server/src/mcp_runtime.rs:178` captures
+    /// `elicitation/create` but nothing consumes it); the active form dialog is
+    /// the available live form-state source and is deliberately reused here.
     pub fn set_global_forms(&mut self, forms: usize) {
         self.global_forms = forms;
     }
@@ -3377,6 +3392,23 @@ impl NativeView {
     #[must_use]
     pub fn global_forms(&self) -> usize {
         self.global_forms
+    }
+
+    /// Feed the CP-22 location-missing fact. In this CLI the only live
+    /// location signal is the bound session's daemon-reported directory; a
+    /// missing directory is used as a proxy for upstream's `currentLocation.error`
+    /// (which is not exposed here). The approximation is disclosed in
+    /// `docs/ui-parity/PARITY_STATUS.md`.
+    pub fn set_session_location_missing(&mut self, missing: bool) {
+        self.session_location_missing = missing;
+    }
+
+    /// Feed the CP-22 route-enabled fact (`!disabled()`). A session route owns
+    /// input only while a session is bound; non-session routes are always
+    /// enabled. Defaults to true so callers that never run the live loop keep
+    /// the editable prompt.
+    pub fn set_session_input_enabled(&mut self, enabled: bool) {
+        self.session_input_enabled = enabled;
     }
 
     /// `Prompt disabled={forms().length > 0}` (`routes/home.tsx:102`) reduced
@@ -4919,34 +4951,58 @@ impl NativeView {
             center
         } else if self.session_route {
             let slot = self.session_prompt_slot(permission_rows.is_some());
-            // The live slot authority: only the Permission slot replaces the
-            // composer with the inline prompt. An open auxiliary composer/dock
-            // (or a child session without forms) wins the slot (upstream Switch
-            // at 1591-1660), so a queued permission is not painted over it.
+            // CP-22: the slot owns exactly one bottom surface. Permission,
+            // Form, LocationMissing and Hidden (a disabled route) each REPLACE
+            // the editable composer with their own surface (upstream Switch at
+            // `routes/session/index.tsx:1612-1658`); only `Prompt` and an open
+            // auxiliary composer keep the normal composer box. An open
+            // auxiliary composer/dock (or a child session without forms) still
+            // wins the slot, so no replacement is painted over it.
             let has_permission =
                 matches!(slot, crate::native_prompt_pane::PromptSlot::Permission);
+            let replaces_prompt = matches!(
+                slot,
+                crate::native_prompt_pane::PromptSlot::Permission
+                    | crate::native_prompt_pane::PromptSlot::Form
+                    | crate::native_prompt_pane::PromptSlot::LocationMissing
+                    | crate::native_prompt_pane::PromptSlot::Hidden
+            );
+            // CP-22: Form / LocationMissing paint a bounded notice in place of
+            // the composer — the editable draft is never rendered for these
+            // slots. The form notice uses the live active form's title when one
+            // is available, otherwise a generic pending label.
+            let slot_notice_rows: Vec<String> = match slot {
+                crate::native_prompt_pane::PromptSlot::Form => vec![self
+                    .dialogs
+                    .form()
+                    .map(|form| format!("form: {}", form.title()))
+                    .unwrap_or_else(|| "form pending".to_owned())],
+                crate::native_prompt_pane::PromptSlot::LocationMissing => {
+                    vec!["location unavailable".to_owned()]
+                }
+                _ => Vec::new(),
+            };
             let permission_rows = if has_permission { permission_rows } else { None };
-            // Upstream `SessionQuestion` (`permission.tsx:514-523`) renders the
-            // permission prompt inline at the conversation bottom with
-            // `maxHeight: 15` and REPLACES the composer (index.tsx Switch at
-            // 1610-1621: composer.open OR permission — never both). Reserve
-            // that bounded inline height BEFORE rendering the chat so the
-            // transcript foot is the prompt, not the composer footer, and do
-            // NOT append the composer metadata/blank separator when present.
-            let permission_height = has_permission.then(|| {
+            // Height the replacement surface reserves from the transcript foot
+            // BEFORE rendering the chat, so the transcript ends at the prompt
+            // (permission prompt / form / location notice) and never at the
+            // composer footer, and no composer metadata/separator is appended.
+            let replacement_height = if has_permission {
                 permission_rows
                     .map(|rows| rows.iter().take(15).count())
                     .unwrap_or(0)
-            });
+            } else {
+                slot_notice_rows.len().min(15)
+            };
             // Composer auxiliary dock (`routes/session/composer/index.tsx`).
             // Its rows share the body budget with the transcript and the
             // composer, so both renderers below are given the reduced height.
-            let dock = if has_permission {
+            let dock = if replaces_prompt {
                 None
             } else {
                 self.dock_block_for(width.saturating_sub(2 * route_inset))
             };
-            let queue_rows = if has_permission || !self.dock.queue_visible() {
+            let queue_rows = if replaces_prompt || !self.dock.queue_visible() {
                 Vec::new()
             } else {
                 self.queued_prompts
@@ -4956,7 +5012,7 @@ impl NativeView {
             // MSG-009: the staged revert card is part of the transcript foot
             // (`index.tsx:2254-2324`), so it shares the body budget with the
             // transcript and the composer, exactly like the dock/queue.
-            let revert_rows = if has_permission {
+            let revert_rows = if replaces_prompt {
                 Vec::new()
             } else {
                 self.session_revert
@@ -4976,9 +5032,9 @@ impl NativeView {
                 self.preview_strip_block()
             };
             let strip_height = strip.len();
-            let body_height = if let Some(permission_height) = permission_height {
+            let body_height = if replaces_prompt {
                 // The shared shell footer is still a non-prompt sibling.
-                height.saturating_sub(1).saturating_sub(permission_height)
+                height.saturating_sub(1).saturating_sub(replacement_height)
             } else {
                 self.session_body_height()
                     .saturating_sub(dock_height)
@@ -4987,7 +5043,7 @@ impl NativeView {
                     .saturating_sub(strip_height)
             };
             let mut body = if let Some(messages) = messages {
-                let (rows, markdown_spans) = if has_permission {
+                let (rows, markdown_spans) = if replaces_prompt {
                     self.chat.render_styled_without_prompt_with_spans_mode(inner_width as usize, body_height,
                         &self.workspace, messages, busy, &self.box_appearance, self.markdown_mode)
                 } else { self.chat.render_styled_with_spans_mode(
@@ -5012,7 +5068,7 @@ impl NativeView {
                     .map(|(text, _, _)| text)
                     .collect::<Vec<_>>()
             } else {
-                let rows = if has_permission {
+                let rows = if replaces_prompt {
                     self.chat.render_legacy_without_prompt(inner_width as usize, body_height,
                         &self.workspace, transcript, busy, &self.box_appearance)
                 } else { self.chat.render_legacy_styled(
@@ -5042,7 +5098,7 @@ impl NativeView {
                 self.layout.rows,
             );
             let mut body = body;
-            if prompt.rail && !has_permission {
+            if prompt.rail && !replaces_prompt {
                 let row = body.len().saturating_sub(2);
                 let inset = if crate::native_prompt_layout::prompt_inset(self.layout.cols) == 1 { " " } else { "  " };
                 // In-box `PromptMetadataRow` (`component/prompt/index.tsx:1856`);
@@ -5208,7 +5264,7 @@ impl NativeView {
                 .chat
                 .transcript_first_row()
                 .saturating_add(self.chat.transcript_viewport_rows());
-            let narrow_transcript = self.scrollbar_enabled && !has_permission;
+            let narrow_transcript = self.scrollbar_enabled && !replaces_prompt;
             let mut body: Vec<_> = body
                 .into_iter()
                 .enumerate()
@@ -5234,7 +5290,7 @@ impl NativeView {
             self.chat_row_classes.resize(body.len(), crate::native_view_chat::ChatRowClass::Blank);
             self.chat_text_bounds.resize(body.len(), None);
             self.chat_markdown_spans.resize(body.len(), Vec::new());
-            if self.scrollbar_enabled && !has_permission {
+            if self.scrollbar_enabled && !replaces_prompt {
                 if let Some(messages) = messages {
                     let viewport = self.chat.transcript_viewport_rows();
                     let total = self.chat.styled_message_rows_mode(
@@ -5268,9 +5324,24 @@ impl NativeView {
                 self.chat_row_classes.extend(std::iter::repeat_n(
                     crate::native_view_chat::ChatRowClass::Metadata, rows.len().min(15)));
                 self.chat_text_bounds.extend(std::iter::repeat_n(None, rows.len().min(15)));
+            } else if !slot_notice_rows.is_empty() {
+                // CP-22: a pending form / missing directory replaces the
+                // editable prompt with its notice, painted in the same bounded
+                // slot as the inline permission prompt and never alongside it.
+                let count = slot_notice_rows.len().min(15);
+                body.extend(
+                    slot_notice_rows
+                        .iter()
+                        .take(15)
+                        .map(|row| padded_inset(row, width, route_inset)),
+                );
+                self.chat_row_classes.extend(std::iter::repeat_n(
+                    crate::native_view_chat::ChatRowClass::Metadata, count));
+                self.chat_text_bounds.extend(std::iter::repeat_n(None, count));
             }
-            if has_permission {
-                // Permission prompt replaces the composer — no composer
+            if replaces_prompt {
+                // The owning slot (permission, form, missing location, or a
+                // disabled route) replaces the composer — no composer
                 // metadata / blank separator row beneath it (upstream Switch).
             } else if height >= 4 {
                 // STATE-003/004: the live footer feed. The error/retry/token
@@ -9030,6 +9101,93 @@ mod tests {
             view.session_prompt_slot(false),
             prompt_slot(false, false, false, false, false, false)
         );
+    }
+
+    // CP-22: the bottom slot's Form and LocationMissing branches REPLACE the
+    // editable prompt — the draft is not painted for either slot. The facts
+    // are live setters (fed by the loop from form-dialog state and the session
+    // snapshot); the notice owns the bounded bottom slot.
+    #[test]
+    fn cp22_dock_slot_renders_form_and_location_notices() {
+        use crate::native_prompt_pane::PromptSlot;
+        let mut view = NativeView::new(100, 32);
+        view.set_session_route(true);
+        let baseline = view.render_typed("cp22-draft", &[], false, &[]);
+        assert!(baseline.iter().any(|row| row.contains("cp22-draft")));
+        assert!(!baseline.iter().any(|row| row.contains("form pending")));
+        assert!(!baseline.iter().any(|row| row.contains("location unavailable")));
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::Prompt);
+
+        // Live global-form state takes the Form branch; the editable draft is
+        // replaced by the form notice.
+        view.set_global_forms(1);
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::Form);
+        let form_frame = view.render_typed("cp22-draft", &[], false, &[]);
+        assert!(
+            form_frame.iter().any(|row| row.contains("form pending")),
+            "a pending form owns the painted bottom slot: {form_frame:?}"
+        );
+        assert!(
+            !form_frame.iter().any(|row| row.contains("cp22-draft")),
+            "a pending form replaces the editable prompt: {form_frame:?}"
+        );
+
+        // A live missing-directory fact takes the LocationMissing branch.
+        view.set_global_forms(0);
+        view.set_session_location_missing(true);
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::LocationMissing);
+        let location_frame = view.render_typed("cp22-draft", &[], false, &[]);
+        assert!(
+            location_frame.iter().any(|row| row.contains("location unavailable")),
+            "a missing directory owns the painted bottom slot: {location_frame:?}"
+        );
+        assert!(
+            !location_frame.iter().any(|row| row.contains("cp22-draft")),
+            "a missing directory replaces the editable prompt: {location_frame:?}"
+        );
+    }
+
+    // CP-22: a disabled route takes the Hidden branch and removes the composer
+    // surface entirely; restoring the live enabled fact brings it back.
+    // Precedence still follows the shared bottom-slot authority and the live
+    // facts, not constants.
+    #[test]
+    fn cp22_dock_slot_hidden_route_removes_composer_and_precedence() {
+        use crate::native_prompt_pane::PromptSlot;
+        let mut view = NativeView::new(100, 32);
+        view.set_session_route(true);
+        let shown = view.render_typed("cp22-enabled-draft", &[], false, &[]);
+        assert!(shown.iter().any(|row| row.contains("cp22-enabled-draft")));
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::Prompt);
+
+        view.set_session_input_enabled(false);
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::Hidden);
+        let hidden = view.render_typed("cp22-enabled-draft", &[], false, &[]);
+        assert!(
+            !hidden.iter().any(|row| row.contains("cp22-enabled-draft")),
+            "a disabled route paints no editable prompt: {hidden:?}"
+        );
+        // Restoring the live enabled fact brings the composer back.
+        view.set_session_input_enabled(true);
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::Prompt);
+        let restored = view.render_typed("cp22-enabled-draft", &[], false, &[]);
+        assert!(
+            restored.iter().any(|row| row.contains("cp22-enabled-draft")),
+            "an enabled route paints the editable prompt again"
+        );
+
+        // Shared precedence: permission > form > location > hidden, while an
+        // open auxiliary composer still wins every fact.
+        view.set_session_input_enabled(false);
+        assert_eq!(view.session_prompt_slot(true), PromptSlot::Permission);
+        view.set_global_forms(1);
+        assert_eq!(view.session_prompt_slot(true), PromptSlot::Permission);
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::Form);
+        view.set_global_forms(0);
+        view.set_session_location_missing(true);
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::LocationMissing);
+        view.toggle_dock();
+        assert_eq!(view.session_prompt_slot(false), PromptSlot::AuxiliaryComposer);
     }
 
     // CP-01: an open auxiliary composer (the dock) wins the slot, so the live

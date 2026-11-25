@@ -9,6 +9,87 @@
   This is **not** captured-golden acceptance: no matched styled-cell/cursor
   captures were produced. Verdicts below are source-backed, not runtime-proven.
 
+## 2026-11-25 — CP-21 dock-row hover + CP-22 live prompt-slot surface (DOCK-SLOT)
+
+Task `UI-PARITY-CP21-22-DOCK-SLOT-20261121`. Base
+`26e9bd6ebd107be2d3f50062aae08aa84fac2b53`, read directly from this
+workspace's `.delivery-owner.json` `"base"` field and matching the dispatch's
+declared base. (An earlier draft of this section named a different base; that
+claim was withdrawn — neither the alternate hash nor any other hash appears in
+this workspace's lease record.) Upstream oracle
+`450e7b92412c780a7b5a75226bb8d49aaca24e22`. Two corrections in the live native
+path. The focused `cp21_` / `dock` checks are **owned by the trusted
+controller**; this worker did not run Cargo, builds, PTY or any test and no
+executed gate receipt is attached here, so no PASS is inferred from this prose.
+Still source-backed and asserted on rendered frame rows — **not**
+captured-golden acceptance.
+
+- **CP-21 (hover).** `chat_row_background` (`tui_entry.rs`) now gives the
+  queued-message dock row (`ChatRowClass::QueueDock`) the same hover arm as the
+  user card: `hover() ? decrease(background.raised.base) : background.raised.base`
+  (`routes/session/index.tsx:2485-2513`, expression mirrored from `:2427`).
+  The live hover producer `user_card_row_under_pointer` — the single helper
+  whose result is published as `PaintCtx.hovered_row` — now resolves `QueueDock`
+  rows as well as `UserCard`. This closes the earlier dead-code gap: previously
+  the helper filtered only `UserCard`, so no pointer fact could ever reach the
+  dock hover arm. New tests `cp21_queue_dock_hover_reaches_the_live_paint_path`
+  drives the production helper against a populated queue and asserts both the
+  resolved hover row and the exact per-row `chat_row_background_at` paint
+  (`panel` unhovered → `element` hovered);
+  `cp21_chat_row_background_queue_dock_hover_arm` asserts the same two colours
+  directly at the named `chat_row_background` function so the arm cannot
+  regress behind the inset-gated helper alone. Unhovered paints `raised.base`;
+  hovered paints the resolved `decrease(raised.base)` step.
+- **CP-21 deviation (explicit, not invented).** Upstream's *click* on the
+  queued dock opens the full queue-management view/dialog
+  (`index.tsx:2485-2513`). That affordance is **out of scope for this bounded
+  fix**: no queue-management dialog was added and no click handler was
+  fabricated to satisfy the checklist item. Only the observable hover state
+  named in the task is implemented; the "click opens queue management"
+  obligation remains unimplemented and is recorded here rather than left
+  implicit.
+- **CP-22 (prompt slot).** `NativeView::session_prompt_slot` no longer passes
+  constants for `location_missing`/`enabled`. It builds `BottomFacts` from live
+  state: `dock.visible()` (composer open), `parent_session` (child),
+  `global_forms` (published each painted frame from the active form-dialog
+  state via `view.dialogs.form()`), pending permissions,
+  `session_location_missing` and `session_input_enabled` (both published by the
+  live loop each frame). The resolved slot now REPLACES the editable composer
+  surface, not merely recolours a metadata/footer row: `Form`, `LocationMissing`
+  and `Hidden` all render through the `without_prompt` path so the draft is not
+  painted, reserve their bounded surface from the transcript foot, and suppress
+  the composer metadata/blank separator/footer. `Form` and `LocationMissing`
+  append their notice in that bounded slot. New tests
+  `cp22_dock_slot_renders_form_and_location_notices` and
+  `cp22_dock_slot_hidden_route_removes_composer_and_precedence` assert the draft
+  is **absent** for Form / LocationMissing / Hidden, that an enabled route
+  restores it, and that shared precedence holds. Limitation: in this native CLI
+  the form's fields are still rendered as their modal overlay; the slot paints
+  a form notice rather than re-hosting the full form fields inline (the task's
+  "set global_forms from live form state" option was taken). No captured-golden
+  parity is claimed.
+- **CP-22 disclosed approximation.** This CLI has no `currentLocation.error`
+  fact (`routes/session/index.tsx:1630-1641`). `session_location_missing` is
+  fed from the bound session's daemon-reported directory being absent on a
+  session route — the only available live location signal. This is a **proxy**:
+  a session row lacking a `directory` field paints "location unavailable" with
+  no actual daemon error. `session_input_enabled` is likewise a proxy for
+  upstream's exact `disabled()` predicate: it is true for a non-session route
+  and true on a session route only while a session is bound (`live.is_some()`).
+  Both are live facts rather than constants, but neither is the literal
+  upstream value; they are recorded here as approximations, not as exact
+  parity.
+- **Evidence / verification limits.** The task-cited evidence files
+  (`evidence/session-20261121/GAPS_ACTIONABLE.md` and
+  `evidence/session-20261121/verify/batch-11-CP-13-24.md`) are **absent** from
+  this workspace, so the gap claims could not be cross-checked against those
+  specific files. Reads of the pinned upstream at
+  `/Users/mymac/Projects/tmp/opencode` were rejected with
+  `permission.rejected: external_directory`, so every upstream line citation
+  above (and in the pre-existing table below) rests on earlier reviewed notes,
+  not on a fresh direct read by this worker. No test output, build receipt or
+  rendered-styled-cell capture is attached to this change.
+
 ## 2026-11-21 (re-verified 2026-11-22) — PAR-02 bridge inventory re-issued under the exact pin (PAR-24)
 
 Documentation-only task `UI-PARITY-PAR24-BRIDGE-INVENTORY-20261121` (base
@@ -671,7 +752,7 @@ evidence in `artifacts/verdicts/`).
 | `CP-25` | unrecorded | `ALREADY_CORRECT` | live dock status cells (`native_view.rs:1617-1623`) from `SubagentsTab::rows`; `status_label` "Running" (`native_children.rs:1176`); test `cp25_running_label_is_literal_without_progress`; upstream `subagents-tab.tsx:209` |
 | `CP-24`/`CP-26`/`CP-27`/`CP-28`/`CP-29` | unrecorded | `REAL_GAP` | tab/keymap/focus models exist but are unwired: `SubagentsTab` command/set_active (`native_children.rs:1620`), `SessionDock::set_shells` (`native_shell.rs:1244`), `TerminalsTab` (`native_dock.rs:1183`), `KeymapDefaults::upstream` (`native_composer.rs:1690`) and composer `PromptFocus` remount (`:1745`) all have no live consumer |
 | `CP-19`/`CP-20` | unrecorded | `ALREADY_CORRECT` | live `rail_spans` fit/hover role selection (`native_view.rs:4389`); tests `cp19_usage_outranks_shortcuts_at_the_fit_boundary`, `cp20_hover_and_disabled_hints_keep_their_shortcut_identity`; upstream `footer.tsx:55-88,146-155` |
-| `CP-21`/`CP-22`/`CP-23` | unrecorded | `ALREADY_CORRECT` | live queue dock rows (`tui_entry.rs:9104`, `native_view.rs:3703-3718`), prompt-slot precedence (`native_view.rs:3496-3503,3776-3783`) and dock title/hint (`native_view.rs:1091-1096,3641-3701`); tests `queue_dock_paints_only_the_published_active_session_rows`, `cp22_bottom_slot_precedence_covers_every_combination`, `cp23_title_and_hint_layout` |
+| `CP-21`/`CP-22`/`CP-23` | unrecorded | `ALREADY_CORRECT` | live queue dock rows (`tui_entry.rs:9104`, `native_view.rs:3703-3718`), prompt-slot precedence (`native_view.rs:3496-3503,3776-3783`) and dock title/hint (`native_view.rs:1091-1096,3641-3701`); tests `queue_dock_paints_only_the_published_active_session_rows`, `cp22_bottom_slot_precedence_covers_every_combination`, `cp23_title_and_hint_layout`. **2026-11-25 DOCK-SLOT follow-up:** CP-21 dock-row hover + CP-22 live location/enabled/form facts with rendered-frame prompt replacement added; see the dated section near the top. CP-21 click/queue-management remains an explicit out-of-scope deviation. |
 
 **Checklist coverage.** As of this wave **all 223 items carry a verdict row**
 (docs + `artifacts/verdicts/`), so the verification census is complete. The

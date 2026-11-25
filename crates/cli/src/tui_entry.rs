@@ -3910,7 +3910,12 @@ fn chat_row_background(class: Option<&crate::native_view_chat::ChatRowClass>, ro
         // `element` is the resolved raised.high surface, the same
         // `decrease(raised.base)` step (`native_theme_runtime.rs`).
         Some(ChatRowClass::UserCard) => Some(if is_hovered { element } else { panel }),
-        Some(ChatRowClass::QueueDock) => Some(panel),
+        // CP-21: the queued-message dock row shares the user-message hover
+        // treatment (`routes/session/index.tsx:2485-2513`, the same expression
+        // as `:2427`): `hover() ? theme.decrease(theme.background.raised.base)
+        // : theme.background.raised.base`. `element` is the resolved
+        // `decrease(raised.base)` step, `panel` the unhovered raised.base.
+        Some(ChatRowClass::QueueDock) => Some(if is_hovered { element } else { panel }),
         Some(ChatRowClass::AssistantCard) => Some(root),
         Some(ChatRowClass::SystemCard) => Some(element),
         Some(ChatRowClass::DiffAdded) => Some(diff.map_or(Rgba::new(20, 70, 35, 255), |diff| diff.added_background)),
@@ -4428,6 +4433,99 @@ mod chat_surface_inset_tests {
             user_card_row_under_pointer(&view, x, u16::try_from(row).unwrap()),
             Some(row),
             "the stale row no longer resolves to a card"
+        );
+    }
+
+    /// CP-21: the queued-message dock row's hover state is reachable from the
+    /// live pointer path, not just a synthetic `is_hovered` argument. The same
+    /// helper that feeds `PaintCtx.hovered_row` now resolves `QueueDock` rows,
+    /// and the exact per-row paint pass deepens them one raised-base step.
+    #[test]
+    fn cp21_queue_dock_hover_reaches_the_live_paint_path() {
+        use crate::native_view_chat::{ChatRowClass, QueuedPrompt};
+        let root = Rgba::rgb(10, 10, 10);
+        let panel = Rgba::rgb(20, 20, 20);
+        let element = Rgba::rgb(30, 30, 30);
+        let mut view = crate::native_view::NativeView::new(120, 40);
+        view.set_session_route(true);
+        view.set_queued_prompts([QueuedPrompt {
+            id: "queued-cp21".to_owned(),
+            text: "queued hover target".to_owned(),
+        }]);
+        let frame = view.render_typed("draft", &[], false, &[]);
+        let row = view
+            .chat_row_classes()
+            .iter()
+            .position(|class| *class == ChatRowClass::QueueDock)
+            .expect("a queued dock row is published");
+        assert!(
+            frame.iter().any(|line| line.contains("1 queued")),
+            "the queue summary paints: {frame:?}"
+        );
+        let presentation = view.presentation();
+        let inset = presentation.main_padding.min(presentation.main_width / 2);
+        let x = presentation.main_offset + inset;
+        // The production hover producer (feeds `PaintCtx.hovered_row`) now
+        // resolves the dock row, so a real pointer fact reaches the paint pass.
+        assert_eq!(
+            user_card_row_under_pointer(&view, x, u16::try_from(row).unwrap()),
+            Some(row),
+            "the queued dock row is hoverable from the live pointer helper"
+        );
+        // The exact call `native_paint` makes for that row with the derived
+        // hover fact: unhovered raised.base (`panel`), hovered decrease step
+        // (`element`).
+        let base = chat_row_background_at(
+            view.chat_row_classes().get(row),
+            presentation,
+            u32::from(x),
+            root,
+            panel,
+            element,
+            None,
+            false,
+        );
+        let hovered = chat_row_background_at(
+            view.chat_row_classes().get(row),
+            presentation,
+            u32::from(x),
+            root,
+            panel,
+            element,
+            None,
+            true,
+        );
+        assert_eq!(base, Some(panel), "unhovered dock row keeps raised.base");
+        assert_eq!(
+            hovered,
+            Some(element),
+            "hovered dock row deepens to decrease(raised.base)"
+        );
+    }
+
+    /// CP-21 (direct arm): `chat_row_background` itself gives the queued dock
+    /// row the same `hover() ? decrease(raised.base) : raised.base` treatment
+    /// as the user card (`routes/session/index.tsx:2485-2513`, mirroring
+    /// `:2427`). `element` is the resolved `decrease(raised.base)` step;
+    /// `panel` is unhovered `raised.base`. Asserted at the named function so a
+    /// later refactor that drops the `QueueDock` arm cannot pass only through
+    /// the inset-gated helper above.
+    #[test]
+    fn cp21_chat_row_background_queue_dock_hover_arm() {
+        use crate::native_view_chat::ChatRowClass;
+        let root = Rgba::rgb(10, 10, 10);
+        let panel = Rgba::rgb(20, 20, 20);
+        let element = Rgba::rgb(30, 30, 30);
+        let dock = Some(&ChatRowClass::QueueDock);
+        assert_eq!(
+            chat_row_background(dock, root, panel, element, None, false),
+            Some(panel),
+            "an unhovered queued dock row paints raised.base"
+        );
+        assert_eq!(
+            chat_row_background(dock, root, panel, element, None, true),
+            Some(element),
+            "a hovered queued dock row paints the raised-base decrement"
         );
     }
 
@@ -6689,10 +6787,14 @@ fn completion_row_bg(
 }
 
 #[cfg(feature = "native")]
-/// Frame row of the transcript `UserCard` under `(x, y)`, or `None` when the
-/// pointer is off the main column or over a non-UserCard row. Shared by the
-/// live mouse-move arm and the per-frame hover refresh so the inset ownership
-/// can never desync (`routes/session/index.tsx:2390` `onMouseOver`).
+/// Frame row of a hoverable chat card under `(x, y)`, or `None` when the
+/// pointer is off the main column or over a row with no hover state. Both the
+/// transcript `UserCard` (`routes/session/index.tsx:2427`) and the queued
+/// message dock row (`index.tsx:2485-2513`) deepen one raised-base step on
+/// hover, so both must resolve here: this is the single hover fact the live
+/// mouse-move arm and the per-frame refresh publish through
+/// `PaintCtx.hovered_row`, which the per-row paint pass gates on. Restricting
+/// this filter to `UserCard` made the dock hover arm unreachable dead code.
 fn user_card_row_under_pointer(
     view: &crate::native_view::NativeView,
     x: u16,
@@ -6709,6 +6811,7 @@ fn user_card_row_under_pointer(
             matches!(
                 view.chat_row_classes().get(*row),
                 Some(crate::native_view_chat::ChatRowClass::UserCard)
+                    | Some(crate::native_view_chat::ChatRowClass::QueueDock)
             )
         })
 }
@@ -13539,6 +13642,21 @@ fn native_loop(
                         .as_ref()
                         .map(|semantic| crate::native_prompt_pane::prompt_surface(semantic).rgba),
                 );
+                // CP-22: publish the live bottom-slot facts BEFORE this frame
+                // resolves `session_prompt_slot`. The form count is the live
+                // active form-dialog state; the location fact is the bound
+                // session's daemon-reported directory (a disclosed proxy for
+                // upstream's `currentLocation.error`, which this CLI does not
+                // expose); `enabled` is the route's `!disabled()` — a session
+                // route owns input only while a session is bound. All three
+                // replace former constants so Form / LocationMissing / Hidden
+                // are reachable and alter the rendered bottom surface.
+                let live_forms = usize::from(view.dialogs.form().is_some());
+                view.set_global_forms(live_forms);
+                let location_missing = session_route
+                    && live.as_ref().is_some_and(|snapshot| snapshot.directory.is_none());
+                view.set_session_location_missing(location_missing);
+                view.set_session_input_enabled(!session_route || live.is_some());
                 // Busy reflects only the worker that owns the CURRENT binding;
                 // a stale (superseded) worker never shows busy here.
                 // Event draining above may settle and remove the worker during
@@ -13772,7 +13890,8 @@ fn native_loop(
             // Re-derive the transcript hover from the last pointer cell
             // against the layout just rendered, so a scroll, resize or
             // transcript mutation cannot leave a stale highlighted card while
-            // the pointer is stationary (`routes/session/index.tsx:2390`).
+            // the pointer is stationary (`routes/session/index.tsx:2390`); the
+            // shared helper also resolves CP-21 queued-dock rows (`:2485-2513`).
             hovered_row = last_pointer
                 .and_then(|(px, py)| user_card_row_under_pointer(&view, px, py));
             // DIALOG-20 crash half: the frame paint is the one loop region
@@ -15446,13 +15565,15 @@ fn native_loop(
                         if view.dock_hover(x, y, &draft) {
                             needs_paint = true;
                         }
-                        // User-message hover (`routes/session/index.tsx:2390`
-                        // `onMouseOver`): the pointer hover fact belongs to a
-                        // `UserCard` transcript row inside the main column,
-                        // with the same inset ownership as
-                        // `chat_row_background_at`; leaving the card (or any
-                        // non-UserCard row) clears it, exactly like upstream's
-                        // per-card `onMouseOut` (`:2391-2395`).
+                        // Card hover (`routes/session/index.tsx:2390` and the
+                        // queued dock at `:2485-2513`): the pointer hover fact
+                        // belongs to a `UserCard` transcript row or a
+                        // `QueueDock` row inside the main column, with the same
+                        // inset ownership as `chat_row_background_at`; leaving
+                        // the card (or any non-hoverable row) clears it, exactly
+                        // like upstream's per-card `onMouseOut` (`:2391-2395`).
+                        // CP-21: `QueueDock` is included so the dock's
+                        // raised-base decrement hover arm is reachable.
                         let row_under_pointer = user_card_row_under_pointer(&view, x, y);
                         if hovered_row != row_under_pointer {
                             hovered_row = row_under_pointer;
