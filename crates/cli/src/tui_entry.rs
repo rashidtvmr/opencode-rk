@@ -12251,6 +12251,16 @@ fn native_loop(
         TabReservation::VERTICAL_WIDTH,
         cols.min(u32::from(u16::MAX)) as u16,
     );
+    // LAY-13: live right-pane resize state for the docked `/diff` panel. The
+    // clamp basis is the available width; `from_mouse` maps pointer cells from
+    // the terminal width. There is no on-disk `layout.paneWidth` key yet, so
+    // the committed width starts at the upstream default and is persisted in
+    // this live state (installed into `NativeView` on every commit).
+    let mut pane_resize = crate::native_pane_resize::PaneResize::new(
+        cols,
+        cols,
+        Some(crate::native_view_layout::default_pane_width(cols)),
+    );
     let (cli_theme, cli_theme_diagnostics) =
         crate::native_ui_preferences::UiPreferences::cli_theme(
             cli_path.as_deref(),
@@ -16704,6 +16714,7 @@ fn native_loop(
                     && import_dialog.as_ref().is_none_or(|import| !import.is_open());
                 if !resize_allowed || modifiers != 0 {
                     rail_resize.cancel();
+                    pane_resize.cancel();
                 } else {
                     let now_ms = animation_start.now_ms();
                     let mut resize_consumed = false;
@@ -16735,6 +16746,65 @@ fn native_loop(
                                 append_transcript(&mut transcript, format!("error: tab rail width: {error}"));
                             }
                         }
+                        needs_paint = true;
+                        continue;
+                    }
+                    // LAY-13: live right-pane resize handle (docked `/diff`
+                    // panel). The painted 2-cell target is the only grab band;
+                    // drag clamps live, release commits once, and the committed
+                    // width is installed into the view for the next frame so
+                    // the dock and the handle follow it. This mirrors the
+                    // rail-resize ownership above (`pane-resize.ts:49-76`).
+                    let mut pane_consumed = false;
+                    let mut pane_commit: Option<u16> = None;
+                    if pane_resize.resizing() {
+                        match kind {
+                            1 => { pane_resize.on_mouse_drag(x); pane_consumed = true; }
+                            2 => {
+                                pane_resize.on_mouse_drag_end(x, now_ms);
+                                pane_commit = pane_resize.last_commit();
+                                pane_consumed = true;
+                            }
+                            7 => { pane_resize.on_mouse_over(); pane_consumed = true; }
+                            _ => pane_resize.cancel(),
+                        }
+                    } else if let Some((hx, hy, hw, hh)) = view.resize_handle_hit() {
+                        let in_handle = x >= hx
+                            && x < hx.saturating_add(hw)
+                            && y >= hy
+                            && y < hy.saturating_add(hh);
+                        if kind == 0 && in_handle {
+                            // The 300 ms latch is consulted on the press, before
+                            // `on_mouse_down` consumes it (`pane-resize.ts:52,63-64`).
+                            let reset_armed = pane_resize.double_click_armed(now_ms);
+                            pane_resize.on_mouse_down(
+                                crate::native_pane_resize::PaneMouseButton::Left,
+                                now_ms,
+                            );
+                            pane_consumed = true;
+                            if reset_armed {
+                                // Double-click reset commits immediately without
+                                // starting a drag; the latch is consumed once.
+                                pane_commit =
+                                    pane_resize.last_commit().or(Some(pane_resize.preferred()));
+                            }
+                        } else if kind == 7 && in_handle {
+                            pane_resize.on_mouse_over();
+                            pane_consumed = true;
+                        } else if kind == 7 && pane_resize.hovered() {
+                            pane_resize.on_mouse_out();
+                            pane_consumed = true;
+                        }
+                    }
+                    if pane_consumed {
+                        let width = pane_commit.unwrap_or_else(|| pane_resize.size());
+                        let active = pane_resize.resizing() || pane_resize.hovered();
+                        view.set_pane_resize(width, active);
+                        tab_press = None;
+                        add_press = None;
+                        home_press = None;
+                        rail_search_press = None;
+                        tab_hovered = None;
                         needs_paint = true;
                         continue;
                     }

@@ -377,6 +377,24 @@ pub struct NativeView {
     /// Frame reservation owned by the live session-tab shell.
     tab_reservation: TabReservation,
     markdown_mode: crate::markdown_runs::MarkdownMode,
+    /// LAY-13: live right-pane resize producer for the docked `/diff` panel.
+    /// `docked_pane_width` is the width committed by the `PaneResize` state
+    /// machine (display-clamped by `clamp_session_pane_width`). It feeds both
+    /// `presentation()` and the painted frame so the dock, the handle and the
+    /// pointer hit band all share one geometry source. A wider frame restores
+    /// the committed value instead of the width it only clamped for display.
+    docked_pane_width: u16,
+    /// LAY-13: true while the handle is hovered or a drag is active. Upstream
+    /// paints the 1-cell highlight only in those two states
+    /// (`ui/pane-resize-handle.tsx:27-29`).
+    resize_handle_highlight: bool,
+    /// LAY-13: painted 2-cell grab target `(x, y, width, height)` in absolute
+    /// frame coordinates, published only while a docked panel owns the right
+    /// pane. Cleared on resize/route change so a stale band can never be
+    /// grabbed (`component/session-frame.tsx:381-384`).
+    resize_handle_hit: Option<(u16, u16, u16, u16)>,
+    /// LAY-13: painted 1-cell highlight `(x, y)` inside the target.
+    resize_highlight_cell: Option<(u16, u16)>,
 }
 
 #[cfg(test)]
@@ -1509,6 +1527,10 @@ impl NativeView {
             sidebar_content_height: 0,
             tab_reservation: TabReservation::default(),
             markdown_mode: crate::markdown_runs::MarkdownMode::Rendered,
+            docked_pane_width: crate::native_view_layout::default_pane_width(cols),
+            resize_handle_highlight: false,
+            resize_handle_hit: None,
+            resize_highlight_cell: None,
         }
     }
 
@@ -1523,6 +1545,8 @@ impl NativeView {
             self.footer_hit = None;
             self.context_usage_hit = None;
             self.live_footer_hit = None;
+            self.resize_handle_hit = None;
+            self.resize_highlight_cell = None;
             self.invalidate_chat_hover();
         }
         self.tab_reservation = reservation;
@@ -1544,6 +1568,44 @@ impl NativeView {
         self.tab_reservation
     }
 
+    /// LAY-13: the committed docked-pane width, clamped for the current
+    /// available width (`clampSessionPaneWidth`, `ui/layout.ts:22-26`). The
+    /// clamp is display-only: the stored value survives a reflow so a wider
+    /// frame restores the committed width.
+    #[must_use]
+    fn pane_width_for(&self, available: u16) -> u16 {
+        crate::native_view_layout::clamp_session_pane_width(self.docked_pane_width, available)
+    }
+
+    /// LAY-13: install the live resize state. `width` is the `PaneResize::size()`
+    /// of the input-loop state machine and `active` is hovered-or-resizing.
+    /// Both `presentation()` and the painted frame read these on the next
+    /// render, so the pointer hit band can never disagree with the dock.
+    pub fn set_pane_resize(&mut self, width: u16, active: bool) {
+        self.docked_pane_width = width;
+        self.resize_handle_highlight = active;
+    }
+
+    /// LAY-13: the committed docked-pane width (pre-clamp).
+    #[must_use]
+    pub fn docked_pane_width(&self) -> u16 {
+        self.docked_pane_width
+    }
+
+    /// LAY-13: the painted 2-cell handle target `(x, y, width, height)` in
+    /// absolute frame coordinates, or `None` when no docked panel owns the
+    /// right pane (fullscreen/sidebar/narrow).
+    #[must_use]
+    pub fn resize_handle_hit(&self) -> Option<(u16, u16, u16, u16)> {
+        self.resize_handle_hit
+    }
+
+    /// LAY-13: the painted 1-cell highlight `(x, y)` inside the target.
+    #[must_use]
+    pub fn resize_highlight_cell(&self) -> Option<(u16, u16)> {
+        self.resize_highlight_cell
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.mcp_hit.clear();
         self.mcp_toggle_hit = None;
@@ -1552,6 +1614,8 @@ impl NativeView {
         self.context_usage_hit = None;
         self.live_footer_hit = None;
         self.prompt_footer_hit = None;
+        self.resize_handle_hit = None;
+        self.resize_highlight_cell = None;
         self.sidebar_content_height = 0;
         self.invalidate_chat_hover();
         self.layout = Layout::new(cols, rows);
@@ -3346,7 +3410,7 @@ impl NativeView {
                 self.layout.rows,
                 true,
                 self.diff_panel.fullscreen_requested,
-                crate::native_view_layout::default_pane_width(
+                self.pane_width_for(
                     self.layout.cols.saturating_sub(self.tab_reservation.x_offset()),
                 ),
             );
@@ -5134,6 +5198,10 @@ impl NativeView {
         self.chat_markdown_spans.clear();
         self.transcript_scrollbar = None;
         self.sidebar_scrollbar = None;
+        // LAY-13: the handle geometry is rebuilt from this frame only; a frame
+        // that early-returns must not leave a stale grab band published.
+        self.resize_handle_hit = None;
+        self.resize_highlight_cell = None;
         self.chat.set_markdown_mode(self.markdown_mode);
         self.chat.set_terminal_width(self.layout.cols);
         self.chat.set_terminal_height(self.layout.rows);
@@ -6142,6 +6210,63 @@ impl NativeView {
             if let Some(scrollbar) = self.transcript_scrollbar.as_mut() {
                 scrollbar.x = scrollbar.x.saturating_add(self.tab_reservation.x_offset());
                 scrollbar.y = scrollbar.y.saturating_add(self.tab_reservation.y_offset());
+            }
+        }
+        // LAY-13: paint the live right-pane resize handle for the docked
+        // `/diff` panel. The handle is placed from the SAME frame descriptor
+        // arithmetic as upstream (`session-frame.tsx:381-384`): a 2-cell target
+        // straddling the session/dock boundary, with exactly one highlighted
+        // cell that paints `background.raised.high` only while hovered or
+        // resizing (`ui/pane-resize-handle.tsx:12-30`). Publishing the target
+        // here makes painting, hover and the input hit band one geometry fact.
+        if self.diff_panel.open {
+            let available = self
+                .layout
+                .cols
+                .saturating_sub(self.tab_reservation.x_offset());
+            let size = self.pane_width_for(available);
+            let mut shell_input =
+                crate::native_shell_frame::ShellFrameInput::new(self.layout.cols, self.layout.rows);
+            shell_input.tabs_width = self.tab_reservation.x_offset();
+            shell_input.tabs_height = self.tab_reservation.y_offset();
+            shell_input.panel_open = true;
+            shell_input.pane_width = size;
+            let shell = crate::native_shell_frame::compose_shell(&shell_input);
+            if let Some(target) = crate::native_pane_resize::frame_resize_handle(
+                &shell,
+                false,
+                crate::native_pane_resize::HandleHighlight::Right,
+            ) {
+                if target.target.width > 0 {
+                    self.resize_handle_hit = Some((
+                        target.target.x,
+                        target.target.y,
+                        target.target.width,
+                        target.target.height,
+                    ));
+                }
+                if target.paints_highlight(self.resize_handle_highlight, self.resize_handle_highlight)
+                    && target.highlight.width > 0
+                {
+                    let x = target.highlight.x;
+                    let width = target.highlight.width;
+                    let top = target.highlight.y;
+                    let bottom = top.saturating_add(target.highlight.height);
+                    self.resize_highlight_cell = Some((x, top));
+                    // One raised cell per frame row; the region role resolves
+                    // to `Slot::BackgroundPanel` (upstream `raised.high`) while
+                    // the cell text stays blank, exactly like the handle box.
+                    for row in top..bottom {
+                        self.ui_regions.push(crate::native_ui_style::Region {
+                            x,
+                            y: row,
+                            width,
+                            role: crate::native_ui_style::Role::Action,
+                            detail_from: None,
+                            modal: false,
+                        });
+                    }
+                }
             }
         }
         if let Some((left, row, button_width)) = self.send_button_region(draft) {
@@ -14856,5 +14981,92 @@ mod composer_metadata_reveal_tests {
         view.set_global_forms(0);
         view.set_session_location_missing(true);
         assert!(view.composer_muted(), "a missing location mutes the prompt");
+    }
+}
+
+/// LAY-13: live right-pane resize producer. The model in `native_pane_resize`
+/// already carries the tested clamp/drag/double-click semantics; these tests
+/// prove the LIVE render publishes the painted target and that a committed
+/// width persists into the frame geometry across a reflow.
+#[cfg(test)]
+mod lay13_live_resize_producer_tests {
+    use super::NativeView;
+    use crate::native_pane_resize::{PaneMouseButton, PaneResize};
+
+    fn open_panel(cols: u16, rows: u16) -> NativeView {
+        let mut view = NativeView::new(cols, rows);
+        view.set_session_route(true);
+        assert!(view.toggle_diff_panel(Some("--- a/x\n+++ b/x\n+new();".to_owned()), false));
+        view
+    }
+
+    /// The docked `/diff` panel publishes a 2-cell target for the full frame
+    /// height and a 1-cell highlight that paints only while active. Both come
+    /// from `frame_resize_handle` (the same descriptor arithmetic upstream
+    /// uses), so the painted target and the pointer band cannot disagree.
+    #[test]
+    fn lay13_clamp_and_fit_paints_two_cell_target_and_one_cell_highlight_live() {
+        let mut view = open_panel(160, 24);
+        let _ = view.render("draft", &[], false, &[]);
+        let hit = view.resize_handle_hit().expect("docked panel paints a handle");
+        // default_pane_width(160) = 80, so left = 160 - 80 - 1 = 79.
+        assert_eq!(hit, (79, 0, 2, 24), "2-cell target spanning the frame box");
+        assert!(view.resize_highlight_cell().is_none(), "idle handle has no highlight");
+
+        // Hover/resize arms the single raised cell, painted every frame row.
+        view.set_pane_resize(80, true);
+        let frame = view.render("draft", &[], false, &[]);
+        assert_eq!(view.resize_highlight_cell(), Some((80, 0)));
+        let raised = view
+            .ui_regions()
+            .iter()
+            .filter(|region| {
+                region.x == 80
+                    && region.width == 1
+                    && region.role == crate::native_ui_style::Role::Action
+            })
+            .count();
+        assert_eq!(raised, frame.len(), "exactly one highlight cell per row");
+        // The 2-cell target and the 1-cell highlight share one boundary.
+        assert_eq!(hit.0 + 1, view.resize_highlight_cell().unwrap().0);
+    }
+
+    /// A drag beyond bounds clamps, release commits once, and the committed
+    /// width persists into the frame. A later narrower reflow display-clamps
+    /// the dock without overwriting the stored value.
+    #[test]
+    fn lay13_drag_release_cancel_persists_committed_width_live() {
+        let mut pane = PaneResize::new(160, 160, Some(80));
+        assert!(pane.on_mouse_down(PaneMouseButton::Left, 1_000));
+        // From the left edge: from_mouse(0) = 159, clamped to the 116 upper
+        // bound of a 160-wide panel (`clamp_session_pane_width`).
+        assert!(pane.on_mouse_drag(0));
+        assert_eq!(pane.preferred(), 116);
+        assert!(pane.on_mouse_drag_end(0, 1_100));
+        let committed = pane.last_commit().expect("a drag commits on release");
+        assert_eq!(committed, 116);
+        assert_eq!(pane.commits(), 1);
+
+        let mut view = open_panel(160, 24);
+        view.set_pane_resize(committed, false);
+        let _ = view.render("draft", &[], false, &[]);
+        assert_eq!(view.docked_pane_width(), committed, "committed width persisted");
+        assert_eq!(view.presentation().sidebar_width, 116, "dock follows the commit");
+        let hit = view.resize_handle_hit().unwrap();
+        assert_eq!(hit.0, 160 - committed - 1, "handle follows the committed dock");
+
+        // A narrower frame clamps the dock for display but keeps the stored
+        // value, so a later wide frame restores the committed width.
+        let mut narrow = open_panel(140, 24);
+        narrow.set_pane_resize(committed, false);
+        let _ = narrow.render("draft", &[], false, &[]);
+        assert_eq!(narrow.presentation().sidebar_width, 96, "display clamp");
+        assert_eq!(narrow.docked_pane_width(), committed, "stored value survives");
+
+        // A cancelled drag commits nothing and leaves the persisted width.
+        assert!(pane.on_mouse_down(PaneMouseButton::Left, 2_000));
+        pane.cancel();
+        assert_eq!(pane.last_commit(), Some(committed));
+        assert!(!pane.double_click_armed(2_001), "cancel clears the double-click latch");
     }
 }
