@@ -545,6 +545,29 @@ fn sync_focus_after_release(
     }
 }
 
+/// FFI-09 live drag-autoscroll direction from the last painted transcript
+/// viewport (audit [S1], `ScrollBox.ts:510-712`). A pointer held in the top
+/// edge band scrolls up (-1), the bottom edge band scrolls down (+1), the
+/// middle never autoscrolls (0). Geometry comes from the rendered scrollbar so
+/// the band matches the exact viewport the pointer is over; when the bar is
+/// hidden the content fits and there is nothing to autoscroll.
+#[cfg(feature = "native")]
+fn drag_autoscroll_direction(view: &crate::native_view::NativeView, y: u16) -> i32 {
+    const EDGE_ROWS: u16 = 3;
+    let Some(bar) = view.transcript_scrollbar() else {
+        return 0;
+    };
+    let top = bar.y;
+    let bottom = bar.y.saturating_add(bar.height);
+    if y >= top && y < top.saturating_add(EDGE_ROWS).min(bottom) {
+        -1
+    } else if y < bottom && y >= bottom.saturating_sub(EDGE_ROWS).max(top) {
+        1
+    } else {
+        0
+    }
+}
+
 /// LAY-11 / LAY-12 live-view tests against the pinned OpenCode
 /// `450e7b92412c780a7b5a75226bb8d49aaca24e22` right-pane precedence and focus
 /// guard model (`component/session-frame.tsx:86-120,287-318`). These drive a
@@ -11707,6 +11730,14 @@ fn native_loop(
     // route is durable before the user changes anything.
     let mut saved_tabs = crate::native_navigation::PersistedTabs::default();
     let mut selection = crate::native_text_selection::TextSelection::default();
+    // FFI-09 live: one shared scroll model routes every transcript wheel delta
+    // and drag-autoscroll step (fraction retention, capped acceleration,
+    // shift-axis swap, bounded time-based autoscroll). Clocks gate the per-
+    // gesture idle reset and the drag frame delta against the frame clock.
+    let mut scroll_model = crate::native_view_chat::LiveScrollController::new();
+    const WHEEL_IDLE_MS: u64 = 400;
+    let mut last_wheel_ms: u64 = 0;
+    let mut last_drag_ms: u64 = 0;
     // Setup is an action from Home, not a mandatory startup modal. In
     // particular, custom-provider discovery must never steal composer input.
     let mut dialog = native_setup::Dialog::None;
@@ -17892,9 +17923,30 @@ fn native_loop(
                 }
                 match kind {
                     0 => {
+                        scroll_model.idle();
+                        last_drag_ms = animation_start.now_ms();
                         selection.press(u32::from(x), u32::from(y));
                     }
-                    1 => selection.drag(u32::from(x), u32::from(y)),
+                    1 => {
+                        selection.drag(u32::from(x), u32::from(y));
+                        // FFI-09 live: a drag held in a transcript edge band
+                        // autoscrolls on the shared time-based, bounded model.
+                        let now = animation_start.now_ms();
+                        let elapsed = now.saturating_sub(last_drag_ms);
+                        last_drag_ms = now;
+                        let direction = drag_autoscroll_direction(&view, y);
+                        let rows = scroll_model.autoscroll(
+                            u32::try_from(elapsed).unwrap_or(u32::MAX),
+                            direction,
+                        );
+                        if rows > 0 {
+                            if direction < 0 {
+                                view.scroll_up(rows as usize);
+                            } else {
+                                view.scroll_down(rows as usize);
+                            }
+                        }
+                    }
                     2 => selection.release(),
                     3 if !view.dialogs.is_open()
                         && !view.command_palette_open()
@@ -17902,7 +17954,16 @@ fn native_loop(
                         && !help_open =>
                      {
                          selection.clear();
-                         view.scroll_up(3);
+                         let now = animation_start.now_ms();
+                          if now.saturating_sub(last_wheel_ms) > WHEEL_IDLE_MS {
+                              scroll_model.idle();
+                          }
+                          last_wheel_ms = now;
+                          let (up, _down) = scroll_model
+                              .wheel_scroll_steps(-1.0, 0.0, modifiers & 4 != 0);
+                          if up > 0 {
+                              view.scroll_up(up);
+                          }
                          history_browsing = true;
                          history_navigation_revision = history_navigation_revision.wrapping_add(1);
                          blocked_history_scroll = None;
@@ -17918,7 +17979,16 @@ fn native_loop(
                  history_navigation_request = None;
                  let gesture_blocked = view.chat_at_tail();
                          let gesture_blocked = view.chat_at_tail();
-                         // A cached page changes the tail-relative coordinate
+                         // FFI-09 live: one wheel-down delta per event, reused across the optional
+                          // cached-page rebase below (no double acceleration).
+                          let now = animation_start.now_ms();
+                          if now.saturating_sub(last_wheel_ms) > WHEEL_IDLE_MS {
+                              scroll_model.idle();
+                          }
+                          last_wheel_ms = now;
+                          let (_up, down) = scroll_model
+                              .wheel_scroll_steps(1.0, 0.0, modifiers & 4 != 0);
+                          // A cached page changes the tail-relative coordinate
                          // system. Capture the pre-gesture rendered identity,
                          // commit the page, restore it, then apply this wheel
                          // delta exactly once.
@@ -17927,7 +17997,7 @@ fn native_loop(
                              view.chat_rendered_anchor(&entries)
                          });
                          let mut cached_advance = false;
-                         view.scroll_down(3);
+                         view.scroll_down(down);
                          if view.chat_at_tail() {
                              if let Some(window) = history_window.as_mut() {
                                  let previous_window = window.clone();
@@ -17956,12 +18026,12 @@ fn native_loop(
                                      }
                                      // Re-apply the user's gesture after the
                                      // coordinate-preserving page transition.
-                                     view.scroll_down(3);
+                                     view.scroll_down(down);
                                      cached_advance = true;
                                   } else if history_browsing && window.begin_newer_recovery().is_ok() {
                                        history_navigation_request = Some(HistoryRequestKind::Newer);
                                        if gesture_blocked {
-                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: 3 });
+                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: down });
                                        }
                                  }
                              }
