@@ -64,6 +64,12 @@ fn renderer_test_lock() -> std::sync::MutexGuard<'static, ()> {
 thread_local! {
     static COMPOSER_PAINT_FG: std::cell::RefCell<Option<Vec<(u32, u32, Rgba)>>> =
         std::cell::RefCell::new(None);
+    /// TAB-24 frame probe: while armed, the tab indicator column records the
+    /// exact foreground AND background handed to the native renderer. This is
+    /// rendered-frame evidence for both source-backed blend stages, not just
+    /// paint-struct arithmetic.
+    static TAB_INDICATOR_PAINT: std::cell::RefCell<Option<Vec<(u32, u32, Rgba, Rgba)>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(feature = "native")]
@@ -3052,6 +3058,10 @@ struct PaintCtx {
     /// `config.animations` resolved to the upstream default `true` when unset
     /// (`config/index.tsx:250`). Gates the reduced-motion title DIM (TAB-24).
     animations: bool,
+    /// TAB-24 live tab-attention pulse snapshot. Its `on_level`/`sweep_level`
+    /// are blended into the attention rows' indicator fg/bg; `None` or a
+    /// disabled pulse keeps the plain paint (reduced motion / legacy callers).
+    tab_pulse: Option<crate::native_tabs::TabPulse>,
     /// Caller's per-session title-pending fact (`data.session.title.pending`,
     /// `context/data.tsx:22-47`); `None` keeps the plain selected-BOLD paint.
     title_renaming: Option<Box<dyn Fn(&crate::native_navigation::SessionRef) -> bool>>,
@@ -3589,6 +3599,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -3660,6 +3671,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -3760,6 +3772,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -3839,6 +3852,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: Some(tooltip.clone()),
@@ -4331,7 +4345,7 @@ mod surface_paint_regressions {
                 // LAY-10: the painter receives the tab shell only while tabs
                 // are visible, exactly as `native_loop` supplies it.
                 tabs: if tabs_visible { Some(strip) } else { None },
-                animations: true, title_renaming: None,
+                animations: true, tab_pulse: None, title_renaming: None,
                 vertical_rail: if tabs_visible { Some(rail) } else { None },
                 compact_tooltip: None, context_menu: None,
                 chrome: Vec::new(), toast: None,
@@ -4759,6 +4773,7 @@ mod dialog19_chrome_paint_tests {
                 logo: None,
                 tabs: None,
                 animations: true,
+                tab_pulse: None,
                 title_renaming: None,
                 vertical_rail: None,
                 compact_tooltip: None,
@@ -4995,6 +5010,7 @@ mod chat_surface_inset_tests {
                 logo: None,
                 tabs: None,
                 animations: true,
+                tab_pulse: None,
                 title_renaming: None,
                 vertical_rail: None,
                 compact_tooltip: None,
@@ -8057,6 +8073,27 @@ fn native_paint(
                     ctx.animations,
                 );
             }
+            // TAB-24: the pulse stamps both source-backed blend stages onto a
+            // pulsing session row while its envelope plays — the glow behind
+            // the number (bg) and the sweep on the glyph (fg). It is gated on
+            // the live LEVELS, not on `needs_attention`, so a fresh background
+            // prompt pulse is visible too. Reduced motion has zero levels and
+            // therefore keeps the exact plain paint.
+            let pulsing_row = matches!(row.kind, crate::native_tab_rail::RailRowKind::Session(_))
+                && (row.flags.needs_attention || row.unread);
+            if pulsing_row {
+                if let Some(pulse) = ctx.tab_pulse.as_ref() {
+                    let on = pulse.on_level();
+                    let sweep = pulse.sweep_level();
+                    if on > 0.0 || sweep > 0.0 {
+                        let blended = crate::native_tabs::pulse_paint(
+                            paint.title_fg, paint.background, &ctx.palette, on, sweep,
+                        );
+                        paint.title_fg = blended.fg;
+                        paint.background = blended.bg;
+                    }
+                }
+            }
             // Modal body cells were painted by the general row pass above.
             // Exclude their whole rectangle, not just the later border pass.
             paint_styled_rail_row(renderer, row, modal, paint, base_alpha)?;
@@ -8089,8 +8126,49 @@ fn native_paint(
             let number = crate::native_view_layout::slice_cells(row, 0, indicator);
             let title = crate::native_view_layout::slice_cells(row, indicator, width - indicator);
             if indicator > 0 {
+                let mut number_fg: [u8; 4] = paint.map_or(
+                    [accent.r, accent.g, accent.b, accent.a],
+                    |p| p.number_fg,
+                );
+                let mut number_bg: [u8; 4] = paint.map_or(
+                    [background.r, background.g, background.b, background.a],
+                    |p| p.background,
+                );
+                // TAB-24: stamp both source-backed pulse stages onto a pulsing
+                // row's indicator: the glow behind the number (bg) and the
+                // sweep on the glyph (fg). Eligibility includes a fresh
+                // background `promptPulse` (not just `needs_attention`), so a
+                // background prompt actually paints. Gating on the live LEVELS
+                // (not on a status bool) keeps reduced motion on the plain
+                // paint. `row_flags`/`row_prompt_pulse` are aligned with rows.
+                let pulsing = tabs.row_flags().get(index).is_some_and(|f| f.needs_attention)
+                    || tabs.row_prompt_pulse().get(index).copied().unwrap_or(0) > 0;
+                if pulsing {
+                    if let Some(pulse) = ctx.tab_pulse.as_ref() {
+                        let on = pulse.on_level();
+                        let sweep = pulse.sweep_level();
+                        if on > 0.0 || sweep > 0.0 {
+                            let blended = crate::native_tabs::pulse_paint(
+                                number_fg, number_bg, &ctx.palette, on, sweep,
+                            );
+                            number_fg = blended.fg;
+                            number_bg = blended.bg;
+                        }
+                    }
+                }
+                let number_rgba = dim_tab(number_fg, base_alpha);
+                let number_bg_rgba = dim_tab(number_bg, base_alpha);
+                #[cfg(all(test, feature = "native"))]
+                TAB_INDICATOR_PAINT.with(|slot| {
+                    if let Some(capture) = slot.borrow_mut().as_mut() {
+                        for (offset, _) in number.chars().enumerate() {
+                            capture.push((u32::from(rect.x) + offset as u32, u32::from(rect.y),
+                                number_rgba, number_bg_rgba));
+                        }
+                    }
+                });
                 paint_tab_segment(renderer, (rect.x, rect.y, indicator, rect.height), &number, modal,
-                    paint.map_or(fallback_fg, |p| dim_tab(p.number_fg, base_alpha)), row_bg, 0)?;
+                    number_rgba, number_bg_rgba, 0)?;
             }
             if width > indicator {
                 let title_rect = (rect.x.saturating_add(indicator), rect.y, width - indicator, rect.height);
@@ -9092,6 +9170,7 @@ mod cp09_composer_reveal_tests {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -9434,6 +9513,127 @@ mod cp09_composer_reveal_tests {
         let snapshot = renderer.snapshot_text().expect("native text snapshot");
         let painted = snapshot.lines().nth(metadata_row).expect("painted metadata row");
         assert_eq!(painted.chars().nth(usize::from(left)), Some('┃'));
+    }
+
+    /// TAB-24 rendered-frame evidence: both source-backed pulse stages reach
+    /// the exact fg AND bg handed to the native renderer for an indicator cell
+    /// (glow behind the number, sweep on the glyph), reduced motion renders the
+    /// plain colours, and a fresh background `promptPulse` (no attention) is
+    /// animated too. This walks the real `native_paint` loop, not just the
+    /// colour helper arithmetic.
+    #[test]
+    fn tab_24_rendered_indicator_animates_and_reduced_motion_stays_static() {
+        use crate::native_navigation::SessionRef;
+        use crate::native_tabs::{
+            TabAttention, TabFlags, TabIndicators, TabInput, TabOrientation, TabPulse, TabStrip,
+        };
+
+        let palette = Palette::opencode_dark();
+        let make_input = |needs_attention: bool, prompt_pulse: u64| TabInput {
+            session: SessionRef("a".into()),
+            title: "attention".to_owned(),
+            flags: TabFlags { needs_attention, ..TabFlags::default() },
+            attention: if needs_attention { Some(TabAttention::Permission) } else { None },
+            unread: false,
+            unread_error: false,
+            marquee_offset: 0,
+            indicators: TabIndicators::Status,
+            number: "1".to_owned(),
+            prompt_pulse,
+            spinner_frame: None,
+        };
+        let strip = TabStrip::render_with_hover(
+            &[make_input(true, 0)], TabOrientation::Horizontal, 40, 1, 0, None,
+        ).with_row_colors(&palette);
+        let bg_strip = TabStrip::render_with_hover(
+            &[make_input(false, 1)], TabOrientation::Horizontal, 40, 1, 0, None,
+        ).with_row_colors(&palette);
+        let plain_fg = strip.row_paints[0].number_fg;
+        let plain_bg = strip.row_paints[0].background;
+
+        let paint_indicator =
+            |pulse: Option<TabPulse>, strip: &TabStrip| -> Vec<(u32, u32, Rgba, Rgba)> {
+                let mut view = crate::native_view::NativeView::new(80, 24);
+                view.set_session_route(true);
+                let composer = view.composer_region("draft").unwrap_or((0, 20, 80, 3));
+                let mut ctx = ctx_for(&view, composer, None);
+                ctx.tabs = Some(strip.clone());
+                ctx.tab_pulse = pulse;
+                ctx.sidebar_backdrop_alpha = 0;
+                let _lock = super::renderer_test_lock();
+                let mut renderer = NativeRenderer::create_memory(80, 24).expect("memory renderer");
+                super::TAB_INDICATOR_PAINT.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                let blank = vec![String::new(); 24];
+                native_paint(&mut renderer, &blank, ctx).expect("paint native frame");
+                super::TAB_INDICATOR_PAINT
+                    .with(|slot| slot.borrow_mut().take())
+                    .expect("probe armed")
+            };
+
+        let lit = |now: u64| {
+            let mut pulse = TabPulse::new(true);
+            pulse.ignite(0);
+            let _ = pulse.advance(now, true, false);
+            pulse
+        };
+
+        let idle = paint_indicator(Some(TabPulse::new(true)), &strip);
+        assert!(!idle.is_empty(), "the attention indicator cell is painted");
+        let (idle_fg, idle_bg) = (idle[0].2, idle[0].3);
+        assert_eq!(
+            [idle_fg.r, idle_fg.g, idle_fg.b, idle_fg.a], plain_fg,
+            "an un-ignited pulse keeps the plain attention fg"
+        );
+        assert_eq!(
+            [idle_bg.r, idle_bg.g, idle_bg.b, idle_bg.a], plain_bg,
+            "an un-ignited pulse keeps the plain normal background"
+        );
+
+        // 100 ms into the envelope both eased levels are non-zero.
+        let active = paint_indicator(Some(lit(100)), &strip);
+        assert!(!active.is_empty());
+        let (active_fg, active_bg) = (active[0].2, active[0].3);
+        assert_ne!(
+            (active_fg.r, active_fg.g, active_fg.b), (idle_fg.r, idle_fg.g, idle_fg.b),
+            "the sweep brightens the rendered indicator fg"
+        );
+        assert_ne!(
+            (active_bg.r, active_bg.g, active_bg.b), (idle_bg.r, idle_bg.g, idle_bg.b),
+            "the glow peaks behind the rendered number"
+        );
+
+        let mut reduced_pulse = TabPulse::new(false);
+        reduced_pulse.ignite(0);
+        let _ = reduced_pulse.advance(100, true, false);
+        let reduced = paint_indicator(Some(reduced_pulse), &strip);
+        assert!(!reduced.is_empty());
+        let (reduced_fg, reduced_bg) = (reduced[0].2, reduced[0].3);
+        assert_eq!(
+            (reduced_fg.r, reduced_fg.g, reduced_fg.b),
+            (idle_fg.r, idle_fg.g, idle_fg.b),
+            "reduced motion renders the plain attention fg"
+        );
+        assert_eq!(
+            (reduced_bg.r, reduced_bg.g, reduced_bg.b),
+            (idle_bg.r, idle_bg.g, idle_bg.b),
+            "reduced motion renders the plain normal background"
+        );
+
+        // Wiring-gap regression: a fresh background prompt pulse has NO
+        // attention, yet the animated pulse must still tint its indicator.
+        let bg_idle = paint_indicator(Some(TabPulse::new(true)), &bg_strip);
+        let bg_active = paint_indicator(Some(lit(100)), &bg_strip);
+        assert!(!bg_idle.is_empty() && !bg_active.is_empty());
+        assert_ne!(
+            (bg_active[0].2.r, bg_active[0].2.g, bg_active[0].2.b),
+            (bg_idle[0].2.r, bg_idle[0].2.g, bg_idle[0].2.b),
+            "a background prompt pulse animates the indicator fg without attention"
+        );
+        assert_ne!(
+            (bg_active[0].3.r, bg_active[0].3.g, bg_active[0].3.b),
+            (bg_idle[0].3.r, bg_idle[0].3.g, bg_idle[0].3.b),
+            "a background prompt pulse animates the indicator bg without attention"
+        );
     }
 }
 
@@ -12222,6 +12422,15 @@ fn native_loop(
     // `config.animations ?? true` (`config/index.tsx:250`): the resolved
     // reduced-motion flag. Tab hover/title paint and the marquee gate on it.
     let animations = preferences.animations.unwrap_or(true);
+    // TAB-24: one re-armable attention pulse for the tab indicator column.
+    // `tab_pulse_armed` remembers the previous frame's attention fact so a NEW
+    // attention edge (or a fresh background prompt pulse) re-ignites the
+    // envelope at the current monotonic clock instead of sampling the loop's
+    // absolute elapsed time. Declared here (not beside the marquee) so the
+    // resolved `config.animations` flag exists when the pulse is constructed:
+    // reduced motion (`enabled == false`) must short-circuit every level.
+    let mut tab_pulse = crate::native_tabs::TabPulse::new(animations);
+    let mut tab_pulse_armed = false;
     let cli_path = native_cli_config_path();
     let inline_cli = env::var("OPENCODE_CLI_CONFIG_CONTENT").ok();
     let (configured_markdown, markdown_diagnostics) = crate::native_ui_preferences::UiPreferences::markdown_mode(cli_path.as_deref(), inline_cli.as_deref());
@@ -14032,6 +14241,26 @@ fn native_loop(
         if tab_marquee.advance(marquee_now) {
             needs_paint = true;
         }
+        // TAB-24: advance the attention pulse on the same monotonic clock,
+        // re-arming only on a status edge. `attention_dialog_kind` mirrors the
+        // per-session attention feed built below; a fresh enqueue pulse in the
+        // map (drained after the status feed) is the other ignition source.
+        let tab_attention_now = view.dialogs.attention_dialog_kind().is_some()
+            && navigation.active().is_some();
+        let tab_prompt_fresh = tab_prompt_pulses
+            .values()
+            .any(|status| status.prompt_pulse > 0);
+        let pulse_now_ms = animation_start.now_ms();
+        if crate::native_tabs::advance_tab_pulse(
+            &mut tab_pulse,
+            pulse_now_ms,
+            tab_attention_now,
+            crate::native_tabs::any_running(&navigation),
+            tab_prompt_fresh,
+            &mut tab_pulse_armed,
+        ) {
+            needs_paint = true;
+        }
         // The caller's own pending-title fact keeps the frame clock live
         // exactly as upstream `component/title-shimmer.tsx:50-55` reports
         // `live = animating` while a rename is pending and motion is on.
@@ -14042,6 +14271,9 @@ fn native_loop(
         let busy_animation = worker.is_some() || model_load.is_some() || title_animation
             || toast.current().is_some()
             || tab_spinner_animation
+            // TAB-24: one-shot attention pulse envelopes need the 80 ms tick
+            // even when no tab is busy, so the glow/sweep actually animate.
+            || tab_pulse.animating()
             // CP-09: keep the frame clock ticking while the composer's one-shot
             // metadata reveal is in flight so the border/metadata tint advances.
             || composer_reveal_active;
@@ -15184,6 +15416,7 @@ fn native_loop(
             tabs: if tabs_visible { Some(frame_tabs.clone()) } else { None },
             semantic: theme.semantic.clone(),
             animations,
+            tab_pulse: Some(tab_pulse.clone()),
             title_renaming: Some(Box::new({
                 let inflight = rename_inflight.clone();
                 move |session: &crate::native_navigation::SessionRef| {
