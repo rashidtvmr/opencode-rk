@@ -986,6 +986,10 @@ impl DialogView {
     /// (`ui/dialog.tsx:396-400`). Only consulted by the *next* open: upstream
     /// reads `renderer.currentFocusedRenderable` at that moment.
     pub fn set_focus_target(&mut self, focus: ModalFocus) {
+        // PAR-03 focus channel: observe the real focus target the shell hands
+        // to the modal layer. The stored focus and all later behavior are
+        // untouched; the channel is inert outside an opted-in capture.
+        crate::tui_entry::native_capture_semantics::observe_focus(&format!("modal:{}", focus.id));
         self.focus = focus;
     }
 

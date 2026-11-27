@@ -919,7 +919,7 @@ impl Composer {
         if js_trim(self.buf.text()).is_empty() {
             return Err(ComposerError::EmptyDraft);
         }
-        if !self.busy {
+        let outcome = if !self.busy {
             let sent = self.buf.take();
             self.busy = true;
             // A shell command returns the composer to normal mode once it is
@@ -927,15 +927,23 @@ impl Composer {
             if self.mode == PromptMode::Shell {
                 self.mode = PromptMode::Normal;
             }
-            return Ok(SubmitOutcome::Sent(sent));
-        }
-        if self.queue.len() >= BUSY_QUEUE_CAP {
-            return Err(ComposerError::QueueFull {
-                limit: BUSY_QUEUE_CAP,
-            });
-        }
-        self.queue.push_back(self.buf.text().to_owned());
-        Ok(SubmitOutcome::Queued)
+            SubmitOutcome::Sent(sent)
+        } else {
+            if self.queue.len() >= BUSY_QUEUE_CAP {
+                return Err(ComposerError::QueueFull {
+                    limit: BUSY_QUEUE_CAP,
+                });
+            }
+            self.queue.push_back(self.buf.text().to_owned());
+            SubmitOutcome::Queued
+        };
+        // PAR-03 action channel: observe only a submit the handler actually
+        // accepted (sent or queued). Rejected submits (empty draft, full queue)
+        // are not production actions and must not be reported as such. The
+        // channel is inert unless a capture explicitly opts in, so this never
+        // changes submit behavior, ordering or outcomes.
+        crate::tui_entry::native_capture_semantics::observe_action("composer.submit");
+        Ok(outcome)
     }
 
     /// Abort the in-flight turn. Draft and queue survive untouched.

@@ -1012,7 +1012,8 @@ impl RailFrame {
     }
 
     pub fn hit(&self, x: u16, y: u16) -> Option<RailHit> {
-        self.rows
+        let hit = self
+            .rows
             .iter()
             .find(|row| row.rect.contains(x, y))
             .and_then(|row| match &row.kind {
@@ -1020,7 +1021,18 @@ impl RailFrame {
                 RailRowKind::New => Some(RailHit::New),
                 RailRowKind::Search => Some(RailHit::Search),
                 _ => None,
-            })
+            });
+        // PAR-03 hit-region channel: observe the exact painted cell and the
+        // action it resolves to, without changing the hit-test result.
+        if let Some(ref target) = hit {
+            let action = match target {
+                RailHit::Session(_) => "tab.select",
+                RailHit::New => "tab.new",
+                RailHit::Search => "tab.search",
+            };
+            crate::tui_entry::native_capture_semantics::observe_hit_region(x, y, action);
+        }
+        hit
     }
 
     /// Resolve the exact painted session row for a captured mouse press.

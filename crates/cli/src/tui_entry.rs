@@ -33,6 +33,9 @@ mod native_transcript;
 #[path = "native_turn.rs"]
 pub(crate) mod native_turn;
 #[cfg(feature = "native")]
+#[path = "native_capture_semantics.rs"]
+pub(crate) mod native_capture_semantics;
+#[cfg(feature = "native")]
 #[path = "native_prompt.rs"]
 mod native_prompt;
 #[cfg(feature = "native")]
@@ -22206,6 +22209,13 @@ pub fn run_with_dir(
     data_dir: Option<&Path>,
     startup_view: Option<crate::app_start::StartupView>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Opt-in PAR semantic observation channel. Inert unless the capture
+    // harness sets OPENCODE_RK_CAPTURE_SEMANTICS; a sidecar path is honored
+    // only with an owned OPENCODE_RK_CAPTURE_SEMANTICS_ROOT. The guard flushes
+    // the confined sidecar on every return path without touching input
+    // handling or replacing any handler.
+    #[cfg(feature = "native")]
+    let _capture_semantics = native_capture_semantics::CaptureSemanticsGuard::from_env();
     let owned_data_dir;
     let effective_data_dir = match data_dir {
         Some(path) => path,
