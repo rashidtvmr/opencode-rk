@@ -38,6 +38,66 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 const MAX_SEQUENCE: usize = 32;
 const MAX_EVENTS: usize = 8;
 
+// TAB-23: Kitty keyboard modifier bits are `modifier - 1`: shift=1,
+// alt=2, ctrl=4. Lock bits carry no chord meaning and are dropped from the
+// emitted chord name.
+const MOD_SHIFT: u32 = 0b001;
+const MOD_ALT: u32 = 0b010;
+const MOD_CTRL: u32 = 0b100;
+const MOD_LOCKS: u32 = 0b1_000_000 | 0b10_000_000;
+
+/// TAB-23: canonical modifier prefix for a decoded chord. `alt+shift`
+/// (never `shift+alt`) matches the pinned `alt+shift+down`/`alt+shift+up`
+/// defaults (`config/keybind.ts:115-116`). Every combined value is one
+/// constant: `|` inside a match pattern is an or-pattern (two alternatives),
+/// not a bitwise OR.
+fn chord_modifier_prefix(bits: u32) -> &'static str {
+    const SHIFT_ALT: u32 = MOD_SHIFT | MOD_ALT;
+    const CTRL_SHIFT: u32 = MOD_CTRL | MOD_SHIFT;
+    const CTRL_ALT: u32 = MOD_CTRL | MOD_ALT;
+    const CTRL_SHIFT_ALT: u32 = MOD_CTRL | MOD_SHIFT | MOD_ALT;
+    match bits & CTRL_SHIFT_ALT {
+        0 => "",
+        MOD_SHIFT => "shift+",
+        MOD_ALT => "alt+",
+        SHIFT_ALT => "alt+shift+",
+        MOD_CTRL => "ctrl+",
+        CTRL_SHIFT => "ctrl+shift+",
+        CTRL_ALT => "ctrl+alt+",
+        _ => "ctrl+alt+shift+",
+    }
+}
+
+/// TAB-23: Kitty functional-arrow scalars that carry a generic ctrl/alt
+/// (optionally shift) chord. 57350/57351 are the legacy left/right reports
+/// and stay inert when modified (frozen decoder contract), so they are
+/// deliberately omitted.
+fn kitty_arrow_chord_name(codepoint: u32) -> Option<&'static str> {
+    match codepoint {
+        57352 => Some("up"),
+        57353 => Some("down"),
+        57354 => Some("right"),
+        57355 => Some("left"),
+        _ => None,
+    }
+}
+
+/// TAB-23: canonical chord for a modified Unicode scalar. Alphabetic keys
+/// are lowercased (a physical Ctrl+Shift+T is the chord `ctrl+shift+t`,
+/// matching upstream keybind names); other scalars are kept whole. The
+/// caller excludes the dedicated/frozen combos.
+fn kitty_char_chord(codepoint: u32, bits: u32) -> Option<String> {
+    let character = char::from_u32(codepoint)?;
+    let mut key = String::new();
+    for lowered in character.to_lowercase() {
+        key.push(lowered);
+    }
+    if key.is_empty() {
+        return None;
+    }
+    Some(format!("{}{}", chord_modifier_prefix(bits), key))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InputEvent {
     Byte(u8),
@@ -113,6 +173,13 @@ pub(crate) enum InputEvent {
     /// composer input. `index` is the queried color slot (10 foreground,
     /// 11 background) and `rgb` is the resolved opaque color.
     OscColorReply { index: u8, rgb: [u8; 4] },
+    /// TAB-23: a generic, canonical modifier chord reported by the Kitty
+    /// decoder — e.g. `"ctrl+b"`, `"alt+down"`, `"alt+shift+up"`. It carries
+    /// no printable meaning on its own; the live loop resolves it through the
+    /// config `keybinds` table, so a default binding and a customized binding
+    /// dispatch the same command. The string is bounded (one scalar plus at
+    /// most three modifier prefixes) and never reaches the composer as text.
+    Chord(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -606,6 +673,26 @@ impl TerminalInputDecoder {
                 _ => {}
             }
         }
+        // TAB-23: a functional arrow with a ctrl/alt (optionally shift)
+        // modifier is a generic chord resolved by the caller through the
+        // config keybinds table. It must be emitted before the private-use
+        // early return below, because these scalars live in that range.
+        // Legacy left/right (57350/57351) stay protocol when modified (frozen
+        // decoder contract).
+        if modifier > 1 {
+            if let Some(arrow) = kitty_arrow_chord_name(codepoint) {
+                let bits = modifier - 1;
+                if bits & (MOD_CTRL | MOD_ALT) != 0
+                    && bits & !(MOD_SHIFT | MOD_ALT | MOD_CTRL | MOD_LOCKS) == 0
+                {
+                    self.emit(InputEvent::Chord(format!(
+                        "{}{}",
+                        chord_modifier_prefix(bits),
+                        arrow
+                    )));
+                }
+            }
+        }
         if (0xE000..=0xF8FF).contains(&codepoint) || codepoint > 0x10FFFF {
             return;
         }
@@ -677,6 +764,26 @@ impl TerminalInputDecoder {
                 _ => return,
             }
             return;
+        }
+        // TAB-23: emit the generic chord for the remaining modified chars.
+        // This runs BEFORE the legacy C0/text byte so a Kitty Ctrl-X reports
+        // `Chord("ctrl+x")` first and the arming `Byte(24)` second; the caller
+        // treats the chord as a transparent modifier echo and keeps leader
+        // state into the follow-up key. Dedicated combos above already
+        // returned; frozen inert combos (Tab, Backspace, Return,
+        // Ctrl+Shift+digit) are excluded so their contract is intact. Alt+digit
+        // and Ctrl+Alt+digit ARE chorded so customized digit tab bindings
+        // dispatch like the defaults.
+        let known_modifiers = modifier_bits & (MOD_SHIFT | MOD_ALT | MOD_CTRL) != 0
+            && modifier_bits & !(MOD_SHIFT | MOD_ALT | MOD_CTRL | MOD_LOCKS) == 0;
+        let reserved = matches!(codepoint, 8 | 9 | 13)
+            || ((48..=57).contains(&codepoint)
+                && modifier_bits & MOD_CTRL != 0
+                && modifier_bits & MOD_SHIFT != 0);
+        if known_modifiers && !reserved {
+            if let Some(chord) = kitty_char_chord(codepoint, modifier_bits) {
+                self.emit(InputEvent::Chord(chord));
+            }
         }
         // Only the explicit Ctrl-letter mapping is text-safe.  In particular,
         // never turn modified punctuation into arbitrary C0 controls.
@@ -1657,5 +1764,121 @@ mod ffi11_shared_subset_equivalence_tests {
             "bridge replaces the invalid scalar instead of dropping"
         );
         assert_eq!(bridge_events[1], TerminalEvent::Text("x".into()));
+    }
+}
+
+#[cfg(test)]
+mod tab23_generic_chord_tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Vec<InputEvent> {
+        let mut decoder = TerminalInputDecoder::default();
+        let now = Instant::now();
+        let mut events = Vec::new();
+        for &byte in bytes {
+            decoder.push(byte, now);
+            while let Some(event) = decoder.pop() {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn tab_23_modifier_prefix_uses_the_resolver_spelling() {
+        // `alt+shift` (not `shift+alt`) matches the pinned default chords
+        // `alt+shift+up`/`alt+shift+down` (`config/keybind.ts:115-116`).
+        assert_eq!(chord_modifier_prefix(MOD_SHIFT), "shift+");
+        assert_eq!(chord_modifier_prefix(MOD_ALT), "alt+");
+        assert_eq!(chord_modifier_prefix(MOD_SHIFT | MOD_ALT), "alt+shift+");
+        assert_eq!(chord_modifier_prefix(MOD_CTRL | MOD_SHIFT), "ctrl+shift+");
+        assert_eq!(chord_modifier_prefix(MOD_CTRL | MOD_ALT), "ctrl+alt+");
+        assert_eq!(
+            chord_modifier_prefix(MOD_CTRL | MOD_SHIFT | MOD_ALT),
+            "ctrl+alt+shift+"
+        );
+        // Lock bits carry no chord meaning.
+        assert_eq!(chord_modifier_prefix(MOD_CTRL | MOD_LOCKS), "ctrl+");
+        assert_eq!(
+            kitty_char_chord(116, MOD_CTRL | MOD_SHIFT),
+            Some("ctrl+shift+t".to_owned())
+        );
+        assert_eq!(kitty_char_chord(98, MOD_ALT), Some("alt+b".to_owned()));
+    }
+
+    #[test]
+    fn tab_23_generic_chords_are_emitted_for_modified_characters() {
+        // Alt+char has no legacy text meaning; the canonical chord is the
+        // only event.
+        assert_eq!(decode(b"\x1b[98;3u"), vec![InputEvent::Chord("alt+b".to_owned())]);
+        // Ctrl+Alt+char likewise has no legacy byte, so the chord is the
+        // only event.
+        assert_eq!(
+            decode(b"\x1b[116;7u"),
+            vec![InputEvent::Chord("ctrl+alt+t".to_owned())]
+        );
+        // Customized digit tab bindings surface a chord for alt/ctrl+alt;
+        // ctrl+shift+digit stays inert per the frozen decoder contract.
+        assert_eq!(decode(b"\x1b[53;3u"), vec![InputEvent::Chord("alt+5".to_owned())]);
+        assert_eq!(
+            decode(b"\x1b[53;7u"),
+            vec![InputEvent::Chord("ctrl+alt+5".to_owned())]
+        );
+        assert_eq!(decode(b"\x1b[49;6u"), Vec::new());
+    }
+
+    #[test]
+    fn tab_23_generic_chords_are_emitted_for_ctrl_alt_arrows() {
+        // Functional arrows are the Kitty CSI-u arrow source. The chord is
+        // canonical (`alt+shift+down`), matching DEFAULT_TAB_KEYBINDS.
+        assert_eq!(decode(b"\x1b[57353;3u"), vec![InputEvent::Chord("alt+down".to_owned())]);
+        assert_eq!(
+            decode(b"\x1b[57353;4u"),
+            vec![InputEvent::Chord("alt+shift+down".to_owned())]
+        );
+        assert_eq!(decode(b"\x1b[57352;4u"), vec![InputEvent::Chord("alt+shift+up".to_owned())]);
+        assert_eq!(decode(b"\x1b[57355;5u"), vec![InputEvent::Chord("ctrl+left".to_owned())]);
+        assert_eq!(
+            decode(b"\x1b[57354;7u"),
+            vec![InputEvent::Chord("ctrl+alt+right".to_owned())]
+        );
+        // Legacy left/right stay inert when modified (frozen contract).
+        assert_eq!(decode(b"\x1b[57350;5u"), Vec::new());
+    }
+
+    #[test]
+    fn tab_23_ctrl_x_reports_chord_before_the_arming_byte() {
+        // Kitty Ctrl-X is the leader prefix. The Chord is emitted FIRST so
+        // `Byte(24)` arms the leader afterward; the caller treats the chord as
+        // a transparent echo so the armed state survives into the follow-up.
+        assert_eq!(
+            decode(b"\x1b[120;5u"),
+            vec![
+                InputEvent::Chord("ctrl+x".to_owned()),
+                InputEvent::Byte(24)
+            ]
+        );
+        // Shift+char echoes a canonical chord before its real text byte.
+        assert_eq!(
+            decode(b"\x1b[65;2u"),
+            vec![
+                InputEvent::Chord("shift+a".to_owned()),
+                InputEvent::Byte(b'A')
+            ]
+        );
+    }
+
+    #[test]
+    fn tab_23_frozen_dedicated_combos_keep_their_single_event_contract() {
+        // No extra Chord for dedicated events or reserved text combos.
+        assert_eq!(decode(b"\x1b[9;5u"), vec![InputEvent::TabNext]);
+        assert_eq!(decode(b"\x1b[9;6u"), vec![InputEvent::TabPrevious]);
+        assert_eq!(decode(b"\x1b[49;5u"), vec![InputEvent::TabSlot(0)]);
+        assert_eq!(decode(b"\x1b[48;5u"), vec![InputEvent::TabSlot(9)]);
+        assert_eq!(decode(b"\x1b[116;6u"), vec![InputEvent::TabReopen]);
+        assert_eq!(decode(b"\x1b[13;2u"), vec![InputEvent::ShiftEnter]);
+        assert_eq!(decode(b"\x1b[13;5u"), vec![InputEvent::CtrlJ]);
+        assert_eq!(decode(b"\x1b[9;3u"), Vec::new());
+        assert_eq!(decode(b"\x1b[8;3u"), Vec::new());
     }
 }
