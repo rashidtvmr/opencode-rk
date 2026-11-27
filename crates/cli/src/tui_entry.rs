@@ -5964,6 +5964,21 @@ fn permission_modal_key(
         return (false, false);
     }
     match event {
+        // FORM-002: Ctrl+F toggles the tested permission Portal geometry.
+        native_input_decoder::InputEvent::Byte(6) => {
+            if view.dialogs.live_permission_prompt() {
+                (true, view.dialogs.permission_toggle_fullscreen())
+            } else {
+                (false, false)
+            }
+        }
+        // FORM-002: Escape minimizes fullscreen before the broker reject path.
+        native_input_decoder::InputEvent::Escape => {
+            match view.dialogs.permission_escape() {
+                crate::native_view_dialogs::PermissionEscape::Minimized => (true, true),
+                _ => (false, false),
+            }
+        }
         native_input_decoder::InputEvent::ArrowLeft
         | native_input_decoder::InputEvent::Byte(b'h') => {
             (true, view.dialogs.permission_cycle(false))
@@ -16669,6 +16684,12 @@ fn native_loop(
         if view.dialogs.intercepts_input()
             && matches!(event, native_input_decoder::InputEvent::Escape
                 | native_input_decoder::InputEvent::Byte(3))
+            // A live permission Escape is owned by `permission_modal_key`:
+            // minimize when fullscreen, otherwise reach the broker reject byte
+            // dispatch below instead of closing the card locally.
+            && !(matches!(event, native_input_decoder::InputEvent::Escape)
+                && view.dialogs.live_permission_prompt()
+                && !view.dialogs.pending())
         {
             let has_selection = selection.has_selection();
             let editor_has_text = view.dialogs.prompt_value().is_some_and(|text| !text.is_empty());
@@ -24834,6 +24855,105 @@ mod permission_modal_key_tests {
             );
             assert!(!paint);
         }
+    }
+
+    #[test]
+    fn f002_permission_ctrl_f_and_escape_minimize_before_reject() {
+        let mut view = open_permission();
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Byte(6));
+        assert!(handled);
+        assert!(paint);
+        assert!(view.dialogs.permission_fullscreen());
+
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
+        assert!(handled);
+        assert!(paint);
+        assert!(!view.dialogs.permission_fullscreen());
+        assert!(view.dialogs.is_open());
+        assert!(!view.dialogs.pending());
+
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
+        assert!(!handled, "minimized Escape reaches the broker reject dispatch");
+        assert!(!paint);
+    }
+
+    #[test]
+    fn f002_permission_fullscreen_reaches_the_native_painter_rect() {
+        use crate::native_box_style::{BoxAppearance, BoxId};
+        use crate::native_theme_runtime::{Palette, RuntimeTheme, ThemeMode};
+        use opencode_rk_opentui_bridge::{Renderer as NativeRenderer, Rgba};
+
+        let mut view = open_permission();
+        view.resize(160, 30);
+        view.set_session_route(true);
+        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Byte(6));
+        assert!(handled && paint);
+
+        let lines = view.render("", &[], false, &[]);
+        let modal = view.modal_presentation();
+        let metrics = view.dialog_layout_metrics(modal.content_width);
+        let modal_rows = modal_content_rows(&view.dialogs.render_with_metrics(metrics));
+        let appearance = BoxAppearance::default();
+        let corners = appearance.effective(BoxId::Dialog).corner_glyphs();
+
+        let _renderer_lock = renderer_test_lock();
+        let mut renderer = NativeRenderer::create_memory(160, 30).expect("memory renderer");
+        native_paint(&mut renderer, &lines, PaintCtx {
+            palette: Palette::opencode_dark(),
+            dialog: RuntimeTheme::builtin_default(ThemeMode::Dark).dialog,
+            markdown: None,
+            semantic: None,
+            diff: None,
+            presentation: view.presentation(),
+            modal_rows: Some(modal_rows),
+            modal,
+            sidebar_backdrop_alpha: view.sidebar_backdrop_alpha(),
+            chat_row_classes: view.chat_row_classes().to_vec(),
+            chat_hovered_rows: view.chat_hovered_rows().to_vec(),
+            hovered_row: None,
+            chat_markdown_spans: view.chat_markdown_spans().to_vec(),
+            selection: Vec::new(),
+            appearance: appearance.clone(),
+            modal_box: BoxId::Dialog,
+            loading: None,
+            home: false,
+            rail_prompt: false,
+            composer: None,
+            composer_agent_color: None,
+            composer_reveal: None,
+            completion: None,
+            action_states: Vec::new(),
+            ui_regions: view.ui_regions(),
+            context_usage_styles: view.context_usage_styles().to_vec(),
+            sidebar_span_styles: view.sidebar_span_styles().to_vec(),
+            modal_underlay_rows: view.modal_underlay_rows(),
+            page_panel: view.page_panel(),
+            logo: None,
+            tabs: None,
+            animations: true,
+            title_renaming: None,
+            vertical_rail: None,
+            compact_tooltip: None,
+            context_menu: None,
+            chrome: Vec::new(),
+            toast: None,
+            transcript_scrollbar: None,
+            sidebar_scrollbar: None,
+            scrollbar_track: Rgba::rgb(10, 10, 10),
+            scrollbar_thumb: Rgba::rgb(72, 72, 72),
+        }).expect("paint native frame");
+
+        let snapshot = renderer.snapshot_text().expect("native text snapshot");
+        let rows: Vec<_> = snapshot.lines().collect();
+        assert_eq!(rows.len(), 30);
+        assert_eq!(rows[1].chars().nth(2), Some(corners.top_left));
+        assert_eq!(rows[1].chars().nth(157), Some(corners.top_right));
+        assert_eq!(rows[28].chars().nth(2), Some(corners.bottom_left));
+        assert_eq!(rows[28].chars().nth(157), Some(corners.bottom_right));
+        // Fullscreen outer inset is two cells and DialogLayout applies its
+        // own two-cell inner padding, so footer text begins at column 6.
+        assert_eq!(rows[27].find("ctrl+f minimize"), Some(6));
+        assert!(!rows[29].contains("ctrl+f minimize"));
     }
 
     #[test]

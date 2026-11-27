@@ -2723,7 +2723,29 @@ impl NativeView {
         } else {
             self.dialog_size.stack()
         };
-        let width = crate::native_modal_layer::dialog_panel_width(size, center_cols);
+        // `SessionQuestion` fullscreen is an absolute Portal box with left/right
+        // = 2, top = 1 and bottom = 1 (`permission.tsx:514-523`). It is not a
+        // DialogSize preset: XLarge is capped at 116 and would leave a wide
+        // terminal partly uncovered. Feed the real box rect into every
+        // production consumer below (content budget, text composition, hit
+        // testing and `PaintCtx`), not only `DialogFrame.panel`.
+        let permission_geometry = self.dialogs.permission_fullscreen().then(|| {
+            self.dialogs.permission_geometry(usize::from(full_rows))
+        }).flatten();
+        let (width, x, y) = if let Some(geometry) = permission_geometry {
+            let left = u16::try_from(geometry.left).unwrap_or(u16::MAX).min(center_cols);
+            let right = u16::try_from(geometry.right).unwrap_or(u16::MAX).min(center_cols);
+            let width = center_cols.saturating_sub(left).saturating_sub(right);
+            let top = (full_rows as isize)
+                .saturating_add(geometry.top_offset)
+                .clamp(0, full_rows as isize) as u16;
+            (width, left, top)
+        } else {
+            let width = crate::native_modal_layer::dialog_panel_width(size, center_cols);
+            let max_y = full_rows.saturating_sub(2);
+            let y = (full_rows.saturating_add(2) / 4).min(max_y);
+            (width, crate::native_modal_layer::dialog_panel_x(size, center_cols), y)
+        };
         let box_id = if self.command_palette.is_open() {
             crate::native_box_style::BoxId::Menu
         } else {
@@ -2735,16 +2757,11 @@ impl NativeView {
                 .padding
                 .min(crate::native_box_style::MAX_PADDING),
         );
-        // Panel top = floor((full_rows + 2) / 4) (capture-backed, see above),
-        // clamped to stay on a row above the footer (full_rows - 1) whenever
-        // the frame has at least two rows.
-        let max_y = full_rows.saturating_sub(2);
-        let y = (full_rows.saturating_add(2) / 4).min(max_y);
-        // Center against the full viewport for both x and y.  When a left rail
+        // Center against the full viewport for both x and y. When a left rail
         // or top tab strip exists, the modal panel overlays them (per upstream
         // absolute positioning); the panel coordinate must not receive the
-        // reservation offset added again.
-        let x = crate::native_modal_layer::dialog_panel_x(size, center_cols);
+        // reservation offset added again. Fullscreen permission geometry has
+        // already supplied its absolute origin above.
         let inset = 2u16.saturating_add(padding).min(width);
         ModalPresentation {
             x,
@@ -2837,7 +2854,7 @@ impl NativeView {
             self.modal_content_height(),
             usize::from(self.layout.rows),
             self.dialogs.production_viewport_policy(),
-        )
+        ).with_terminal_width(usize::from(self.layout.cols))
     }
 
     pub fn modal_content_height(&self) -> usize {
@@ -5637,7 +5654,7 @@ impl NativeView {
                     });
                 }
             }
-            if let Some(rows) = permission_rows {
+            if let Some(rows) = permission_rows.filter(|_| !self.dialogs.permission_fullscreen()) {
                 body.extend(
                     rows.iter()
                         .take(15)
@@ -6213,7 +6230,7 @@ impl NativeView {
         // that gates input. A closed stack composes nothing. The inline
         // permission body (`render_typed_permission`) paints the same dialog
         // in the chat column, so it keeps the overlay path here.
-        let dialog_frame = if permission_rows.is_none() {
+        let dialog_frame = if permission_rows.is_none() || self.dialogs.permission_fullscreen() {
             self.dialogs
                 .compose_at(self.dialog_frame_rect(modal_geometry), modal_content_height)
         } else {
@@ -6287,7 +6304,10 @@ impl NativeView {
             // Preserve the bounded composed viewport before modal text replaces
             // its cells. The painter needs actual underlying corner glyphs.
             self.modal_underlay_rows = frame.clone();
-            let left = self.layout.cols.saturating_sub(dialog_width) / 2;
+            let left = usize::from(modal_geometry.x);
+            let left_cells = u16::try_from(left).unwrap_or(u16::MAX);
+            let dialog_cells = u16::try_from(dialog_width).unwrap_or(u16::MAX);
+            let dialog_width_usize = usize::from(dialog_width);
             let top = usize::from(modal_geometry.content_y);
             // The panel's inner top padding is an empty panel row, not
             // transcript text behind the dialog.
@@ -6303,24 +6323,24 @@ impl NativeView {
                     .filter(|_| row < top + content_rows);
                 let right = crate::native_view_layout::slice_cells(
                     &frame[row],
-                    left + dialog_width,
-                    self.layout.cols.saturating_sub(left + dialog_width),
+                    left_cells.saturating_add(dialog_cells),
+                    self.layout.cols.saturating_sub(left_cells.saturating_add(dialog_cells)),
                 );
                 frame[row] = format!(
                     "{}{}{}",
-                    fit(&frame[row], left),
+                    fit(&frame[row], left_cells),
                     format!(
                         "{}{}{}",
-                        " ".repeat(usize::from(modal_geometry.content_x.saturating_sub(left))),
+                        " ".repeat(usize::from(modal_geometry.content_x).saturating_sub(left)),
                         fit(
                             line.map_or("", String::as_str),
                             modal_geometry.content_width
                         ),
-                        " ".repeat(usize::from(
-                            dialog_width
-                                .saturating_sub(modal_geometry.content_x.saturating_sub(left))
-                                .saturating_sub(modal_geometry.content_width)
-                        ))
+                        " ".repeat(
+                            dialog_width_usize
+                                .saturating_sub(usize::from(modal_geometry.content_x).saturating_sub(left))
+                                .saturating_sub(usize::from(modal_geometry.content_width))
+                        )
                     ),
                     right
                 );
@@ -14856,5 +14876,71 @@ mod composer_metadata_reveal_tests {
         view.set_global_forms(0);
         view.set_session_location_missing(true);
         assert!(view.composer_muted(), "a missing location mutes the prompt");
+    }
+}
+
+
+#[cfg(test)]
+mod form002_permission_painted_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn form002_fullscreen_permission_repaints_the_real_modal_rect_and_frame() {
+        let mut view = NativeView::new(160, 30);
+        view.set_session_route(true);
+        view.dialogs.open_permission_with_persistent("req", "ses", "bash", false)
+            .expect("live permission opens");
+        assert!(view.dialogs.permission_toggle_fullscreen());
+
+        let modal = view.modal_presentation();
+        assert_eq!((modal.x, modal.y, modal.width), (2, 1, 156));
+        assert_eq!((modal.content_x, modal.content_y, modal.content_width), (4, 2, 152));
+        assert_eq!(view.modal_content_height(), 26);
+
+        let frame = view.render("", &[], false, &[]);
+        assert_eq!(frame.len(), 30);
+        let footer_row = frame.iter().position(|row| row.contains("ctrl+f minimize"))
+            .expect("fullscreen footer painted");
+        assert_eq!(footer_row, 27, "footer is the last content row above the bottom inset");
+        assert_eq!(frame[footer_row].find("ctrl+f minimize"), Some(4));
+        assert!(!frame[29].contains("ctrl+f minimize"), "bottom inset/footer is not modal content");
+
+        let composed = view.dialogs.compose_at(view.dialog_frame_rect(modal), view.modal_content_height())
+            .expect("production dialog frame composes");
+        assert_eq!(composed.rows.len(), 26);
+
+        assert_eq!(view.dialogs.permission_escape(), crate::native_view_dialogs::PermissionEscape::Minimized);
+        let normal = view.modal_presentation();
+        assert_eq!((normal.x, normal.y, normal.width), (50, 8, 60));
+        assert!(view.render("", &[], false, &[]).iter().any(|row| row.contains("ctrl+f fullscreen")));
+    }
+
+    #[test]
+    fn form002_permission_footer_uses_terminal_width_not_inset_content_width() {
+        for (cols, joined) in [(79u16, false), (80, true)] {
+            let mut view = NativeView::new(cols, 24);
+            view.dialogs.open_permission_with_persistent("req", "ses", "bash", false)
+                .expect("live permission opens");
+            let frame = view.render("", &[], false, &[]).join("\n");
+            assert_eq!(frame.contains("ctrl+f fullscreen ⇆ select enter confirm"), joined);
+            assert!(frame.contains("ctrl+f fullscreen"));
+            assert!(frame.contains("⇆ select"));
+            assert!(frame.contains("enter confirm"));
+        }
+    }
+
+    #[test]
+    fn form002_fullscreen_permission_tiny_viewports_saturate() {
+        for (cols, rows) in [(0u16, 0u16), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)] {
+            let mut view = NativeView::new(cols, rows);
+            view.dialogs.open_permission_with_persistent("req", "ses", "bash", false)
+                .expect("live permission opens");
+            assert!(view.dialogs.permission_toggle_fullscreen());
+            let modal = view.modal_presentation();
+            assert!(usize::from(modal.x) + usize::from(modal.width) <= usize::from(cols));
+            assert!(usize::from(modal.content_x) <= usize::from(cols));
+            assert!(usize::from(modal.content_y) <= usize::from(rows));
+            assert_eq!(view.modal_content_height(), 0);
+        }
     }
 }
