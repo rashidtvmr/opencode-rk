@@ -642,6 +642,13 @@ pub struct DialogView {
     /// Shell focus target saved by the first open and restored after the last
     /// close (`ui/dialog.tsx:326-343,396-404`).
     focus: ModalFocus,
+    /// DIALOG-02: labels of command-backed footer actions whose configured
+    /// shortcut is absent (`ui/dialog.tsx:1947`); hidden from both groups until
+    /// cleared. Empty by default.
+    footer_hidden_actions: Vec<String>,
+    /// DIALOG-02: labels of disabled footer actions (`ui/dialog.tsx:1947`);
+    /// removed from both groups so no enabled-looking click target remains.
+    footer_disabled_actions: Vec<String>,
 }
 
 impl Default for DialogView {
@@ -758,12 +765,17 @@ pub struct DialogLayoutMetrics {
     pub content_height: usize,
     pub terminal_height: usize,
     pub viewport: DialogViewportPolicy,
+    /// Exact terminal column count for the 59/60 footer decision when the
+    /// composition root supplied it (`DialogView::compose`). `None` on the
+    /// standalone metric helpers, where `layout` falls back to reconstructing
+    /// the width from the body and the two-cell `dialogWidth` cap.
+    pub center_cols: Option<u16>,
 }
 
 impl DialogLayoutMetrics {
     #[must_use]
     pub const fn legacy(width: usize, content_height: usize) -> Self {
-        Self { width, content_height, terminal_height: content_height, viewport: DialogViewportPolicy::ContentBudget }
+        Self { width, content_height, terminal_height: content_height, viewport: DialogViewportPolicy::ContentBudget, center_cols: None }
     }
 
     #[must_use]
@@ -773,13 +785,149 @@ impl DialogLayoutMetrics {
         terminal_height: usize,
         viewport: DialogViewportPolicy,
     ) -> Self {
-        Self { width, content_height, terminal_height, viewport }
+        Self { width, content_height, terminal_height, viewport, center_cols: None }
     }
 
     #[must_use]
     pub const fn select(width: usize, content_height: usize, terminal_height: usize) -> Self {
         Self::new(width, content_height, terminal_height, DialogViewportPolicy::SelectTerminal)
     }
+}
+
+/// Recover the exact terminal column count from the authoritative composed
+/// panel rect so the 59/60 footer decision does not depend on the
+/// user-configurable box padding (`native_box_style`).
+///
+/// `native_view::dialog_frame_rect` publishes a rect whose `x` is the panel's
+/// content origin (`dialog_panel_x + inset`, with `inset = 2 + padding`) and
+/// whose `width` is `content_width + 2 * DIALOG_INSET`. In the tight 59/60
+/// region the panel is `terminal - 2` wide and centered with
+/// `dialog_panel_x = 1`, so `x = 3 + padding` and
+/// `width = terminal - 2 * padding`; hence `terminal = width + 2 * (x - 3)`.
+/// Synthetic rects (test helpers) use `x = 0` and pin the default `padding = 1`,
+/// so they use `width + 2` instead. Padding is clamped to the production
+/// maximum so a foreign rect cannot overflow the derived column count.
+fn dialog_center_cols(panel: &DialogRect) -> u16 {
+    let padding = if panel.x >= 3 {
+        usize::from(panel.x)
+            .saturating_sub(3)
+            .min(usize::from(crate::native_box_style::MAX_PADDING))
+    } else {
+        1
+    };
+    usize::from(panel.width)
+        .saturating_add(padding.saturating_mul(2))
+        .min(usize::from(u16::MAX)) as u16
+}
+
+/// DIALOG-02: the two action groups of the shared dialog shell footer
+/// (`packages/tui/src/ui/dialog.tsx:209-261`). Upstream splits the footer into
+/// non-committing `secondary` actions (navigation, dismissal) on the left and
+/// committing `primary` actions (confirm/toggle/open/restore/delete) on the
+/// right. A terminal narrower than 60 columns stacks the whole secondary
+/// group vertically above the primary bar; at 60 columns both share a single
+/// action bar (`dialog.tsx:214`).
+///
+/// The groups are the *semantic* actions, not the historical single-line hint
+/// order: `Esc deny`/`Esc close` are non-committing and belong in `secondary`,
+/// while only `Enter…` (and the destructive `ctrl+d delete`) commit. The
+/// committing spelling is preserved byte-for-byte so pointer hit detection
+/// keeps working.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FooterActions {
+    /// Non-committing actions: navigation and dismissal. Left-aligned on the
+    /// wide bar; one stacked row above the primary on a narrow terminal.
+    pub secondary: Vec<String>,
+    /// Committing actions. Right-aligned on the wide bar.
+    pub primary: Vec<String>,
+}
+
+impl FooterActions {
+    /// All actions in upstream order, separated by the shared ` · ` glyph.
+    #[must_use]
+    pub fn joined(&self) -> String {
+        self.secondary
+            .iter()
+            .chain(self.primary.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// The single wide action bar. The secondary group hugs the left edge and
+    /// the committing primary group the right edge with at least the upstream
+    /// two-cell inter-group gap. If a group is empty the other keeps its
+    /// historical left alignment (Prompt/Pending have no secondary group).
+    /// When the bar is constrained only the secondary is clipped: the primary
+    /// keeps its byte-identical spelling so click-confirm column detection
+    /// cannot be truncated away.
+    #[must_use]
+    pub fn wide_row(&self, body_width: usize) -> String {
+        let left = self.secondary.join(" · ");
+        let right = self.primary.join(" · ");
+        if right.is_empty() {
+            return clip(&left, body_width);
+        }
+        if left.is_empty() {
+            return clip(&right, body_width);
+        }
+        let right_len = right.chars().count();
+        let available = body_width.saturating_sub(right_len.saturating_add(2));
+        let left = clip(&left, available);
+        let pad = body_width.saturating_sub(left.chars().count().saturating_add(right_len));
+        format!("{}{}{}", left, " ".repeat(pad), right)
+    }
+
+    /// Render the action groups into one or two footer rows. `center_cols` is
+    /// the composed panel width (the terminal width for the smallest dialog)
+    /// and is the single input to the upstream 59/60 decision: below 60 the
+    /// secondary group stacks vertically above the primary; at 60 both share
+    /// one action bar.
+    #[must_use]
+    pub fn rows(&self, center_cols: u16, body_width: usize) -> Vec<String> {
+        if crate::native_modal_layer::dialog_footer_narrow(center_cols) {
+            let mut rows = Vec::new();
+            if !self.secondary.is_empty() {
+                rows.push(clip(&self.secondary.join(" · "), body_width));
+            }
+            if !self.primary.is_empty() {
+                rows.push(clip(&self.primary.join(" · "), body_width));
+            }
+            if rows.is_empty() {
+                rows.push(String::new());
+            }
+            rows
+        } else {
+            vec![clip(&self.wide_row(body_width), body_width)]
+        }
+    }
+}
+
+/// Geometry of the new-designs raised footer band
+/// (`packages/tui/src/ui/dialog.tsx:227-246`): the footer action rows, the
+/// blank padding/gap rows immediately above them and one row through the
+/// bottom are painted as raised modal regions. This module assigns them
+/// [`crate::native_ui_style::Role::Action`] (the raised surface role available
+/// to a dialog producer) and publishes their exact geometry on every composed
+/// [`DialogFrame::band`]. The brighter `raised.high` token and the lateral
+/// three-cell fill through the `DIALOG_INSET` gutters belong to the
+/// panel-surface/painter seam, which owns per-cell backgrounds; the in-frame
+/// rows and their geometry are owned here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FooterBand {
+    /// Cells the band extends past each body side (`DIALOG_INSET`).
+    pub side_bleed: u16,
+    /// Blank rows the band occupies above the first action row.
+    pub vertical_padding: u16,
+    /// Rows the band extends past its last action row.
+    pub bottom_bleed: u16,
+}
+
+/// Upstream band geometry: three cells through each layout gutter, one
+/// vertical-padding row above the actions and one row through the bottom.
+#[must_use]
+pub const fn footer_band() -> FooterBand {
+    FooterBand { side_bleed: 3, vertical_padding: 1, bottom_bleed: 1 }
 }
 
 /// One frame of the painted dialog, derived from the modal stack: the entry
@@ -807,6 +955,15 @@ pub struct DialogFrame {
     pub hits: Vec<Option<usize>>,
     /// Rendered confirm footer row, when the footer is live.
     pub footer_row: Option<usize>,
+    /// Exact geometry of the new-designs raised footer band. `Some` only when
+    /// the experiment is active and a footer was actually painted, derived in
+    /// [`DialogView::layout`] from the same facts that promote the matching
+    /// [`DialogFrame::rows`] to the raised [`crate::native_ui_style::Role::Action`]
+    /// surface. `None` under the legacy shell or when no footer exists. The
+    /// brighter `raised.high` token and the lateral gutter fill belong to the
+    /// panel-surface/painter seam; this producer can only publish geometry and
+    /// in-frame row roles.
+    pub band: Option<FooterBand>,
 }
 
 
@@ -855,6 +1012,8 @@ impl DialogView {
             modal: ModalLayer::new(),
             open_sequence: 0,
             focus: ModalFocus::new(0),
+            footer_hidden_actions: Vec::new(),
+            footer_disabled_actions: Vec::new(),
         }
     }
 
@@ -931,6 +1090,105 @@ impl DialogView {
     #[must_use]
     pub fn new_designs(&self) -> bool {
         self.new_designs
+    }
+
+    /// DIALOG-02: seed the labels of command-backed footer actions whose
+    /// configured shortcut is absent (`ui/dialog.tsx:1947`). Such actions are
+    /// hidden from both groups on the next render. Passing nothing restores
+    /// the full hint.
+    pub fn set_footer_hidden_actions(&mut self, labels: impl IntoIterator<Item = String>) {
+        self.footer_hidden_actions = labels.into_iter().collect();
+    }
+
+    /// DIALOG-02: seed the labels of disabled footer actions
+    /// (`ui/dialog.tsx:1947`). They are removed from both groups so no click
+    /// target or enabled-looking hint remains. Passing nothing restores them.
+    pub fn set_footer_disabled_actions(&mut self, labels: impl IntoIterator<Item = String>) {
+        self.footer_disabled_actions = labels.into_iter().collect();
+    }
+
+    /// The live footer split into its secondary (left, non-committing) and
+    /// primary (right, committing) action groups (`ui/dialog.tsx:209-261`).
+    ///
+    /// The split follows upstream semantics, not the historical single-line
+    /// hint order: navigation **and** dismissal (`Esc deny`, `Esc close`) are
+    /// non-committing and belong in `secondary`, while only the committing
+    /// `Enter…` action(s) belong in `primary`. `ctrl+d delete` is a committing
+    /// (destructive) action and stays in `primary`.
+    ///
+    /// `DialogPrompt`/`Pending` are the exception: upstream renders a single
+    /// processing/save hint rather than a two-group `DialogFooter` (guide D05),
+    /// so those keep one primary group with no secondary (including
+    /// `Esc: cancel`); this preserves the byte-identical
+    /// `Enter: save · Esc: cancel` hint.
+    #[must_use]
+    pub fn footer_actions(&self) -> FooterActions {
+        let mut actions = self.raw_footer_actions();
+        if !self.footer_hidden_actions.is_empty() || !self.footer_disabled_actions.is_empty() {
+            let hidden_or_disabled = |label: &String| {
+                self.footer_hidden_actions.contains(label)
+                    || self.footer_disabled_actions.contains(label)
+            };
+            actions.secondary.retain(|label| !hidden_or_disabled(label));
+            actions.primary.retain(|label| !hidden_or_disabled(label));
+        }
+        // DIALOG-02: a dialog whose every choice is disabled has no committing
+        // action. Derive that from the LIVE dialog state (not an external
+        // seed), so a disabled confirm is never advertised on the bar and
+        // never gets a click-confirm hit region. This is the in-module half of
+        // the disabled-action obligation; configured-shortcut absence must be
+        // seeded by the composition root via `set_footer_hidden_actions`.
+        let all_choices_disabled = self.dialog.as_ref().is_some_and(|dialog| {
+            !dialog.choices.is_empty()
+                && dialog.disabled.len() == dialog.choices.len()
+                && dialog.disabled.iter().all(|&disabled| disabled)
+        });
+        if self.phase == Phase::Open && all_choices_disabled {
+            actions.primary.clear();
+        }
+        actions
+    }
+
+    /// The kind-specific action groups before shortcut/disabled filtering.
+    /// See [`Self::footer_actions`] for the public, filtered view.
+    fn raw_footer_actions(&self) -> FooterActions {
+        if self.phase == Phase::Pending {
+            return FooterActions {
+                secondary: Vec::new(),
+                primary: vec!["decision sent — waiting for backend acknowledgement".to_owned()],
+            };
+        }
+        if self.rejected {
+            return FooterActions {
+                secondary: vec![
+                    "Decision rejected — ↑/↓ choose".to_owned(),
+                    "Esc deny".to_owned(),
+                ],
+                primary: vec!["Enter retry".to_owned()],
+            };
+        }
+        match self.dialog.as_ref().map(|dialog| dialog.kind) {
+            Some(DialogKind::Mcp) => FooterActions {
+                secondary: vec!["↑↓ choose".to_owned(), "Esc close".to_owned()],
+                primary: vec!["Enter toggle".to_owned()],
+            },
+            Some(DialogKind::Sessions) => FooterActions {
+                secondary: vec!["↑↓ choose".to_owned(), "Esc close".to_owned()],
+                primary: vec!["Enter open".to_owned()],
+            },
+            Some(DialogKind::Stash) => FooterActions {
+                secondary: vec!["↑↓ choose".to_owned(), "Esc close".to_owned()],
+                primary: vec!["Enter restore".to_owned(), "ctrl+d delete".to_owned()],
+            },
+            Some(DialogKind::Prompt) => FooterActions {
+                secondary: Vec::new(),
+                primary: vec!["Enter: save".to_owned(), "Esc: cancel".to_owned()],
+            },
+            _ => FooterActions {
+                secondary: vec!["1–9 / ↑↓ choose".to_owned(), "Esc deny".to_owned()],
+                primary: vec!["Enter / click here confirm".to_owned()],
+            },
+        }
     }
 
     /// The visible dialog's kind when it gates session-tab attention: a
@@ -1150,7 +1408,7 @@ impl DialogView {
         content_height: usize,
     ) -> Option<DialogFrame> {
         let paint = self.paint(terminal_width, terminal_height, content_height)?;
-        Some(self.frame_over(paint.panel, content_height))
+        Some(self.frame_over(paint.panel, content_height, Some(terminal_width)))
     }
 
     /// [`DialogView::compose`] with a caller-supplied panel rect, for
@@ -1160,10 +1418,10 @@ impl DialogView {
     #[must_use]
     pub fn compose_at(&self, panel: DialogRect, content_height: usize) -> Option<DialogFrame> {
         self.modal.top_entry()?;
-        Some(self.frame_over(panel, content_height))
+        Some(self.frame_over(panel, content_height, None))
     }
 
-    fn frame_over(&self, panel: DialogRect, content_height: usize) -> DialogFrame {
+    fn frame_over(&self, panel: DialogRect, content_height: usize, terminal_width: Option<u16>) -> DialogFrame {
         // `DialogLayout` re-applies the shared side padding inside the panel
         // (`ui/dialog.tsx:163-166`), so the body width is the panel minus
         // `DIALOG_INSET` on each side.
@@ -1172,13 +1430,23 @@ impl DialogView {
                 .width
                 .saturating_sub(2 * crate::native_modal_layer::DIALOG_INSET),
         );
-        let metrics = DialogLayoutMetrics::new(
+        // DIALOG-02: pin the 59/60 decision to the real terminal width. The
+        // explicit source (`compose`) is exact; `compose_at` recovers it from
+        // the authoritative panel rect, which stays correct even when the
+        // dialog box uses non-default padding (see `dialog_center_cols`).
+        let center_cols = terminal_width.unwrap_or_else(|| dialog_center_cols(&panel));
+        let mut metrics = DialogLayoutMetrics::new(
             width,
             content_height,
             usize::from(panel.height),
             self.production_viewport_policy(),
         );
-        let (rows, hits, footer_row) = self.layout(metrics);
+        metrics.center_cols = Some(center_cols);
+        // DIALOG-02: `band` is returned by `layout` from the very facts that
+        // paint the raised band rows, so the advertised geometry can never
+        // disagree with the rows on this frame. A legacy or footerless frame
+        // reports `None`.
+        let (rows, hits, footer_row, band) = self.layout(metrics);
         DialogFrame {
             entry: self.modal.top_entry().expect("frame builder requires an entry"),
             size: self.modal.size(),
@@ -1187,6 +1455,7 @@ impl DialogView {
             rows,
             hits,
             footer_row,
+            band,
         }
     }
 
@@ -3262,7 +3531,7 @@ impl DialogView {
     /// hit map deliberately omits disabled, pending, and non-choice rows.
     #[must_use]
     pub fn hover_index_at_row(&self, metrics: DialogLayoutMetrics, row: usize) -> Option<usize> {
-        let (_, hits, _) = self.layout(metrics);
+        let (_, hits, _, _) = self.layout(metrics);
         hits.get(row).copied().flatten()
     }
 
@@ -3651,7 +3920,7 @@ impl DialogView {
     /// the pointer target away from the painted action.
     #[must_use]
     pub fn choice_region_at_row_with_metrics(&self, metrics: DialogLayoutMetrics, row: usize) -> Option<(usize, usize, usize)> {
-        let (lines, hits, _) = self.layout(metrics);
+        let (lines, hits, _, _) = self.layout(metrics);
         let index = hits.get(row).copied().flatten()?;
         let dialog = self.dialog.as_ref()?;
         let label = dialog.choices.get(index)?;
@@ -3669,7 +3938,7 @@ impl DialogView {
 
     #[must_use]
     pub fn choice_at_cell_with_metrics(&self, metrics: DialogLayoutMetrics, row: usize, col: usize) -> Option<usize> {
-        let (lines, hits, _) = self.layout(metrics);
+        let (lines, hits, _, _) = self.layout(metrics);
         let index = hits.get(row).copied().flatten()?;
         let (_, start, span) = self.choice_region_at_row_with_metrics(metrics, row)?;
         (col >= start && col < start.saturating_add(span)).then_some(index)
@@ -3685,7 +3954,7 @@ impl DialogView {
 
     #[must_use]
     pub fn confirm_at_cell_with_metrics(&self, metrics: DialogLayoutMetrics, row: usize, col: usize) -> bool {
-        let (lines, _, footer) = self.layout(metrics);
+        let (lines, _, footer, _) = self.layout(metrics);
         if footer != Some(row) { return false; }
         let text = lines.get(row).map(|line| line.text.as_str()).unwrap_or("");
         let Some(start) = text
@@ -3701,22 +3970,33 @@ impl DialogView {
         self.confirm_at_cell_with_metrics(DialogLayoutMetrics::legacy(width, height), row, col)
     }
 
-    fn layout(&self, metrics: DialogLayoutMetrics) -> (Vec<crate::native_ui_style::Line>, Vec<Option<usize>>, Option<usize>) {
+    /// Returns the painted rows, the per-row choice hits, the click-confirm
+    /// footer row and — under new designs — the geometry of the raised band
+    /// actually painted on those rows. The band is a fourth value (rather than
+    /// recomputed by the caller) so metadata and paint share one source of
+    /// truth and cannot drift apart.
+    fn layout(&self, metrics: DialogLayoutMetrics) -> (Vec<crate::native_ui_style::Line>, Vec<Option<usize>>, Option<usize>, Option<FooterBand>) {
         use crate::native_ui_style::{Line, Role};
         let width = metrics.width;
         let height = metrics.content_height;
         if height == 0 {
-            return (Vec::new(), Vec::new(), None);
+            return (Vec::new(), Vec::new(), None, None);
         }
         // Visibility is decided by the modal stack, not by leftover content:
         // the provider paints only the top entry of a non-empty stack
         // (`packages/tui/src/ui/dialog.tsx:472-480`), so a dialog whose entry
         // was removed must paint nothing even before its content is dropped.
         if !self.modal.is_open() {
-            return (Vec::new(), Vec::new(), None);
+            return (Vec::new(), Vec::new(), None, None);
         }
         let mut hits = vec![None; height];
         let mut footer_row: Option<usize> = None;
+        // Function-scoped so the band metadata below (outside the `if let
+        // Some(dialog)` block) is derived from the exact same facts that paint
+        // the footer rows; declaring these inside the block would not compile.
+        let mut footer_emitted = false;
+        let mut footer_first_row = 0usize;
+        let mut footer_rows = 0usize;
         let mut lines = Vec::new();
         let line = |text, role| Line {text,role,detail_from:None};
         if let Some(dialog) = self.dialog.as_ref() {
@@ -4114,7 +4394,11 @@ impl DialogView {
                 && !matches!(dialog.kind, DialogKind::Execute)
                 && !matches!(dialog.kind, DialogKind::Form)
                 && !(dialog.kind == DialogKind::Question && !self.question_capable);
-            let footer_rows = usize::from(has_footer && height > 1);
+            // Reserve one footer row in the body budgets; the exact painted
+            // row count (which stacks to two below 60 columns) is recomputed
+            // from the action groups below and written back to the
+            // function-scoped `footer_rows` used for the band metadata.
+            footer_rows = usize::from(has_footer && height > 1);
             let choice_rows = dialog.choices.len().min(height.saturating_sub(3)).max(1);
             let message_budget = height.saturating_sub(
                 lines.len() + footer_rows + choice_rows + if roomy { 2 } else { 0 },
@@ -4317,34 +4601,61 @@ impl DialogView {
             // DIALOG-02: the body box's own bottom padding
             // (`dialog.tsx:159`): `newDesigns() && footer ? (footerGap ?? 1) - 1
             // : 0`. The live `dialog-prompt` caller passes `footerGap={2}`, so
-            // under the experiment a footer adds one body padding row.
+            // under the experiment a footer adds one body padding row. Under
+            // new designs these blank rows belong to the raised band, so they
+            // carry its role; their text stays empty. Legacy keeps Description.
+            let band_pad_role = if self.new_designs { Role::Action } else { Role::Description };
             for _ in 0..crate::native_palette::dialog::body_bottom_padding(
                 self.new_designs,
                 has_footer,
                 dialog.footer_gap,
             ) {
-                lines.push(line(String::new(), Role::Description));
+                lines.push(line(String::new(), band_pad_role));
             }
             // `dialog.tsx:157`: the outer layout's `gap={1}` puts one blank row
-            // between the body and the footer.
-            if roomy && has_footer {
-                lines.push(line(String::new(), Role::Description));
+            // between the body and the footer. This is the band's single
+            // vertical-padding row (`dialog.tsx:227`); under new designs it
+            // carries the raised role and its count comes from the published
+            // `footer_band().vertical_padding`, not a detached magic number.
+            if roomy && has_footer && usize::from(footer_band().vertical_padding) > 0 {
+                lines.push(line(String::new(), band_pad_role));
             }
-            let footer = if self.phase == Phase::Pending {
-                "decision sent — waiting for backend acknowledgement"
-            } else if self.rejected {
-                "Decision rejected — ↑/↓ choose · Enter retry · Esc deny"
-            } else if dialog.kind == DialogKind::Mcp {
-                "↑↓ choose · Enter toggle · Esc close"
-            } else if dialog.kind == DialogKind::Sessions {
-                "↑↓ choose · Enter open · Esc close"
-            } else if dialog.kind == DialogKind::Stash {
-                "↑↓ choose · Enter restore · ctrl+d delete · Esc close"
-            } else if dialog.kind == DialogKind::Prompt {
-                "Enter: save · Esc: cancel"
+            // DIALOG-02: the footer is a shared two-group action bar. The
+            // 59/60 decision in `dialog.tsx:214` is a *terminal* width test.
+            // Composition paths supply that exact width in `metrics.center_cols`;
+            // only the standalone metric helpers (which receive just the body
+            // width) reconstruct it in two steps:
+            //   panel width = body width + 2 * DIALOG_INSET
+            //     (`dialog_frame_rect.width = content_width + 2*DIALOG_INSET`)
+            //   panel width = min(size.width, terminal_width - 2)
+            //     (`dialogWidth` capped by `maxWidth = width - 2`,
+            //     `native_modal_layer::dialog_panel_width`), so for every
+            //     terminal narrower than the size cap the terminal width is
+            //     `panel + 2`.
+            // The +2 is the backdrop horizontal padding that `dialogWidth`
+            // subtracts; omitting it shifts the 59/60 boundary two columns
+            // too early (a 60-cell terminal composes a 58-cell panel and would
+            // wrongly stack). Larger terminals cap at the size width and are
+            // all wide, so no upper clamp is needed here.
+            let inset = usize::from(crate::native_modal_layer::DIALOG_INSET);
+            // `DialogView::compose`/`compose_at` supply the exact terminal
+            // column count; only the standalone metric helpers reconstruct it
+            // from the body width. The reconstruction assumes the default
+            // `padding = 1` inset, so the composition paths must always pass
+            // the authoritative value (a non-default box padding shifts it by
+            // up to two columns otherwise).
+            let center_cols = metrics.center_cols.unwrap_or_else(|| {
+                width
+                    .saturating_add(inset.saturating_mul(2))
+                    .saturating_add(2)
+                    .min(usize::from(u16::MAX)) as u16
+            });
+            let footer_text_rows = if has_footer && height > 1 {
+                self.footer_actions().rows(center_cols, width)
             } else {
-                "1–9 / ↑↓ choose · Enter / click here confirm · Esc deny"
+                Vec::new()
             };
+            footer_rows = footer_text_rows.len();
             match dialog.kind {
                 DialogKind::Question if !self.question_capable => {}
                 DialogKind::Error => {}
@@ -4354,11 +4665,58 @@ impl DialogView {
                 // The crash overlay owns its own footer (`error-component.tsx`),
                 // so the generic dialog footer is suppressed.
                 DialogKind::Crash => {}
-                _ if height > 1 => {
-                    lines.truncate(height - 1);
-                    hits[height - 1] = None;
-                    lines.push(line(footer.to_owned(), if self.rejected { Role::Error } else { Role::Hint }));
-                    footer_row = (self.phase == Phase::Open).then(|| lines.len() - 1);
+                _ if height > 1 && !footer_text_rows.is_empty() => {
+                    footer_emitted = true;
+                    // Only the reserved action rows (and, on a roomy layout,
+                    // one blank bottom-bleed row for the raised band) are
+                    // truncated; the band never pushes the footer up into the
+                    // body. Short terminals keep the historical
+                    // footer-on-last-row contract.
+                    // The raised band is a new-designs-only surface: only the
+                    // experiment reserves (and later paints) the bottom-bleed
+                    // row. The legacy shell keeps its byte-identical footer
+                    // geometry rather than silently losing one body row.
+                    let bottom_bleed = if self.new_designs
+                        && roomy
+                        && usize::from(footer_band().bottom_bleed) > 0
+                    {
+                        usize::from(footer_band().bottom_bleed)
+                    } else {
+                        0
+                    };
+                    let base = height.saturating_sub(footer_rows.saturating_add(bottom_bleed));
+                    lines.truncate(base.min(lines.len()));
+                    for hit in hits.iter_mut().skip(base) {
+                        *hit = None;
+                    }
+                    // Rejection is a semantic error signal (Slot::Error +
+                    // BOLD) and must survive the new-designs experiment; error
+                    // wins over the decorative band on the action rows.
+                    let role = if self.rejected {
+                        Role::Error
+                    } else if self.new_designs {
+                        Role::Action
+                    } else {
+                        Role::Hint
+                    };
+                    footer_first_row = lines.len();
+                    // Click-confirm targets the primary row even when the
+                    // secondary group is stacked above it in narrow mode.
+                    let confirm_offset = footer_text_rows
+                        .iter()
+                        .position(|text| text.contains("click here confirm"))
+                        .unwrap_or_else(|| footer_rows.saturating_sub(1));
+                    for text in &footer_text_rows {
+                        lines.push(line(text.clone(), role));
+                    }
+                    let confirm_row = footer_first_row.saturating_add(confirm_offset);
+                    // With no live committing action (e.g. a disabled primary)
+                    // there is nothing to click-confirm, so no hit row.
+                    let primary_live = !self.footer_actions().primary.is_empty();
+                    footer_row = (self.phase == Phase::Open
+                        && confirm_row < height
+                        && primary_live)
+                        .then_some(confirm_row);
                 }
                 _ => {}
             }
@@ -4368,10 +4726,31 @@ impl DialogView {
         while lines.len() < height {
             lines.push(line(String::new(), Role::Description));
         }
+        // DIALOG-02: under new designs, any blank frame row that follows the
+        // footer action rows is part of the raised band. Promote up to
+        // `footer_band().bottom_bleed` such rows to `Role::Action` so the
+        // compositor publishes them as raised modal regions. The three-cell
+        // lateral bleed needs the panel-surface seam (outside this module).
+        // The band geometry is derived from the exact same facts that drive
+        // this paint so the published metadata cannot under- or over-report
+        // the band (a Pending-phase or disabled-primary footer still paints a
+        // band and is now reported as one).
+        let band = (self.new_designs && footer_emitted && footer_rows > 0).then_some(footer_band());
+        if band.is_some() {
+            let spec = footer_band();
+            for extra in 0..usize::from(spec.bottom_bleed) {
+                let bleed = footer_first_row
+                    .saturating_add(footer_rows)
+                    .saturating_add(extra);
+                if bleed < lines.len() && lines[bleed].text.is_empty() {
+                    lines[bleed].role = Role::Action;
+                }
+            }
+        }
         (lines.into_iter().map(|mut line| {
             line.text = visible_text(&line.text, width);
             line
-        }).collect(), hits, footer_row)
+        }).collect(), hits, footer_row, band)
     }
 
     fn require_interactive(&self) -> Result<(), DialogError> {
@@ -12475,5 +12854,1041 @@ mod dialog07_tests {
             !row.contains(&"A".repeat(40)),
             "title truncated to make room: {row:?}"
         );
+    }
+}
+
+/// DIALOG-02: the shared dialog shell footer.
+///
+/// These tests exercise the real request -> layout -> composed `DialogFrame`
+/// path the production compositor consumes. The action-group split, the 59/60
+/// response, the list row padding and the raised footer band are asserted on
+/// production-facing `frame.rows` — the very `Line`s the painter turns into
+/// modal regions — not on a detached descriptor. Under new designs the footer
+/// action rows and the blank gap rows above/below them carry `Role::Action`,
+/// the raised surface role available to a dialog producer, and the exact band
+/// geometry is published on `frame.band` for the panel-surface seam. A rejected
+/// footer keeps `Role::Error` (Slot::Error + BOLD) even under new designs.
+///
+/// Seam handoff — NOT implemented by this file and not claimed as executed
+/// here. Upstream surfaces the band with the brighter `raised.high` token and
+/// bleeds three cells laterally through the `DIALOG_INSET` gutters. A dialog
+/// producer can only set `Line.role`; the live painter resolves a modal
+/// region's surface solely from `native_ui_style::style(role)`, where
+/// `Role::Action` maps to `Slot::BackgroundPanel` (raised-base), not
+/// `Slot::BackgroundElement` (raised-high), and every region stops at
+/// `content_width`. The token swap and the lateral gutter fill therefore
+/// require changes in the `native_view`/`tui_entry`/`native_ui_style` seam,
+/// which is outside this module's write grant. What IS real and asserted
+/// here: the exact band geometry on the production frame, the in-frame rows
+/// promoted to the raised `Role::Action`, and the 59/60 action routing. No
+/// test claims an unexecuted per-cell raised-high/gutter paint. Every
+/// pre-existing semantic footer test is left untouched.
+#[cfg(test)]
+mod dialog02_footer_tests {
+    use super::*;
+    use crate::native_modal_layer::dialog_footer_narrow;
+    use crate::native_ui_style::Role;
+
+    fn confirm_request() -> DialogRequest {
+        DialogRequest {
+            id: "d02-footer".to_owned(),
+            session_id: "ses-1".to_owned(),
+            kind: DialogKind::Confirm,
+            title: "Confirm change".to_owned(),
+            choices: vec!["yes".to_owned(), "no".to_owned()],
+            message: None,
+            disabled: Vec::new(),
+            error: None,
+            description: None,
+        }
+    }
+
+    fn kind_request(kind: DialogKind) -> DialogRequest {
+        let mut request = confirm_request();
+        request.id = format!("d02-{kind:?}");
+        request.kind = kind;
+        if kind == DialogKind::Permission {
+            request.choices = vec!["allow".to_owned(), "deny".to_owned()];
+        }
+        request
+    }
+
+    /// `terminal` is the real terminal column count. The production
+    /// `dialog_frame_rect.width` is the *panel* width
+    /// (`content_width + 2*DIALOG_INSET`), which for a Medium dialog is
+    /// `min(60, terminal - 2)` — two cells narrower than the terminal on any
+    /// screen below 62 columns. Reconstruct that exact rect here so the
+    /// 59/60-column response is exercised on the real composition path: a
+    /// 59-cell terminal stacks the secondary group, a 60-cell terminal keeps
+    /// one shared action bar.
+    fn panel_rect(terminal: u16) -> DialogRect {
+        DialogRect {
+            x: 0,
+            y: 0,
+            width: crate::native_modal_layer::dialog_panel_width(DialogSize::Medium, terminal),
+            height: 16,
+        }
+    }
+
+    fn composed(terminal: u16, new_designs: bool) -> DialogFrame {
+        let mut view = DialogView::new();
+        view.set_new_designs(new_designs);
+        view.open_request(confirm_request()).expect("confirm opens");
+        view.compose_at(panel_rect(terminal), 16)
+            .expect("composed frame")
+    }
+
+    fn composed_rejected(terminal: u16, new_designs: bool) -> DialogFrame {
+        let mut view = DialogView::new();
+        view.set_new_designs(new_designs);
+        view.open_request(confirm_request()).expect("confirm opens");
+        view.rejected = true;
+        view.compose_at(panel_rect(terminal), 16)
+            .expect("composed frame")
+    }
+
+    /// Canonical check entry point: the shared dialog shell footer exposes two
+    /// independently addressable action groups on the real composed frame.
+    /// The committing action stays byte-identical for click-confirm detection;
+    /// the non-committing dismiss action shares the wide bar with navigation.
+    #[test]
+    fn footer() {
+        // A comfortably wide terminal (panel capped at 60, body 54) so both
+        // action groups are fully visible on the shared bar; the exact 59/60
+        // boundary itself is pinned by `compact_footer`.
+        let frame = composed(80, false);
+        let footer = frame
+            .rows
+            .iter()
+            .find(|row| row.text.contains("click here confirm"))
+            .expect("footer row on the production frame");
+        assert!(footer.text.contains("1–9 / ↑↓ choose"));
+        assert!(footer.text.contains("Esc deny"), "dismiss action is on the bar");
+        assert!(
+            footer.text.ends_with("Enter / click here confirm"),
+            "committing primary action is right-aligned: {:?}",
+            footer.text
+        );
+        assert_eq!(footer.role, Role::Hint, "legacy footer is a plain hint");
+
+        // The same action bar is a raised band row under new designs, and the
+        // frame publishes the exact band geometry that was painted. The
+        // brighter raised.high token and the gutter bleed are the painter
+        // seam's responsibility; this asserts the producer-side band rows.
+        let designed = composed(80, true);
+        let designed_footer = designed
+            .rows
+            .iter()
+            .find(|row| row.text.contains("click here confirm"))
+            .expect("designed footer row on the production frame");
+        assert_eq!(designed_footer.role, Role::Action, "new-designs action bar is raised");
+        assert_eq!(designed.band, Some(footer_band()), "band geometry is published on the frame");
+    }
+
+    /// Canonical check entry point: below 60 terminal columns the whole
+    /// secondary group (navigation **and** dismissal) stacks above the primary
+    /// action bar, and at 60 both share one action bar. The production panel
+    /// rect is two cells narrower than the terminal (`dialogWidth` cap), so
+    /// `composed` reconstructs it from the terminal width: `composed(59)`
+    /// (panel 57) stacks while `composed(60)` (panel 58) shares the bar.
+    #[test]
+    fn compact_footer() {
+        assert!(dialog_footer_narrow(59));
+        assert!(!dialog_footer_narrow(60));
+        let narrow = composed(59, false);
+        let secondary = narrow
+            .rows
+            .iter()
+            .position(|row| row.text.contains("1–9 / ↑↓ choose") && row.text.contains("Esc deny"))
+            .expect("secondary group stacked at 59");
+        let primary = narrow
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("primary row at 59");
+        assert!(primary > secondary);
+        assert!(
+            narrow.rows[secondary].text.contains("Esc deny"),
+            "the stacked secondary keeps the dismiss action: {:?}",
+            narrow.rows[secondary].text
+        );
+        let wide = composed(60, false);
+        let footer = wide
+            .rows
+            .iter()
+            .find(|row| row.text.contains("click here confirm"))
+            .expect("footer row at 60");
+        assert!(footer.text.contains("1–9 / ↑↓ choose"), "60 shares one row");
+
+        // The raised band is independent of the 59/60 response: at 59 columns
+        // under new designs the whole secondary group still stacks and both
+        // action rows are raised band rows with published geometry.
+        let designed = composed(59, true);
+        let rows: Vec<&str> = designed.rows.iter().map(|row| row.text.as_str()).collect();
+        let secondary = rows
+            .iter()
+            .position(|row| row.contains("1–9 / ↑↓ choose") && row.contains("Esc deny"))
+            .expect("stacked secondary at 59 under new designs");
+        let primary = rows
+            .iter()
+            .position(|row| row.contains("click here confirm"))
+            .expect("primary at 59 under new designs");
+        assert!(primary > secondary, "secondary still stacks in the band");
+        assert_eq!(designed.rows[secondary].role, Role::Action);
+        assert_eq!(designed.rows[primary].role, Role::Action);
+        assert_eq!(designed.band, Some(footer_band()));
+    }
+
+    /// Regression guard for the off-by-two this repair removes: build the
+    /// exact production rect for a Medium dialog on screens from 58 to 80
+    /// cells, reconstruct `center_cols` exactly as `layout` does (body width
+    /// + two gutters + the two-cell `dialogWidth` cap), and assert both that
+    /// decision and the composed frame agree with `terminal < 60`.
+    #[test]
+    fn footer_reconstructs_terminal_width_from_production_rect() {
+        use crate::native_modal_layer::{dialog_panel_width, DIALOG_INSET};
+        // `DialogSize` is already in scope through `super::*`.
+        let panel_width = |terminal: u16| dialog_panel_width(DialogSize::Medium, terminal);
+        for terminal in [58u16, 59, 60, 61, 62, 80] {
+            let panel = panel_width(terminal);
+            let body = panel.saturating_sub(2 * DIALOG_INSET);
+            let center_cols = body
+                .saturating_add(2 * DIALOG_INSET)
+                .saturating_add(2);
+            let expected_narrow = terminal < 60;
+            assert_eq!(
+                dialog_footer_narrow(center_cols),
+                expected_narrow,
+                "terminal {terminal} -> panel {panel} -> center_cols {center_cols}"
+            );
+            let frame = composed(terminal, false);
+            let stacked = frame.rows.iter().any(|row| {
+                row.text.contains("1–9 / ↑↓ choose")
+                    && row.text.contains("Esc deny")
+                    && !row.text.contains("click here confirm")
+            });
+            assert_eq!(
+                stacked, expected_narrow,
+                "terminal {terminal} (panel {panel}) composed stacking={stacked}"
+            );
+        }
+    }
+
+    /// The 59/60 decision must use the *terminal* width, not the composed
+    /// panel width (two cells narrower). Compose through the production
+    /// `compose(terminal_width, …)` path so the off-by-two cannot return:
+    /// a 59-cell terminal stacks the secondary group, a 60-cell terminal does
+    /// not.
+    #[test]
+    fn footer_59_60_boundary_uses_terminal_width_through_compose() {
+        for (terminal, expected_stacked) in [(59u16, true), (60u16, false)] {
+            let mut view = DialogView::new();
+            view.open_request(confirm_request()).expect("confirm opens");
+            let frame = view.compose(terminal, 30, 16).expect("composed frame");
+            let stacked = frame.rows.iter().any(|row| {
+                row.text.contains("1–9 / ↑↓ choose")
+                    && row.text.contains("Esc deny")
+                    && !row.text.contains("click here confirm")
+            });
+            assert_eq!(
+                stacked, expected_stacked,
+                "terminal {terminal} (panel {}) stacked={stacked}",
+                frame.panel.width
+            );
+        }
+    }
+
+    #[test]
+    fn footer_actions_split_into_secondary_and_primary_groups() {
+        let mut view = DialogView::new();
+        view.open_request(confirm_request()).expect("confirm opens");
+        let actions = view.footer_actions();
+        assert_eq!(
+            actions.secondary,
+            vec!["1–9 / ↑↓ choose".to_owned(), "Esc deny".to_owned()]
+        );
+        assert_eq!(actions.primary, vec!["Enter / click here confirm".to_owned()]);
+        assert_eq!(
+            actions.joined(),
+            "1–9 / ↑↓ choose · Esc deny · Enter / click here confirm"
+        );
+
+        let mut prompt = DialogView::new();
+        prompt.open_prompt("p", "s", "Rename", "value", None).expect("prompt opens");
+        assert!(prompt.footer_actions().secondary.is_empty());
+        assert_eq!(prompt.footer_actions().joined(), "Enter: save · Esc: cancel");
+
+        let mut rejected = DialogView::new();
+        rejected.open_request(confirm_request()).expect("confirm opens");
+        rejected.rejected = true;
+        assert_eq!(
+            rejected.footer_actions().secondary,
+            vec!["Decision rejected — ↑/↓ choose".to_owned(), "Esc deny".to_owned()]
+        );
+        assert_eq!(rejected.footer_actions().primary, vec!["Enter retry".to_owned()]);
+        assert_eq!(
+            rejected.footer_actions().joined(),
+            "Decision rejected — ↑/↓ choose · Esc deny · Enter retry"
+        );
+    }
+
+    /// Every action from the historical single-line hint is still present in a
+    /// group; only the grouping (secondary/non-committing first, primary/
+    /// committing last) follows upstream. Stash's destructive `ctrl+d delete`
+    /// stays in the committing primary group.
+    #[test]
+    fn footer_groups_cover_all_legacy_hint_actions() {
+        let joined = |kind| {
+            let mut view = DialogView::new();
+            view.open_request(kind_request(kind)).expect("dialog opens");
+            view.footer_actions().joined()
+        };
+        assert_eq!(
+            joined(DialogKind::Confirm),
+            "1–9 / ↑↓ choose · Esc deny · Enter / click here confirm"
+        );
+        assert_eq!(joined(DialogKind::Mcp), "↑↓ choose · Esc close · Enter toggle");
+        assert_eq!(joined(DialogKind::Sessions), "↑↓ choose · Esc close · Enter open");
+        assert_eq!(
+            joined(DialogKind::Stash),
+            "↑↓ choose · Esc close · Enter restore · ctrl+d delete"
+        );
+        assert_eq!(
+            joined(DialogKind::Permission),
+            "1–9 / ↑↓ choose · Esc deny · Enter / click here confirm"
+        );
+    }
+
+    /// The 59/60 response is shared by every action dialog, not only Confirm.
+    #[test]
+    fn footer_narrow_stacks_secondary_across_action_dialog_kinds() {
+        for kind in [DialogKind::Mcp, DialogKind::Sessions, DialogKind::Stash] {
+            let mut view = DialogView::new();
+            view.open_request(kind_request(kind)).expect("dialog opens");
+            let actions = view.footer_actions();
+            assert!(!actions.secondary.is_empty(), "{kind:?} has a non-committing group");
+            assert!(!actions.primary.is_empty(), "{kind:?} has a committing group");
+
+            let secondary_joined = actions.secondary.join(" · ");
+            let primary_joined = actions.primary.join(" · ");
+
+            let narrow = actions.rows(59, 54);
+            assert_eq!(narrow.len(), 2, "{kind:?} stacks below 60");
+            assert_eq!(narrow[0], secondary_joined);
+            assert_eq!(narrow[1], primary_joined);
+
+            let wide = actions.rows(60, 54);
+            assert_eq!(wide.len(), 1, "{kind:?} shares one bar at 60");
+            assert!(wide[0].contains(actions.secondary[0].as_str()));
+            assert!(wide[0].ends_with(primary_joined.as_str()));
+        }
+    }
+
+    /// The wide action bar places the secondary group left and the committing
+    /// primary group right with at least the upstream two-cell gap.
+    #[test]
+    fn footer_wide_row_places_secondary_left_and_primary_right() {
+        let mut view = DialogView::new();
+        view.open_request(confirm_request()).expect("confirm opens");
+        let actions = view.footer_actions();
+        let rows = actions.rows(60, 54);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let secondary = "1–9 / ↑↓ choose · Esc deny";
+        let primary = "Enter / click here confirm";
+        let secondary_at = row.find(secondary).expect("secondary group");
+        let primary_at = row.find(primary).expect("primary group byte-identical");
+        assert!(primary_at > secondary_at, "secondary left, primary right: {row:?}");
+        assert!(
+            primary_at >= secondary_at + secondary.len() + 2,
+            "upstream two-cell inter-group gap: {row:?}"
+        );
+        assert!(row.ends_with(primary), "primary hugs the right edge: {row:?}");
+    }
+
+    /// With no secondary group (Prompt / Pending) the lone primary keeps the
+    /// previous left-aligned hint instead of flipping right.
+    #[test]
+    fn footer_wide_row_keeps_primary_left_when_secondary_empty() {
+        let mut prompt = DialogView::new();
+        prompt.open_prompt("p", "s", "Rename", "value", None).expect("prompt opens");
+        assert_eq!(
+            prompt.footer_actions().rows(60, 54),
+            vec!["Enter: save · Esc: cancel".to_owned()]
+        );
+    }
+
+    /// On a constrained action bar only the non-committing secondary group is
+    /// clipped; the committing primary keeps its byte-identical spelling at the
+    /// right edge so click-confirm column detection cannot be truncated away.
+    #[test]
+    fn footer_constrained_bar_clips_secondary_but_keeps_primary() {
+        let actions = FooterActions {
+            secondary: vec!["a very long navigation hint that will not fit".to_owned()],
+            primary: vec!["Enter / click here confirm".to_owned()],
+        };
+        let row = actions.wide_row(30);
+        assert!(row.ends_with("Enter / click here confirm"), "primary intact: {row:?}");
+        assert!(!row.contains("navigation"), "secondary is clipped: {row:?}");
+        assert_eq!(crate::native_view_layout::visit_unpadded_cells(&row, 100, |_, _| {}), 30);
+    }
+
+    #[test]
+    fn footer_rows_route_through_dialog_footer_narrow_center_cols() {
+        assert!(dialog_footer_narrow(59));
+        assert!(!dialog_footer_narrow(60));
+        let actions = FooterActions {
+            secondary: vec!["secondary-a".to_owned(), "secondary-b".to_owned()],
+            primary: vec!["primary".to_owned()],
+        };
+        let wide = actions.rows(60, 54);
+        assert_eq!(wide.len(), 1);
+        assert!(wide[0].contains("secondary-a"));
+        assert!(wide[0].contains("secondary-b"));
+        assert!(wide[0].ends_with("primary"));
+        assert_eq!(
+            actions.rows(59, 54),
+            vec!["secondary-a · secondary-b", "primary"],
+            "below 60 the secondary group stacks as one row above the primary"
+        );
+    }
+
+    /// The production compositor supplies the authoritative terminal column
+    /// count in `DialogLayoutMetrics.center_cols`. The 59/60 decision must
+    /// honor that explicit value rather than one reconstructed from the body
+    /// budget, so composition cannot drift by the two-cell `dialogWidth` cap
+    /// or by non-default box padding. This guards the real
+    /// `render_styled_with_metrics` entry (not just `FooterActions::rows`):
+    /// an explicit 59 stacks even when the body would reconstruct a wide bar,
+    /// and an explicit 60 shares one bar even when the body would reconstruct
+    /// a stacked layout.
+    #[test]
+    fn footer_honors_explicit_center_cols_over_reconstructed_body_width() {
+        let rows_for = |center_cols: u16, body_width: usize| {
+            let mut view = DialogView::new();
+            view.open_request(confirm_request()).expect("confirm opens");
+            let mut metrics = DialogLayoutMetrics::new(
+                body_width,
+                16,
+                16,
+                DialogViewportPolicy::ContentBudget,
+            );
+            metrics.center_cols = Some(center_cols);
+            view.render_styled_with_metrics(metrics)
+        };
+
+        // Explicit 59 stacks the whole secondary group even though a 54-cell
+        // body would reconstruct 62 (a single wide bar) if the override were
+        // ignored.
+        let narrow = rows_for(59, 54);
+        let secondary = narrow
+            .iter()
+            .position(|line| line.text.contains("1–9 / ↑↓ choose") && line.text.contains("Esc deny"))
+            .expect("stacked secondary group at explicit 59");
+        let primary = narrow
+            .iter()
+            .position(|line| line.text.contains("click here confirm"))
+            .expect("primary row at explicit 59");
+        assert!(primary > secondary, "explicit 59 cols stacks the secondary group");
+        assert!(!narrow[secondary].text.contains("click here confirm"));
+
+        // Explicit 60 keeps one shared bar even though a 51-cell body would
+        // reconstruct 59 (a stacked layout) if the override were ignored. The
+        // two groups land on a single row: the navigation hint stays left and
+        // the byte-identical committing action stays at the right edge.
+        let wide = rows_for(60, 51);
+        let shared = wide
+            .iter()
+            .position(|line| {
+                line.text.starts_with("1–9 / ↑↓ choose") && line.text.contains("click here confirm")
+            })
+            .expect("one shared bar at explicit 60");
+        assert!(
+            wide[shared].text.starts_with("1–9 / ↑↓ choose"),
+            "secondary group stays left on the shared bar: {:?}",
+            wide[shared].text
+        );
+    }
+
+    /// The 59/60 decision follows the fully reconstructed terminal width, not
+    /// just the body: `render(width, …)` takes the body budget directly, and
+    /// `layout` adds 2 gutters + the 2-cell `dialogWidth` cap, so a body of 51
+    /// cells reconstructs a 59-cell terminal (stacked) and 52 reconstructs 60
+    /// (shared bar). Confirm still targets the primary row.
+    #[test]
+    fn compact_footer_stacks_secondary_group_below_60_center_columns() {
+        let mut wide = DialogView::new();
+        wide.open_request(confirm_request()).expect("confirm opens");
+        let wide_rows = wide.render(52, 16);
+        let wide_footer = wide_rows
+            .iter()
+            .position(|row| row.contains("click here confirm"))
+            .expect("wide footer row");
+        assert!(
+            wide_rows[wide_footer].contains("1–9 / ↑↓ choose"),
+            "at 60 terminal columns both groups share the row: {:?}",
+            wide_rows[wide_footer]
+        );
+
+        let mut narrow = DialogView::new();
+        narrow.open_request(confirm_request()).expect("confirm opens");
+        let narrow_rows = narrow.render(51, 16);
+        let secondary = narrow_rows
+            .iter()
+            .position(|row| row.contains("1–9 / ↑↓ choose") && row.contains("Esc deny"))
+            .expect("whole secondary group stacked on its own row");
+        let primary = narrow_rows
+            .iter()
+            .position(|row| row.contains("click here confirm"))
+            .expect("primary action row");
+        assert!(primary > secondary, "secondary sits above the primary row");
+        assert!(narrow_rows[primary].contains("Enter / click here confirm"));
+        assert!(narrow.confirm_at_row(51, 16, primary), "confirm targets the primary row");
+    }
+
+    /// Composition decides by terminal width: a 59-cell rect stacks, a 60-cell
+    /// rect keeps the single action bar.
+    #[test]
+    fn compact_footer_composed_frame_routes_by_terminal_width_59_60() {
+        let wide = composed(60, false);
+        let wide_rows: Vec<&str> = wide.rows.iter().map(|row| row.text.as_str()).collect();
+        let wide_footer = wide_rows
+            .iter()
+            .position(|row| row.contains("click here confirm"))
+            .expect("wide footer row");
+        assert!(wide_rows[wide_footer].contains("1–9 / ↑↓ choose"), "60 shares one row");
+
+        let narrow = composed(59, false);
+        let narrow_rows: Vec<&str> = narrow.rows.iter().map(|row| row.text.as_str()).collect();
+        let secondary = narrow_rows
+            .iter()
+            .position(|row| row.contains("1–9 / ↑↓ choose") && row.contains("Esc deny"))
+            .expect("whole secondary group stacked at 59");
+        let primary = narrow_rows
+            .iter()
+            .position(|row| row.contains("click here confirm"))
+            .expect("primary row at 59");
+        assert!(primary > secondary, "below 60 the secondary group stacks vertically");
+    }
+
+    /// The 59/60 response and the new-designs band hold together on the real
+    /// composed frame: 59 columns paints two raised (non-empty) action rows,
+    /// 60 columns paints one shared raised bar, and both publish the exact same
+    /// band geometry. Blank band rows (gap/bleed) are excluded here so the count
+    /// pins the action groups, not the padding.
+    #[test]
+    fn band_spans_center_width_response() {
+        let narrow = composed(59, true);
+        let raised_narrow: Vec<&str> = narrow
+            .rows
+            .iter()
+            .filter(|row| row.role == Role::Action && !row.text.is_empty())
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(raised_narrow.len(), 2, "59 columns: both action rows are band rows");
+        assert_eq!(narrow.band, Some(footer_band()));
+
+        let wide = composed(60, true);
+        let raised_wide: Vec<&str> = wide
+            .rows
+            .iter()
+            .filter(|row| row.role == Role::Action && !row.text.is_empty())
+            .map(|row| row.text.as_str())
+            .collect();
+        assert_eq!(raised_wide.len(), 1, "60 columns: one shared raised bar");
+        assert_eq!(wide.band, Some(footer_band()));
+    }
+
+    /// Under new designs the raised band is made of real `frame.rows`: the
+    /// footer action row and the blank gap row immediately above it carry
+    /// `Role::Action`. The bottom bleed lands on the blank row below the
+    /// actions on a roomy layout, also promoted in-frame.
+    #[test]
+    fn footer_band_rows_are_real_frame_rows() {
+        let frame = composed(60, true);
+        let footer = frame
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("footer row in composed frame");
+
+        assert_eq!(frame.rows[footer].role, Role::Action, "action row is raised");
+        assert!(footer > 0, "a gap row sits above the footer");
+        assert!(frame.rows[footer - 1].text.is_empty(), "gap row above is blank");
+        assert_eq!(frame.rows[footer - 1].role, Role::Action, "gap row is raised");
+        assert_eq!(
+            footer_band(),
+            FooterBand { side_bleed: 3, vertical_padding: 1, bottom_bleed: 1 },
+            "upstream band geometry (lateral bleed needs the panel-surface seam)"
+        );
+
+        let legacy = composed(60, false);
+        let legacy_footer = legacy
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("legacy footer row");
+        assert_eq!(legacy.rows[legacy_footer].role, Role::Hint, "legacy has no raised band");
+    }
+
+    /// The band geometry matches upstream's three cells through each layout
+    /// gutter and one row through the bottom.
+    #[test]
+    fn footer_band_geometry_matches_upstream() {
+        let inset = crate::native_modal_layer::DIALOG_INSET;
+        let body_width = 60u16.saturating_sub(2 * inset);
+        let band = footer_band();
+
+        assert_eq!(band, FooterBand { side_bleed: 3, vertical_padding: 1, bottom_bleed: 1 });
+        assert_eq!(body_width, 54);
+        assert_eq!(band.side_bleed, inset, "the whole gutter is in the band contract");
+        assert_eq!(
+            body_width.saturating_add(band.side_bleed).saturating_add(band.side_bleed),
+            60,
+            "the band spans the full 60-cell panel"
+        );
+
+        let frame = composed(60, true);
+        let footer = frame
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("footer row");
+        assert_eq!(frame.rows[footer].role, Role::Action, "the action bar is raised");
+    }
+
+    #[test]
+    fn footer_role_tracks_state_under_both_designs() {
+        let legacy = composed(60, false);
+        let legacy_footer = legacy
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("legacy footer row");
+        assert_eq!(legacy.rows[legacy_footer].role, Role::Hint);
+
+        let designed = composed(60, true);
+        let designed_footer = designed
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("designed footer row");
+        assert_eq!(designed.rows[designed_footer].role, Role::Action);
+        assert_eq!(designed_footer, legacy_footer, "band adds no body row");
+    }
+
+    /// Dialog list rows reserve the upstream gutter: a marked row keeps one
+    /// cell, an unmarked row three (`dialog-select.tsx:915-920`).
+    #[test]
+    fn list_rows_use_upstream_row_padding() {
+        let mut view = DialogView::new();
+        view.open_request(confirm_request()).expect("confirm opens");
+        assert!(view.select(0), "first choice is selectable");
+        let rows = view.render_styled(54, 16);
+        let selected = rows
+            .iter()
+            .position(|line| line.role == Role::Selected)
+            .expect("selected choice row");
+        let unselected = rows
+            .iter()
+            .position(|line| line.role == Role::Item && line.text.contains("2."))
+            .expect("other choice row");
+        let (marked_left, _) = crate::native_palette::dialog::row_padding(true, false);
+        let (plain_left, _) = crate::native_palette::dialog::row_padding(false, false);
+        assert!(rows[selected].text.starts_with(&" ".repeat(marked_left as usize)));
+        assert!(rows[unselected].text.starts_with(&" ".repeat(plain_left as usize)));
+        assert!(plain_left > marked_left, "unmarked rows reserve a wider gutter");
+    }
+
+    /// The narrow-column response and the raised band are independent axes: at
+    /// a 59-cell terminal under new designs the secondary group still stacks
+    /// and the band covers both action rows on the real composed frame.
+    #[test]
+    fn compact_footer_new_designs_stacks_and_marks_band() {
+        let frame = composed(59, true);
+        let rows: Vec<&str> = frame.rows.iter().map(|row| row.text.as_str()).collect();
+        let secondary = rows
+            .iter()
+            .position(|row| row.contains("1–9 / ↑↓ choose") && row.contains("Esc deny"))
+            .expect("whole secondary group stacked on its own row");
+        let primary = rows
+            .iter()
+            .position(|row| row.contains("click here confirm"))
+            .expect("primary action row");
+        assert!(primary > secondary, "below 60 the secondary group stacks vertically");
+
+        assert_eq!(frame.rows[secondary].role, Role::Action);
+        assert_eq!(frame.rows[primary].role, Role::Action);
+        assert!(secondary > 0 && frame.rows[secondary - 1].text.is_empty());
+        assert_eq!(frame.rows[secondary - 1].role, Role::Action, "gap above is raised");
+    }
+
+    /// The raised band and the 59/60 response are both live through the common
+    /// `render_styled` entry, not just `compose_at`.
+    #[test]
+    fn compact_footer_new_designs_raises_band_through_render_styled() {
+        let mut narrow = DialogView::new();
+        narrow.set_new_designs(true);
+        narrow.open_request(confirm_request()).expect("confirm opens");
+        let rows = narrow.render_styled(51, 16);
+        let secondary = rows
+            .iter()
+            .position(|line| line.text.contains("1–9 / ↑↓ choose") && line.text.contains("Esc deny"))
+            .expect("secondary group stacked through render_styled");
+        let primary = rows
+            .iter()
+            .position(|line| line.text.contains("click here confirm"))
+            .expect("primary row through render_styled");
+        assert!(primary > secondary, "secondary stacks below 60 in the render path");
+        assert_eq!(rows[secondary].role, Role::Action, "stacked secondary is a raised band row");
+        assert_eq!(rows[primary].role, Role::Action, "stacked primary is a raised band row");
+
+        let mut wide = DialogView::new();
+        wide.set_new_designs(true);
+        wide.open_request(confirm_request()).expect("confirm opens");
+        let wide_rows = wide.render_styled(52, 16);
+        let wide_footer = wide_rows
+            .iter()
+            .position(|line| line.text.contains("click here confirm"))
+            .expect("footer row at 60");
+        assert!(
+            wide_rows[wide_footer].text.contains("1–9 / ↑↓ choose"),
+            "at 60 both groups share one bar through render_styled"
+        );
+        assert_eq!(wide_rows[wide_footer].role, Role::Action, "the shared bar is a raised band row");
+    }
+
+    /// The band is pinned to the exact `DialogFrame.rows` the compositor
+    /// publishes: the gap above the actions and the action row are real,
+    /// in-range frame rows carrying `Role::Action`.
+    #[test]
+    fn footer_band_rows_are_matched_compositor_frame_rows() {
+        let frame = composed(60, true);
+        let footer = frame
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("footer row");
+
+        for &row in &[footer.saturating_sub(1), footer] {
+            assert!(row < frame.rows.len(), "band row {row} is a real frame row");
+            assert_eq!(
+                frame.rows[row].role,
+                Role::Action,
+                "compositor frame row {row} carries the raised surface role"
+            );
+        }
+        assert!(frame.rows[footer].text.contains("click here confirm"));
+        assert_eq!(footer_band(), FooterBand { side_bleed: 3, vertical_padding: 1, bottom_bleed: 1 });
+    }
+
+    /// Regression: a rejected decision keeps `Role::Error` (Slot::Error +
+    /// BOLD) when the new-designs band is on.
+    #[test]
+    fn rejected_footer_keeps_error_role_under_new_designs() {
+        for new_designs in [false, true] {
+            let frame = composed_rejected(60, new_designs);
+            let footer = frame
+                .rows
+                .iter()
+                .find(|row| row.text.contains("Decision rejected"))
+                .expect("rejected footer row on the composed frame");
+            assert_eq!(
+                footer.role,
+                Role::Error,
+                "rejection keeps the Error role under new_designs={new_designs}"
+            );
+            let style = crate::native_ui_style::style(Role::Error);
+            assert_eq!(style.attributes, crate::native_ui_style::ATTR_BOLD);
+            assert!(matches!(style.foreground, crate::native_theme_runtime::Slot::Error));
+            assert!(style.background.is_none(), "Error keeps no raised background");
+        }
+    }
+
+    /// The complete band geometry is published as production data on the very
+    /// `DialogFrame` the panel-surface seam composes. Under the legacy shell
+    /// no band is advertised; narrow mode still publishes the same geometry.
+    #[test]
+    fn footer_band_geometry_is_published_on_the_composed_frame() {
+        let designed = composed(60, true);
+        assert_eq!(
+            designed.band,
+            Some(FooterBand {
+                side_bleed: 3,
+                vertical_padding: 1,
+                bottom_bleed: 1,
+            }),
+            "the exact upstream band geometry travels on the production frame"
+        );
+        let footer = designed
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("footer row");
+        assert_eq!(designed.rows[footer].role, Role::Action, "the action bar is raised");
+
+        let legacy = composed(60, false);
+        assert_eq!(legacy.band, None, "legacy shell advertises no band");
+        let narrow = composed(59, true);
+        assert_eq!(narrow.band, designed.band);
+    }
+
+    /// Regression for the band-metadata bug: `frame.band` is derived from the
+    /// same facts that paint the band, not from `footer_row.is_some()`. A
+    /// Pending-phase footer (no click-confirm target) and a footer whose
+    /// committing primary is disabled still paint raised band rows, so the
+    /// metadata must still report a band.
+    #[test]
+    fn footer_band_metadata_tracks_paint_in_pending_and_disabled_primary() {
+        let mut pending = DialogView::new();
+        pending.set_new_designs(true);
+        pending.open_request(confirm_request()).expect("confirm opens");
+        assert!(pending.select(0), "first choice selectable");
+        let _ = pending.answer().expect("decision issued");
+        assert!(pending.pending());
+        let pending_frame = pending
+            .compose_at(panel_rect(60), 16)
+            .expect("composed pending frame");
+        assert_eq!(pending_frame.footer_row, None, "no click-confirm while pending");
+        assert_eq!(
+            pending_frame.band,
+            Some(footer_band()),
+            "pending footer paints a band and reports it"
+        );
+        assert!(
+            pending_frame.rows.iter().any(|row| {
+                row.role == Role::Action && row.text.contains("decision sent")
+            }),
+            "pending band row is raised"
+        );
+
+        let mut disabled = DialogView::new();
+        disabled.set_new_designs(true);
+        disabled.open_request(confirm_request()).expect("confirm opens");
+        disabled.set_footer_disabled_actions(["Enter / click here confirm".to_owned()]);
+        let disabled_frame = disabled
+            .compose_at(panel_rect(60), 16)
+            .expect("composed frame");
+        assert_eq!(disabled_frame.footer_row, None, "disabled primary is not clickable");
+        assert_eq!(
+            disabled_frame.band,
+            Some(footer_band()),
+            "band metadata matches the band painted on the rows"
+        );
+        assert!(
+            disabled_frame.rows.iter().any(|row| row.role == Role::Action),
+            "raised band rows exist even with no live committing action"
+        );
+    }
+
+    /// A command-backed footer action whose configured shortcut is missing is
+    /// hidden from the bar (`dialog.tsx:1947`); clearing the seed restores it.
+    #[test]
+    fn missing_shortcuts_hide_command_backed_footer_actions() {
+        let mut view = DialogView::new();
+        view.open_request(confirm_request()).expect("confirm opens");
+        view.set_footer_hidden_actions(["Esc deny".to_owned()]);
+
+        let actions = view.footer_actions();
+        assert!(!actions.secondary.iter().any(|a| a == "Esc deny"));
+        assert!(actions.secondary.iter().any(|a| a.contains("↑↓ choose")));
+        assert_eq!(actions.primary, vec!["Enter / click here confirm".to_owned()]);
+
+        let frame = view
+            .compose_at(panel_rect(60), 16)
+            .expect("composed frame");
+        let footer = frame
+            .rows
+            .iter()
+            .find(|row| row.text.contains("click here confirm"))
+            .expect("footer row");
+        assert!(!footer.text.contains("Esc deny"), "hidden action is off the bar");
+        assert!(footer.text.contains("click here confirm"), "primary stays intact");
+
+        view.set_footer_hidden_actions(std::iter::empty::<String>());
+        assert_eq!(
+            view.footer_actions().joined(),
+            "1–9 / ↑↓ choose · Esc deny · Enter / click here confirm"
+        );
+    }
+
+    /// A disabled footer action is removed from both groups: a disabled primary
+    /// leaves no click-confirm target at all, a disabled secondary simply drops
+    /// from the left group.
+    #[test]
+    fn disabled_footer_actions_neither_dispatch_nor_appear_enabled() {
+        let mut view = DialogView::new();
+        view.open_request(confirm_request()).expect("confirm opens");
+        view.set_footer_disabled_actions(["Esc deny".to_owned()]);
+        assert_eq!(
+            view.footer_actions().secondary,
+            vec!["1–9 / ↑↓ choose".to_owned()]
+        );
+        let frame = view
+            .compose_at(panel_rect(60), 16)
+            .expect("composed frame");
+        assert!(frame.footer_row.is_some(), "primary click target retained");
+
+        let mut view2 = DialogView::new();
+        view2.open_request(confirm_request()).expect("confirm opens");
+        view2.set_footer_disabled_actions(["Enter / click here confirm".to_owned()]);
+        assert!(view2.footer_actions().primary.is_empty());
+        let frame2 = view2
+            .compose_at(panel_rect(60), 16)
+            .expect("composed frame");
+        assert!(
+            frame2.rows.iter().all(|row| !row.text.contains("click here confirm")),
+            "disabled committing action is not advertised"
+        );
+        assert_eq!(frame2.footer_row, None, "disabled action is not clickable");
+    }
+
+    /// The raised band covers the vertical-padding gap above the actions, the
+    /// action row itself and one bottom-bleed row below -- all real composed
+    /// `DialogFrame.rows`. The brighter token and three-cell lateral fill stay
+    /// the documented external seam; this pins only the in-frame rows.
+    #[test]
+    fn footer_band_covers_gap_action_and_bottom_bleed_rows() {
+        let frame = composed(60, true);
+        let footer = frame
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("footer row");
+        let band = frame.band.expect("new-designs band is published");
+        assert_eq!(usize::from(band.vertical_padding), 1);
+        assert_eq!(usize::from(band.bottom_bleed), 1);
+
+        let gap = footer.saturating_sub(usize::from(band.vertical_padding));
+        assert!(gap < footer, "a distinct gap row sits above the footer");
+        assert!(frame.rows[gap].text.is_empty());
+        assert_eq!(frame.rows[gap].role, Role::Action, "gap row is raised");
+
+        assert_eq!(frame.rows[footer].role, Role::Action);
+
+        let bleed = footer + 1;
+        assert!(bleed < frame.rows.len(), "a bottom-bleed frame row exists");
+        assert!(frame.rows[bleed].text.is_empty());
+        assert_eq!(frame.rows[bleed].role, Role::Action, "bottom bleed is raised");
+
+        let legacy = composed(60, false);
+        let legacy_footer = legacy
+            .rows
+            .iter()
+            .position(|row| row.text.contains("click here confirm"))
+            .expect("legacy footer row");
+        assert_eq!(legacy.band, None);
+        assert_eq!(legacy.rows[legacy_footer].role, Role::Hint);
+    }
+
+    /// Compose a frame from an exact caller rect (used by the padding test
+    /// below to reproduce `native_view::dialog_frame_rect` byte-for-byte).
+    fn composed_at_rect(panel: DialogRect, new_designs: bool) -> DialogFrame {
+        let mut view = DialogView::new();
+        view.set_new_designs(new_designs);
+        view.open_request(confirm_request()).expect("confirm opens");
+        view.compose_at(panel, 16).expect("composed frame")
+    }
+
+    /// The 59/60 decision must follow the real terminal width even when the
+    /// dialog box is painted with a non-default (user-configurable) padding.
+    /// The old reconstruction `body + 2*DIALOG_INSET + 2` was only exact for
+    /// `padding = 1`; here the panel rect is built exactly as
+    /// `native_view::dialog_frame_rect` builds it for each padding value and
+    /// the boundary must stay at 59/60 in every case.
+    #[test]
+    fn footer_center_cols_exact_for_nondefault_box_padding() {
+        use crate::native_modal_layer::DIALOG_INSET;
+        // Medium dialog on a narrow terminal: modal width = terminal - 2,
+        // inset = 2 + padding, panel.x = dialog_panel_x(1) + inset = 3 + padding
+        // and panel.width = content_width + 2*DIALOG_INSET = terminal - 2*padding.
+        let production_rect = |terminal: u16, padding: u16| {
+            let modal_width = terminal.saturating_sub(2);
+            let inset = 2u16.saturating_add(padding);
+            let content_width = modal_width.saturating_sub(2 * inset);
+            DialogRect {
+                x: 3u16.saturating_add(padding),
+                y: 0,
+                width: content_width.saturating_add(2 * DIALOG_INSET),
+                height: 16,
+            }
+        };
+        let stacked = |frame: &DialogFrame| {
+            frame.rows.iter().any(|row| {
+                row.text.contains("1–9 / ↑↓ choose")
+                    && row.text.contains("Esc deny")
+                    && !row.text.contains("click here confirm")
+            })
+        };
+        for padding in [0u16, 1, 2, 3, 4] {
+            for (terminal, expected) in [(59u16, true), (60u16, false)] {
+                let frame = composed_at_rect(production_rect(terminal, padding), false);
+                assert_eq!(
+                    stacked(&frame),
+                    expected,
+                    "padding {padding}, terminal {terminal}: 59/60 must use the terminal width"
+                );
+            }
+        }
+    }
+
+    /// A dialog whose every choice is disabled has no committing action. The
+    /// live dialog state itself hides it — no external seed is required — so
+    /// the confirm hint is not advertised and no click-confirm region exists.
+    #[test]
+    fn all_disabled_choices_hide_commit_action_through_compose() {
+        let mut view = DialogView::new();
+        view.open_request(DialogRequest {
+            disabled: vec![0, 1],
+            ..confirm_request()
+        })
+        .expect("opens with all choices disabled");
+        assert!(view.footer_actions().primary.is_empty(), "no live commit action");
+
+        let frame = view.compose(60, 30, 16).expect("composed frame");
+        assert!(
+            frame.rows.iter().all(|row| !row.text.contains("click here confirm")),
+            "disabled commit is not advertised on the painted action bar"
+        );
+        assert_eq!(frame.footer_row, None, "disabled commit has no click region");
+        assert!(
+            frame.rows.iter().any(|row| row.text.contains("↑↓ choose")),
+            "the non-committing navigation hint stays visible"
+        );
+    }
+
+    /// The two trusted-check observables hold together on the real production
+    /// `compose(terminal_width, …)` path (the one the compositor calls), not
+    /// just on the synthetic `compose_at` rect helper: below 60 terminal columns
+    /// the whole secondary group stacks onto its own row above the committing
+    /// primary, at 60 both share one action bar, and under new designs both
+    /// states paint the raised band rows and publish the exact band geometry.
+    #[test]
+    fn footer_actions_and_band_are_live_on_the_production_compose_path() {
+        for (terminal, stacked) in [(59u16, true), (60u16, false)] {
+            let mut view = DialogView::new();
+            view.set_new_designs(true);
+            view.open_request(confirm_request()).expect("confirm opens");
+            let frame = view.compose(terminal, 30, 16).expect("composed frame");
+
+            // A shared bar carries both the navigation hint and the committing
+            // action on one row; a stacked layout keeps them on separate rows.
+            let shared = frame.rows.iter().any(|row| {
+                row.text.contains("1–9 / ↑↓ choose")
+                    && row.text.contains("click here confirm")
+            });
+            assert_eq!(stacked, !shared, "terminal {terminal} 59/60 response");
+            assert!(
+                frame.rows.iter().any(|row| row.text.contains("Esc deny")),
+                "dismiss action stays on the bar at {terminal}"
+            );
+            assert_eq!(frame.band, Some(footer_band()), "band published at {terminal}");
+            assert!(
+                frame.rows.iter().any(|row| {
+                    row.role == Role::Action && row.text.contains("click here confirm")
+                }),
+                "commit row is a raised band row at {terminal}"
+            );
+        }
     }
 }
