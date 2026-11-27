@@ -1677,9 +1677,57 @@ fn compaction_wire_part(body: &str) -> Option<Value> {
         "type": "compaction",
         "status": status,
         "providerNative": parsed.get("providerNative").and_then(Value::as_bool).unwrap_or(false),
+        // STATE-002: an aborted failure is a *recorded* fact from the
+        // producer, never inferred from the status string by the projector.
+        "cancelled": parsed.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
         "reason": parsed.get("summary").and_then(Value::as_str).unwrap_or(""),
         "usage": usage,
     }))
+}
+
+/// STATE-002 producer: build one durable compaction marker body from live
+/// status facts. This is the single source for both the persisted row (via
+/// [`append_compaction_message`]) and the public transcript part (via
+/// [`compaction_wire_part`]), so a `queued`/`running`/`failed`/`cancelled`
+/// marker reaches subscribers with its real facts. `summary` is the caller's
+/// own (possibly partial) compaction summary — `None` when none has been
+/// observed, never a fabricated string. `cancelled` records an aborted failure
+/// (upstream `cancelled()`); `usage` is the request's OWN provider totals,
+/// never the resulting context size.
+#[must_use]
+fn compaction_marker_body(
+    status: &str,
+    summary: Option<&str>,
+    provider_native: bool,
+    cancelled: bool,
+    usage: Option<Value>,
+) -> Value {
+    json!({
+        "status": status,
+        "summary": summary,
+        "providerNative": provider_native,
+        "cancelled": cancelled,
+        "usage": usage,
+    })
+}
+
+/// STATE-002 live-status emit: append one compaction marker and publish its
+/// `MessageStored` event so bound transcript subscribers re-read the row while
+/// a compaction is in flight. Best-effort by design — a status marker must
+/// never change the compaction's control flow or suppress a real terminal
+/// error (`append_compaction_message` still propagates the completed marker).
+async fn live_compaction_status(
+    state: &AppState,
+    events: &event_bus::EventBus,
+    id: SessionId,
+    status: &'static str,
+    provider_native: bool,
+    cancelled: bool,
+) {
+    let _ = append_compaction_message(
+        state, events, id, status, None, provider_native, None, cancelled,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -1725,6 +1773,39 @@ mod compaction_wire_part_tests {
         .expect("valid body");
         assert_eq!(part["status"], "running");
         assert_eq!(part["usage"]["input"], 5);
+    }
+
+    #[test]
+    fn compaction_part_live_statuses_build_distinct_producer_bodies() {
+        // STATE-002: the live producer emits each status with its own facts;
+        // only an aborted failure is marked cancelled, and only the completed
+        // marker carries the request's own usage. No status is fabricated.
+        for status in ["queued", "running", "failed", "cancelled", "completed"] {
+            let body = compaction_marker_body(status, Some("partial summary"), status == "completed", status == "cancelled", None);
+            assert_eq!(body["status"], status);
+            assert_eq!(body["summary"], "partial summary");
+            assert_eq!(body["cancelled"], status == "cancelled");
+            assert_eq!(body["providerNative"], status == "completed");
+            assert!(body["usage"].is_null(), "no usage on non-completed markers");
+        }
+    }
+
+    #[test]
+    fn compaction_part_wire_projects_cancelled_and_partial_summary() {
+        // The body the producer builds must survive the public transcript
+        // projection so the CLI projector/painter sees `cancelled` and the
+        // partial summary, not a fabricated status.
+        let body = compaction_marker_body("failed", Some("kept the last turns"), false, true, None);
+        let part = compaction_wire_part(&body.to_string()).expect("valid body");
+        assert_eq!(part["type"], "compaction");
+        assert_eq!(part["status"], "failed");
+        assert_eq!(part["cancelled"], true);
+        assert_eq!(part["reason"], "kept the last turns");
+        let queued = compaction_marker_body("queued", None, false, false, None);
+        let part = compaction_wire_part(&queued.to_string()).expect("valid body");
+        assert_eq!(part["status"], "queued");
+        assert_eq!(part["cancelled"], false);
+        assert_eq!(part["reason"], "");
     }
 }
 
@@ -2174,34 +2255,71 @@ async fn compact_session(
     let (provider_id, model_id) = body.model.split_once('/').filter(|(p,m)| !p.is_empty() && !m.is_empty())
         .ok_or_else(|| ApiFailure::bad_request("model must use provider/model format"))?;
     if strategy == "fallback" {
-        let client = responses_client(provider_id).await.map_err(provider_failure)?;
-        fallback_compaction::compact(&state.sessions, &client, &owner, provider_id, model_id, keep_recent_turns).await?;
-        append_compaction_message(&state, &events, id, "completed", None, false, None).await?;
+        // STATE-002: publish the live status markers before/during fallback
+        // work. Best-effort, with no fabricated summary or usage.
+        live_compaction_status(&state, &events, id, "queued", false, false).await;
+        live_compaction_status(&state, &events, id, "running", false, false).await;
+        let client = match responses_client(provider_id).await {
+            Ok(client) => client,
+            Err(error) => {
+                live_compaction_status(&state, &events, id, "failed", false, false).await;
+                return Err(provider_failure(error));
+            }
+        };
+        if let Err(error) = fallback_compaction::compact(&state.sessions, &client, &owner, provider_id, model_id, keep_recent_turns).await {
+            live_compaction_status(&state, &events, id, "failed", false, false).await;
+            return Err(error);
+        }
+        append_compaction_message(&state, &events, id, "completed", None, false, None, false).await?;
         // TAB-21: a completed compaction is a terminal execution; record idle.
         let _ = state.sessions.mark_idle(id, Timestamp::now()).await;
         return Ok(Json(json!({"compacted":true,"strategy":"fallback"})));
     }
-    // Capture the actual durable head before loading input. The transactional
-    // save rejects concurrent appends instead of compacting unseen messages.
+    // Capture the actual durable head BEFORE any compaction status marker is
+    // appended: the checkpoint boundary must name the real pre-compaction head,
+    // never one of our own live markers. The transactional save rejects
+    // concurrent appends instead of compacting unseen messages.
     let boundary = state.sessions.history_page(id, None, 1).await
         .map_err(ApiFailure::internal)?.0.into_iter().last()
         .ok_or_else(|| ApiFailure::unprocessable("cannot compact an empty session"))?;
+    // STATE-002: publish the live queued/running markers for native compaction
+    // with no fabricated summary or usage.
+    live_compaction_status(&state, &events, id, "queued", true, false).await;
     let (history, previous_window) = checkpoint_provider_history(
         &state.sessions, id, &body.model, MAX_RESPONSES_INPUT_MESSAGES, MAX_RESPONSES_INPUT_BYTES,
     ).await?;
-    let client = responses_client(provider_id).await.map_err(provider_failure)?;
+    let client = match responses_client(provider_id).await {
+        Ok(client) => client,
+        Err(error) => {
+            live_compaction_status(&state, &events, id, "failed", true, false).await;
+            return Err(provider_failure(error));
+        }
+    };
+    live_compaction_status(&state, &events, id, "running", true, false).await;
     let mut cancelled = owner.cancellation_receiver();
     let window = tokio::select! {
         biased;
-        _ = cancelled.changed() => return Err(ApiFailure::bad_gateway("compaction cancelled")),
+        _ = cancelled.changed() => {
+            live_compaction_status(&state, &events, id, "cancelled", true, true).await;
+            return Err(ApiFailure::bad_gateway("compaction cancelled"));
+        },
         result = async {
             match previous_window.as_ref() {
                 Some(window) => client.compact_with_compaction_window(model_id, window, &history).await,
                 None => client.compact(model_id, &history).await,
             }
-        } => result.map_err(provider_failure)?,
+        } => match result {
+            Ok(window) => window,
+            Err(error) => {
+                live_compaction_status(&state, &events, id, "failed", true, false).await;
+                return Err(provider_failure(error));
+            }
+        },
     };
-    if owner.is_cancelled() { return Err(ApiFailure::bad_gateway("compaction cancelled")); }
+    if owner.is_cancelled() {
+        live_compaction_status(&state, &events, id, "cancelled", true, true).await;
+        return Err(ApiFailure::bad_gateway("compaction cancelled"));
+    }
     let window_json = serde_json::to_string(&json!({"id": window.id.clone(), "object":"response.compaction", "created_at":window.created_at, "usage":window.usage.clone(), "output":window.output.clone()}))
         .map_err(ApiFailure::internal)?;
     commit_compaction_checkpoint(state.sessions.clone(), owner.clone(), CompactionCheckpoint {
@@ -2215,6 +2333,7 @@ async fn compact_session(
         None,
         true,
         window.usage.clone(),
+        false,
     )
     .await?;
     // TAB-21: a completed compaction is a terminal execution; record idle.
@@ -2233,16 +2352,13 @@ async fn append_compaction_message(
     summary: Option<&str>,
     provider_native: bool,
     usage: Option<Value>,
+    cancelled: bool,
 ) -> Result<(), ApiFailure> {
     // STATE-002: persist the compaction request's OWN provider usage object
     // (never the resulting context size). The transcript part derives the
-    // `input`/`output` totals from it (`index.tsx:2182-2190`).
-    let part = json!({
-        "status": status,
-        "summary": summary,
-        "providerNative": provider_native,
-        "usage": usage,
-    });
+    // `input`/`output` totals from it (`index.tsx:2182-2190`). A single body
+    // builder feeds both the durable row and the live transcript projection.
+    let part = compaction_marker_body(status, summary, provider_native, cancelled, usage);
     let message = state
         .sessions
         .append_text(id, MessageRole::Compaction, part.to_string())

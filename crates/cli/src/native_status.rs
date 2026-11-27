@@ -370,6 +370,68 @@ pub fn status_line(
     out
 }
 
+/// STATE-003 retry-deadline bounds. A provider retry signal is only honoured
+/// when it carries a *real* deadline; absurd or absent values never become a
+/// fabricated countdown that would suppress the real error line.
+pub const MAX_RETRY_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000; // one week
+pub const MAX_RETRY_ATTEMPT: u64 = 10_000;
+pub const MAX_RETRY_MESSAGE_CHARS: usize = 256;
+
+/// STATE-003 live retry-deadline producer: project a real `message.retry` wire
+/// fact into footer retry state. The deadline is ALWAYS taken from a real
+/// fact — an absolute `at` (Unix ms) supplied by the server, or a real
+/// provider `retryAfterMs` added to the observation time. An absent/malformed
+/// wire object, a missing deadline, or an absurd delay yields `None`, so a
+/// generic error keeps its real `Error:` line rather than a fake countdown
+/// (`native_progress::error_line` suppresses the error when a retry exists).
+#[must_use]
+pub fn retry_from_wire(wire: Option<&serde_json::Value>, now_ms: u64) -> Option<crate::native_progress::RetryState> {
+    let wire = wire?;
+    let at_ms = wire
+        .get("at")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            let delay = wire.get("retryAfterMs").and_then(serde_json::Value::as_u64)?;
+            (delay <= MAX_RETRY_DELAY_MS).then(|| now_ms.saturating_add(delay))
+        })?;
+    let attempt = wire
+        .get("attempt")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+        .min(MAX_RETRY_ATTEMPT);
+    let message: String = wire
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(MAX_RETRY_MESSAGE_CHARS)
+        .collect();
+    Some(crate::native_progress::RetryState {
+        at_ms,
+        attempt,
+        message,
+    })
+}
+
+/// STATE-003 live turn-token diagnostics flag (`debug.turn_tokens` in the
+/// bounded CLI config JSON). A missing/malformed key stays `false`, which
+/// keeps the token row hidden rather than showing an unsolicited counter.
+#[must_use]
+pub fn turn_tokens_enabled(cli_config_json: Option<&str>) -> bool {
+    let Some(text) = cli_config_json else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("debug")?
+                .get("turn_tokens")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +702,57 @@ mod tests {
         );
         assert_eq!(live_counts_label(1, 0).as_deref(), Some("1 subagent"));
         assert_eq!(live_counts_label(0, 2).as_deref(), Some("2 shells"));
+    }
+
+    #[test]
+    fn retry_deadline_producer_uses_real_absolute_deadline() {
+        // STATE-003: an explicit `at` (server `message.retry`) is authoritative
+        // and reaches the footer verbatim; the countdown is derived from it.
+        let wire = serde_json::json!({"at": 1_700_000_060_000u64, "attempt": 2, "message": "rate limited"});
+        let retry = retry_from_wire(Some(&wire), 1_700_000_000_000).expect("real retry");
+        assert_eq!(retry.at_ms, 1_700_000_060_000);
+        assert_eq!(retry.attempt, 2);
+        assert_eq!(retry.message, "rate limited");
+        assert_eq!(crate::native_progress::retry_seconds(retry.at_ms, 1_700_000_000_000), 60);
+        // A past deadline is a real "due" label, never a fabricated future one.
+        let label = crate::native_progress::retry_label(&retry, 1_700_000_999_999);
+        assert!(label.contains("Retry due"), "{label}");
+    }
+
+    #[test]
+    fn retry_deadline_producer_derives_from_real_retry_after_only() {
+        // A real provider `retryAfterMs` is a legitimate fact; now + delay is
+        // derived from it, not invented. Absurd delays are refused.
+        let wire = serde_json::json!({"retryAfterMs": 5_000, "attempt": 1, "message": "busy"});
+        let retry = retry_from_wire(Some(&wire), 10_000).expect("derived retry");
+        assert_eq!(retry.at_ms, 15_000);
+        let absurd = serde_json::json!({"retryAfterMs": MAX_RETRY_DELAY_MS + 1});
+        assert!(retry_from_wire(Some(&absurd), 0).is_none());
+    }
+
+    #[test]
+    fn retry_deadline_producer_never_fabricates_without_a_real_fact() {
+        // STATE-003: no wire object, no deadline, or malformed input yields
+        // None so an ordinary error keeps its real `Error:` line. The error
+        // line is suppressed only when a genuine retry exists.
+        assert!(retry_from_wire(None, 1_000).is_none());
+        assert!(retry_from_wire(Some(&serde_json::json!({"attempt": 1, "message": "oops"})), 1_000).is_none());
+        assert!(retry_from_wire(Some(&serde_json::json!({"at": "tomorrow"})), 1_000).is_none());
+        assert!(crate::native_progress::error_line("boom", false, false, false)
+            == crate::native_progress::ErrorLine::Ordinary("Error: boom".into()));
+        // A real retry suppresses that error line (upstream parity).
+        assert_eq!(
+            crate::native_progress::error_line("boom", false, true, false),
+            crate::native_progress::ErrorLine::None
+        );
+    }
+
+    #[test]
+    fn retry_turn_tokens_flag_defaults_off_and_reads_real_config() {
+        assert!(!turn_tokens_enabled(None));
+        assert!(!turn_tokens_enabled(Some(r#"{"debug":{"turn_tokens":false}}"#)));
+        assert!(!turn_tokens_enabled(Some("not json")));
+        assert!(turn_tokens_enabled(Some(r#"{"debug":{"turn_tokens":true}}"#)));
     }
 }
 

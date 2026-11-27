@@ -1424,6 +1424,12 @@ struct LiveSnapshot {
     session_idle_at: Option<i64>,
     #[cfg(feature = "native")]
     session_viewed_at: Option<i64>,
+    /// STATE-003: a REAL retry deadline from the server's `message.retry`
+    /// wire fact (`target["retry"]`), projected by
+    /// [`crate::native_status::retry_from_wire`]. `None` when the server sends
+    /// no retry — no deadline is ever fabricated from an ordinary error.
+    #[cfg(feature = "native")]
+    session_retry: Option<crate::native_progress::RetryState>,
 }
 
 /// TAB-10 producer: derive VCS facts for a session's working directory by
@@ -2232,6 +2238,18 @@ fn snapshot_from_listing(
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
+    // STATE-003: project the server's REAL `message.retry` wire fact. No
+    // retry object on the wire => None, never a countdown derived from the
+    // ordinary error line. `at` (absolute Unix ms) is authoritative; a real
+    // `retryAfterMs` is added to the observation time by the producer.
+    #[cfg(feature = "native")]
+    let session_retry = {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        crate::native_status::retry_from_wire(target.get("retry"), now_ms)
+    };
     Ok(LiveSnapshot {
         origin: origin.to_owned(),
         session_id: id,
@@ -2271,6 +2289,8 @@ fn snapshot_from_listing(
         session_idle_at: crate::native_assistant_facts::created_at_ms(target, "/idle_at"),
         #[cfg(feature = "native")]
         session_viewed_at: crate::native_assistant_facts::created_at_ms(target, "/viewed_at"),
+        #[cfg(feature = "native")]
+        session_retry,
     })
 }
 
@@ -12154,10 +12174,13 @@ fn native_loop(
     // 40 ms scanner accrues delta only across consecutive frames.
     let mut footer_frame_id: u64 = 0;
     let mut footer_last_ms: u64 = 0;
-    // STATE-003: the live retry deadline (`message.retry`). The Rust server
-    // emits no retry event, so this stays `None` unless a REAL retry state
-    // arrives; no countdown is ever fabricated from an ordinary error.
+    // STATE-003: the live retry deadline (`message.retry`). This stays `None`
+    // unless a REAL retry state arrives from the server session fact; no
+    // countdown is ever fabricated from an ordinary error.
     let mut footer_retry: Option<crate::native_progress::RetryState> = None;
+    // STATE-003: the live turn-token diagnostic steps feeding
+    // `ShellFooter::set_tokens` only when `debug.turn_tokens` is enabled.
+    let mut footer_token_steps: Vec<crate::native_progress::TokenStep> = Vec::new();
     // STATE-004: stable start time per running-shell subject id. Set once when
     // a shell is first observed running and cleared when it completes, so the
     // 3 s hint delay counts from the real start, not the frame clock.
@@ -12190,6 +12213,16 @@ fn native_loop(
     for diagnostic in &preferences.diagnostics {
         append_transcript(&mut transcript, format!("error: {diagnostic}"));
     }
+    // STATE-003: `debug.turn_tokens` diagnostics flag, read from the bounded
+    // CLI config. Off (token row hidden) unless the config opts in; a missing
+    // or malformed config never shows an unsolicited counter.
+    let footer_turn_tokens = config_paths.iter().any(|path| {
+        let mut budget = crate::native_ui_budget::ReadBudget::default();
+        matches!(
+            budget.read(path, 64 * 1024, "CLI config"),
+            Ok(Some(text)) if crate::native_status::turn_tokens_enabled(Some(&text))
+        )
+    });
     // TAB-23: the live `session.tab.*` chord table resolved from the raw
     // config `keybinds` object (`config/index.tsx:78`), held owned and
     // re-borrowed as `(&str, &str)` rows for `resolve_tab_shortcut`. With no
@@ -13352,6 +13385,30 @@ fn native_loop(
                                     .and_then(|model| model.cost)
                                     .and_then(|cost| cost.price(input, output)),
                             );
+                            // STATE-003: accumulate this producer round's REAL usage
+                            // for the optional `debug.turn_tokens` footer diagnostics.
+                            // Wire `input` is inclusive of cached, so split the
+                            // non-cached input out to avoid double counting; the
+                            // producer's own provider/model identity travels with it
+                            // (absent identity stays empty, never the selected UI one).
+                            let cache_read = cached.unwrap_or(0);
+                            let provider = model.as_ref().map(|m| m.provider_id.clone()).unwrap_or_default();
+                            let model_id = model.as_ref().map(|m| m.model_id.clone()).unwrap_or_default();
+                            footer_token_steps.push(crate::native_progress::TokenStep {
+                                usage: crate::native_progress::TokenUsage {
+                                    input: input.saturating_sub(cache_read),
+                                    output,
+                                    reasoning: 0,
+                                    cache_read,
+                                    cache_write: 0,
+                                },
+                                provider,
+                                model: model_id,
+                            });
+                            const MAX_FOOTER_TOKEN_STEPS: usize = 512;
+                            if footer_token_steps.len() > MAX_FOOTER_TOKEN_STEPS {
+                                footer_token_steps.remove(0);
+                            }
                         }
                         native_turn::Event::ToolCall {
                             call_id,
@@ -14710,10 +14767,24 @@ fn native_loop(
         let footer_delta_ms = footer_now_ms.saturating_sub(footer_last_ms);
         footer_last_ms = footer_now_ms;
         {
+            // STATE-003: the server's REAL `message.retry` fact (if any) is
+            // authoritative for this frame. The local edge is cleared on a
+            // settled turn; re-reading the snapshot keeps the countdown tied
+            // to the server's deadline and never fabricates one.
+            if let Some(snapshot) = live.as_ref() {
+                footer_retry = snapshot.session_retry.clone();
+            }
             let footer = view.shell_footer_mut();
             footer.set_running(busy_now);
             footer.set_animations(animations);
             footer.set_retry(footer_retry.clone());
+            // STATE-003: the turn-token diagnostics row is fed from the live
+            // `debug.turn_tokens` flag and the real producer rounds observed
+            // this turn. Disabled (or no steps) => None, so no row is shown.
+            footer.set_tokens(crate::native_progress::token_diagnostics(
+                &footer_token_steps,
+                footer_turn_tokens,
+            ));
             // Resolved `session.background` shortcut (`keybind.ts:129` default
             // `ctrl+b`); same hardcoded-default convention as the rail
             // shortcuts above. An empty value hides the hint.
@@ -22754,7 +22825,7 @@ mod tab_binding_tests {
         let mut completion = crate::native_completion::Completion::default();
         let models = vec![native_setup::Model { id: "child".into(), name: "Child".into(), provider_id: "fixture".into(), context_window: None, free: false, cost: None, variants: Vec::new(), provider_name: None, provider_registry_name: None }];
         let mut selected = None;
-        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None };
+        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None, session_retry: None };
         commit_child_route(snapshot, "child draft".into(), 2, 8, 13, Some("fixture/child".into()), &models, &mut selected, &mut view, &mut live, &mut history, &mut generation, &mut draft, &mut cursor, &mut route, &mut completion, None);
         assert_eq!(draft, "child draft");
         assert_eq!(cursor, 8);
@@ -22772,7 +22843,7 @@ mod tab_binding_tests {
         let mut route = true;
         let mut completion = crate::native_completion::Completion::default();
         let mut selected = None;
-        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None };
+        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None, session_retry: None };
         commit_child_route(snapshot, "child draft".into(), 2, 8, 13, Some("fixture/child".into()), &models, &mut selected, &mut view, &mut live, &mut history, &mut generation, &mut draft, &mut cursor, &mut route, &mut completion, Some("build"));
         let frame = view.render_typed("child draft", &[], false, &[]).join("\n");
         assert!(frame.contains("Build · Child fixture"), "agent persists across the child restore: {frame}");
@@ -23585,6 +23656,7 @@ mod command_consumption_tests {
             session_revert_boundary: None,
             session_idle_at: None,
             session_viewed_at: None,
+            session_retry: None,
         });
         let mut history_window = live.as_ref().map(|snapshot| crate::native_chat_projection::NativeHistoryWindow::new(
             &snapshot.raw_history,
@@ -23643,6 +23715,7 @@ mod command_consumption_tests {
             session_revert_boundary: None,
             session_idle_at: None,
             session_viewed_at: None,
+            session_retry: None,
         });
         let mut history = None;
         let mut generation = 7;

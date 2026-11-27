@@ -4696,6 +4696,58 @@ mod diff_wiring_v2_regressions {
     }
 
     #[test]
+    fn compaction_part_live_statuses_render_queued_running_failed_cancelled() {
+        // STATE-002: the live server producer now emits queued/running/failed/
+        // cancelled markers (with a partial summary). The existing painter
+        // must render each truthfully: the status label, the recorded
+        // `· cancelled` mark only for an aborted failure, the partial summary
+        // line, and never a fabricated usage/context-size claim while running.
+        let message = |status: &str, summary: &str, cancelled: bool| ChatMessage {
+            role: ChatRole::Assistant,
+            parts: vec![ChatPart::Compaction {
+                reason: summary.into(),
+                status: status.into(),
+                provider_native: false,
+                cancelled,
+                usage: None,
+            }],
+            agent: None,
+            model: None,
+            assistant_facts: None,
+            message_id: None,
+            files: Vec::new(),
+            skills: Vec::new(),
+        };
+        for status in ["queued", "running", "failed", "cancelled"] {
+            let rows = typed_message_rows(100, &message(status, "kept the last turns", false), false);
+            assert!(
+                rows.iter().any(|(row, _)| row.contains("[Compaction]")),
+                "{status} must render a compaction header: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|(row, _)| row.contains("kept the last turns")),
+                "{status} must show the partial summary: {rows:?}"
+            );
+            assert!(
+                rows.iter().all(|(row, _)| !row.contains(" in · ")),
+                "{status} never fabricates usage: {rows:?}"
+            );
+        }
+        // Only the recorded abort mark paints `· cancelled`, never a bare
+        // "cancelled" status string (which is not upstream's cancelled()).
+        let rows = typed_message_rows(100, &message("cancelled", "", true), false);
+        assert!(
+            rows.iter().any(|(row, _)| row.contains("[Compaction] · cancelled")),
+            "{rows:?}"
+        );
+        let rows = typed_message_rows(100, &message("failed", "", false), false);
+        assert!(
+            rows.iter().all(|(row, _)| !row.contains("· cancelled")),
+            "a plain failure is not marked cancelled: {rows:?}"
+        );
+    }
+
+    #[test]
     fn status_survives_full_message_budget_and_is_truthful() {
         // One header plus a valid hunk exceeding the render budget.
         let valid = format!("@@ -1,{} +1,{} @@\n{}", MAX_MESSAGE_ROWS + 4, MAX_MESSAGE_ROWS + 4,
