@@ -2723,7 +2723,7 @@ impl NativeView {
         } else {
             self.dialog_size.stack()
         };
-        let width = crate::native_modal_layer::dialog_panel_width(size, center_cols);
+        let mut width = crate::native_modal_layer::dialog_panel_width(size, center_cols);
         let box_id = if self.command_palette.is_open() {
             crate::native_box_style::BoxId::Menu
         } else {
@@ -2739,12 +2739,32 @@ impl NativeView {
         // clamped to stay on a row above the footer (full_rows - 1) whenever
         // the frame has at least two rows.
         let max_y = full_rows.saturating_sub(2);
-        let y = (full_rows.saturating_add(2) / 4).min(max_y);
+        let mut y = (full_rows.saturating_add(2) / 4).min(max_y);
         // Center against the full viewport for both x and y.  When a left rail
         // or top tab strip exists, the modal panel overlays them (per upstream
         // absolute positioning); the panel coordinate must not receive the
         // reservation offset added again.
-        let x = crate::native_modal_layer::dialog_panel_x(size, center_cols);
+        let mut x = crate::native_modal_layer::dialog_panel_x(size, center_cols);
+        // FORM-002: ctrl-f expands the live permission prompt to the tested
+        // absolute geometry (`PermissionPrompt::geometry`: left/right inset 2,
+        // bottom 1, no 15-row cap). The centered size class is used only in
+        // normal mode; the fullscreen panel spans the viewport minus those
+        // insets. Non-permission dialogs and compat cards keep the capture-
+        // backed centered rect unchanged.
+        if let Some(geometry) = self
+            .dialogs
+            .permission_geometry(usize::from(full_rows))
+        {
+            if geometry.expanded {
+                let left = u16::try_from(geometry.left).unwrap_or(u16::MAX);
+                let right = u16::try_from(geometry.right).unwrap_or(u16::MAX);
+                width = center_cols.saturating_sub(left.saturating_add(right));
+                x = left;
+                // `top_offset` is negative in fullscreen (the box grows upward
+                // from its bottom inset); the visible top is the 1-row inset.
+                y = 1u16.min(max_y);
+            }
+        }
         let inset = 2u16.saturating_add(padding).min(width);
         ModalPresentation {
             x,
@@ -2831,10 +2851,30 @@ impl NativeView {
     /// not, which silently loses one modal row for horizontal tabs (the
     /// mixed-frame defect reviewed in
     /// `modal-full-viewport-review-combined/REPORT.md` finding 4).
+    /// FORM-002: the painted content budget for the live permission prompt.
+    /// The tested `PermissionPrompt::geometry` caps a normal prompt at 15 rows
+    /// and removes that cap in fullscreen (`permission.tsx:514-523`), so both
+    /// the painted frame and the hit-testing layout consume the same height.
+    /// Non-permission dialogs (and compat callers with no installed model) are
+    /// unchanged.
+    pub fn permission_paint_height(&self, content_height: usize) -> usize {
+        if self.dialogs.open_kind() == Some(crate::native_view_dialogs::DialogKind::Permission) {
+            if let Some(geometry) =
+                self.dialogs
+                    .permission_geometry(usize::from(self.layout.rows))
+            {
+                if let Some(max_height) = geometry.max_height {
+                    return content_height.min(max_height);
+                }
+            }
+        }
+        content_height
+    }
+
     pub fn dialog_layout_metrics(&self, content_width: u16) -> crate::native_view_dialogs::DialogLayoutMetrics {
         crate::native_view_dialogs::DialogLayoutMetrics::new(
             usize::from(content_width),
-            self.modal_content_height(),
+            self.permission_paint_height(self.modal_content_height()),
             usize::from(self.layout.rows),
             self.dialogs.production_viewport_policy(),
         )
@@ -5137,6 +5177,12 @@ impl NativeView {
         self.chat.set_markdown_mode(self.markdown_mode);
         self.chat.set_terminal_width(self.layout.cols);
         self.chat.set_terminal_height(self.layout.rows);
+        // FORM-002: the live permission footer's responsive decision uses the
+        // viewport column count. Refresh it every frame (while a permission
+        // card is open) so a resize keeps paint and hit testing in the same
+        // width domain as the FORM-002 fixtures (terminal columns 79/80).
+        self.dialogs
+            .set_permission_viewport_width(usize::from(self.layout.cols));
         self.context_usage_hit = None;
         self.live_footer_hit = None;
         self.dock_hit.clear();
@@ -6207,6 +6253,10 @@ impl NativeView {
         let modal_geometry = self.modal_presentation();
         let dialog_width = modal_geometry.width;
         let modal_content_height = self.modal_content_height();
+        // FORM-002: the live permission frame paints at the model-backed
+        // height (15-row cap normal, uncapped fullscreen). Hit testing uses
+        // `dialog_layout_metrics`, which applies the same cap.
+        let dialog_content_height = self.permission_paint_height(modal_content_height);
         // Rows, panel and entry come from the dialog stack in ONE derivation
         // (`ui/dialog.tsx:472-479` paints only `stack.at(-1)`), so the rows
         // that paint can never belong to a different dialog than the entry
@@ -6215,7 +6265,7 @@ impl NativeView {
         // in the chat column, so it keeps the overlay path here.
         let dialog_frame = if permission_rows.is_none() {
             self.dialogs
-                .compose_at(self.dialog_frame_rect(modal_geometry), modal_content_height)
+                .compose_at(self.dialog_frame_rect(modal_geometry), dialog_content_height)
         } else {
             None
         };
@@ -12046,6 +12096,100 @@ mod dialog_stack_composition_tests {
             frame[usize::from(modal.content_y)].find("Stack sized dialog"),
             Some(usize::from(modal.content_x)),
             "the composed heading lands on the presentation content origin"
+        );
+    }
+
+    /// FORM-002 (live): the tested `PermissionPrompt::geometry` drives the
+    /// painted/hit-tested height. The normal prompt caps at 15 rows; ctrl-f
+    /// removes the cap, so the same terminal paints and resolves more rows.
+    #[test]
+    fn permission_prompt_geometry_caps_normal_paint_and_frees_fullscreen() {
+        let mut view = NativeView::new(120, 40);
+        view.dialogs
+            .open_permission_with_persistent("req-form002", "ses-form002", "edit", true)
+            .expect("permission opens");
+        view.dialogs
+            .set_permission_save(vec!["src/**".to_owned()]);
+        view.dialogs
+            .set_permission_prompt("edit", vec!["src/**".to_owned()], false);
+
+        let normal = view.dialog_layout_metrics(view.modal_presentation().content_width);
+        assert_eq!(
+            normal.content_height,
+            view.permission_paint_height(view.modal_content_height())
+        );
+        assert!(
+            normal.content_height <= 15,
+            "normal permission prompt is capped at 15 rows: {}",
+            normal.content_height
+        );
+
+        assert!(view.dialogs.permission_toggle_fullscreen());
+        let full = view.dialog_layout_metrics(view.modal_presentation().content_width);
+        assert_eq!(full.content_height, view.modal_content_height());
+        assert!(
+            full.content_height > normal.content_height,
+            "fullscreen drops the 15-row cap"
+        );
+        let expanded = view.modal_presentation();
+        assert_eq!(
+            (expanded.x, expanded.width),
+            (2, 116),
+            "fullscreen uses the tested left/right=2 insets"
+        );
+        assert_eq!(expanded.y, 1, "fullscreen top inset");
+    }
+
+    /// FORM-002 (live, width domain): the responsive footer decision is keyed
+    /// on VIEWPORT columns, not the dialog's (much narrower) content width.
+    /// The FORM-002 fixtures pin terminal columns 79/80. Before this wiring a
+    /// medium panel in an 80-column terminal always stacked three rows because
+    /// `layout` fed the content width to `footer_rows`. This drives the exact
+    /// production metrics (`dialog_layout_metrics`) used for paint/hit testing.
+    #[test]
+    fn permission_live_footer_uses_viewport_columns_through_production_metrics() {
+        let mut view = NativeView::new(80, 40);
+        view.dialogs
+            .open_permission_with_persistent("req-w", "ses-w", "edit", true)
+            .expect("permission opens");
+        view.dialogs
+            .set_permission_save(vec!["src/**".to_owned()]);
+        view.dialogs
+            .set_permission_prompt("edit", vec!["src/**".to_owned()], false);
+
+        // The dialog content panel is far narrower than the viewport, yet the
+        // footer contract is about terminal columns.
+        let metrics = view.dialog_layout_metrics(view.modal_presentation().content_width);
+        assert!(
+            metrics.width < 80,
+            "dialog content width is narrow: {}",
+            metrics.width
+        );
+
+        // Production seeds viewport columns at open (paint refreshes them).
+        view.dialogs.set_permission_viewport_width(80);
+        let wide = view.dialogs.render_with_metrics(metrics);
+        assert_eq!(
+            wide.last().map(String::as_str),
+            Some("ctrl+f fullscreen ⇆ select enter confirm"),
+            "viewport 80 keeps one footer row even though the dialog is narrow"
+        );
+        assert!(
+            !wide.iter().any(|row| row == "ctrl+f fullscreen"),
+            "the stacked hint row is not painted at width 80"
+        );
+
+        // One column narrower, the tested model stacks the three hints.
+        view.dialogs.set_permission_viewport_width(79);
+        let narrow = view.dialogs.render_with_metrics(metrics);
+        assert_eq!(narrow.last().map(String::as_str), Some("enter confirm"));
+        assert_eq!(
+            narrow.get(narrow.len() - 2).map(String::as_str),
+            Some("⇆ select")
+        );
+        assert_eq!(
+            narrow.get(narrow.len() - 3).map(String::as_str),
+            Some("ctrl+f fullscreen")
         );
     }
 
