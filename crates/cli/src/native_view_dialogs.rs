@@ -642,6 +642,21 @@ pub struct DialogView {
     /// Shell focus target saved by the first open and restored after the last
     /// close (`ui/dialog.tsx:326-343,396-404`).
     focus: ModalFocus,
+    /// FORM-002: the tested [`crate::native_permissions::PermissionPrompt`]
+    /// model, instantiated by the live composition root when a permission
+    /// dialog opens. While present it is the authority for fullscreen state,
+    /// Escape-minimize-before-reject, the action footer rows and the box
+    /// geometry on the live paint and key path. `None` keeps the legacy local
+    /// footer used by the pure `DialogView` state-machine tests (which never
+    /// install a live model), so those assertions stay byte-for-byte intact.
+    live_permission: Option<crate::native_permissions::PermissionPrompt>,
+    /// FORM-002: the terminal column count the composition root saw when it
+    /// installed the live model. Upstream stacks the permission action footer
+    /// below `width < 80` (`permission.tsx:428,541-552`), which is a TERMINAL
+    /// width — not the dialog body width carried by `DialogLayoutMetrics.width`.
+    /// `0` means unset (pure `DialogView` callers), in which case the layout
+    /// falls back to the metrics width so the historical tests are unchanged.
+    live_permission_terminal_width: usize,
 }
 
 impl Default for DialogView {
@@ -855,6 +870,161 @@ impl DialogView {
             modal: ModalLayer::new(),
             open_sequence: 0,
             focus: ModalFocus::new(0),
+            live_permission: None,
+            live_permission_terminal_width: 0,
+        }
+    }
+
+    // ---- FORM-002 live permission prompt (tested model wired into the loop) ----
+
+    /// Install the tested permission-prompt model for the live dialog. The
+    /// composition root calls this when it opens a permission request; from
+    /// that point the model owns fullscreen state and the tested
+    /// `footer_rows`/`geometry` used by the live paint and key path.
+    pub fn set_live_permission(&mut self, prompt: crate::native_permissions::PermissionPrompt) {
+        self.live_permission = Some(prompt);
+    }
+
+    /// Record the terminal column count backing a live permission model. The
+    /// action-footer narrow/wide threshold is a terminal width (`width < 80`,
+    /// `permission.tsx:541-552`); the composition root supplies it here so the
+    /// paint path need not re-derive the viewport from a centered panel rect.
+    pub fn set_live_permission_terminal_width(&mut self, terminal_width: usize) {
+        self.live_permission_terminal_width = terminal_width;
+    }
+
+    /// Cycle the option on the painted authority (`permission_cycle` ->
+    /// `step`) and then align the tested model's `selected` to the row that is
+    /// now highlighted. Arrow/`h`/`l` must leave `body()` (the `always`
+    /// save-rule swap) consistent with the marker; without this the model can
+    /// report `Once` while the card paints `Reject`.
+    ///
+    /// The alignment walks the model forward with `move_option` (which only
+    /// touches `selected` in the permission stage, so it cannot trigger a
+    /// nested-reject side effect like `choose(Reject)` would). The live
+    /// `open_permission_with_persistent` choice order is exactly the model's
+    /// `permission_options` order, so one index maps to one option. Returns
+    /// whether a repaint is needed.
+    pub fn live_permission_cycle(&mut self, forward: bool) -> bool {
+        let moved = self.permission_cycle(forward);
+        if moved {
+            self.live_permission_sync_selection();
+        }
+        moved
+    }
+
+    /// Make the tested model's `selected` match the dialog's highlighted row
+    /// index. A best-effort no-op when either authority is absent or the choice
+    /// set does not map (legacy six-label helper, out-of-range index).
+    fn live_permission_sync_selection(&mut self) {
+        let Some(target_index) = self.selection else { return; };
+        let Some(model) = self.live_permission.as_mut() else { return; };
+        let options = model.options();
+        let Some(&target) = options.get(target_index) else { return; };
+        if model.selected() == target {
+            return;
+        }
+        for _ in 0..options.len() {
+            if model.selected() == target {
+                break;
+            }
+            if !model.move_option(true) {
+                break;
+            }
+        }
+    }
+
+    /// Drop the live model (e.g. when a caller closes the prompt explicitly).
+    pub fn clear_live_permission(&mut self) {
+        self.live_permission = None;
+    }
+
+    /// The live permission model, when the composition root installed one.
+    #[must_use]
+    pub fn live_permission(&self) -> Option<&crate::native_permissions::PermissionPrompt> {
+        self.live_permission.as_ref()
+    }
+
+    /// Route ctrl-f through the tested model (`permission.tsx:454-464`).
+    /// Returns whether the fullscreen state changed (and thus a repaint is
+    /// due). Inert outside the permission options stage.
+    pub fn live_permission_toggle_fullscreen(&mut self) -> bool {
+        self.live_permission
+            .as_mut()
+            .is_some_and(|prompt| prompt.toggle_fullscreen())
+    }
+
+    /// Route Escape through the tested model: minimize fullscreen before the
+    /// reject decision (`permission.tsx:432-438,493-495`). `None` means no live
+    /// model was installed (the caller keeps its legacy Escape path).
+    pub fn live_permission_escape(&mut self) -> Option<crate::native_permissions::EscapeOutcome> {
+        self.live_permission.as_mut().map(|prompt| prompt.escape())
+    }
+
+    /// Tested action footer rows for the live permission paint
+    /// (`permission.tsx:541-552`). `None` when no live model is installed.
+    #[must_use]
+    pub fn live_permission_footer_rows(&self, width: usize) -> Option<Vec<String>> {
+        self.live_permission.as_ref().map(|prompt| prompt.footer_rows(width))
+    }
+
+    /// Body-height cap derived from the tested geometry
+    /// (`permission.tsx:514-523`): normal mode caps at `max_height` (15),
+    /// fullscreen has no cap. Non-permission dialogs and a missing live model
+    /// are unaffected and keep the caller's content height.
+    #[must_use]
+    pub fn live_permission_content_height(&self, terminal_height: usize, content_height: usize) -> usize {
+        let cap = self
+            .dialog
+            .as_ref()
+            .filter(|dialog| dialog.kind == DialogKind::Permission)
+            .and_then(|_| self.live_permission.as_ref())
+            .and_then(|prompt| prompt.geometry(terminal_height).max_height);
+        content_height.min(cap.unwrap_or(usize::MAX))
+    }
+
+    /// FORM-002: the *full* tested geometry for the live permission box
+    /// (`permission.tsx:514-523`) — expanded flag plus `left`/`right`/`bottom`/
+    /// `top_offset` insets and the body `max_height`. `None` when no live model
+    /// is installed or the open dialog is not a permission card. This is the
+    /// geometry the paint path consumes, so fullscreen is a real panel
+    /// relocation/resize rather than a footer-string flip alone.
+    #[must_use]
+    pub fn live_permission_geometry(
+        &self,
+        terminal_height: usize,
+    ) -> Option<crate::native_permissions::PromptGeometry> {
+        self.dialog
+            .as_ref()
+            .filter(|dialog| dialog.kind == DialogKind::Permission)
+            .and_then(|_| self.live_permission.as_ref())
+            .map(|prompt| prompt.geometry(terminal_height))
+    }
+
+    /// Apply the fullscreen box insets from the tested geometry to the caller's
+    /// panel rect. Normal geometry (`left`/`right`/`bottom` = 0) is a no-op, so
+    /// capture-backed normal frames stay byte-for-byte identical; only an open
+    /// live permission card in fullscreen is relocated/resized.
+    fn permission_frame_rect(&self, panel: DialogRect) -> DialogRect {
+        let Some(geometry) = self.live_permission_geometry(usize::from(panel.height)) else {
+            return panel;
+        };
+        if !geometry.expanded {
+            return panel;
+        }
+        let half_width = panel.width / 2;
+        let half_height = panel.height / 2;
+        let left = u16::try_from(geometry.left).unwrap_or(u16::MAX).min(half_width);
+        let right = u16::try_from(geometry.right).unwrap_or(u16::MAX).min(half_width);
+        // `top_offset == 1 - terminal_height` pins the box one row below the
+        // viewport top; `bottom` is the symmetric lower inset.
+        let top = 1u16.min(half_height);
+        let bottom = u16::try_from(geometry.bottom).unwrap_or(u16::MAX).min(half_height);
+        DialogRect {
+            x: panel.x.saturating_add(left),
+            y: panel.y.saturating_add(top),
+            width: panel.width.saturating_sub(left).saturating_sub(right),
+            height: panel.height.saturating_sub(top).saturating_sub(bottom),
         }
     }
 
@@ -1164,6 +1334,9 @@ impl DialogView {
     }
 
     fn frame_over(&self, panel: DialogRect, content_height: usize) -> DialogFrame {
+        // FORM-002: for an open live permission card the panel is the tested
+        // fullscreen geometry, not just the capture-backed default rect.
+        let panel = self.permission_frame_rect(panel);
         // `DialogLayout` re-applies the shared side padding inside the panel
         // (`ui/dialog.tsx:163-166`), so the body width is the panel minus
         // `DIALOG_INSET` on each side.
@@ -3103,6 +3276,14 @@ impl DialogView {
             description: None,
         };
         let selection = self.selection;
+        // FORM-002: detach the tested model before `reset()` ends its lifetime,
+        // move it into the rejection stage (`permission.tsx:243-254`), then
+        // reattach it to the reason editor. The model and the DialogView stage
+        // now share one transition, so Escape/confirm/cancel cannot disagree.
+        let mut live = self.live_permission.take();
+        if let Some(prompt) = live.as_mut() {
+            prompt.choose(crate::native_permissions::PermissionOption::Reject);
+        }
         self.reset();
         // The reason editor reuses the tested `DialogPrompt` text model; its
         // dialog id is the permission request id so the ACK correlation still
@@ -3119,6 +3300,9 @@ impl DialogView {
         }
         if let Some(dialog) = self.dialog.as_mut() {
             dialog.session_has_parent = true;
+        }
+        if let Some(prompt) = live.take() {
+            self.live_permission = Some(prompt);
         }
         self.reject_stage = Some(RejectStage { request, selection });
         true
@@ -3173,6 +3357,17 @@ impl DialogView {
             return Err(DialogError::NotOpen);
         };
         let message = self.prompt_submit().filter(|reason| !reason.is_empty());
+        // FORM-002: advance the tested model out of its rejection stage with
+        // the very reason the painted editor submits (`permission.tsx:300-306`).
+        // The DialogPrompt stays the text authority; feeding the text at confirm
+        // time avoids a second, diverging text buffer while the model's stage
+        // remains the single authority for the subsequent Escape path.
+        if let Some(prompt) = self.live_permission.as_mut() {
+            if let Some(reason) = message.as_deref() {
+                prompt.type_reject(reason);
+            }
+            let _ = prompt.reject_confirm();
+        }
         let attempt = self.next_attempt()?;
         self.pending_attempt = attempt;
         self.phase = Phase::Pending;
@@ -3182,6 +3377,34 @@ impl DialogView {
             attempt,
             message,
         })
+    }
+
+    /// FORM-002: the single restore path for the permission options card.
+    /// Both the nested editor's cancel route ([`Self::cancel_reject_stage`])
+    /// and a rejected backend ACK ([`Self::ack`]) go through this primitive:
+    /// they cancel the tested model's rejection stage *and* reopen the original
+    /// card verbatim, so the model's `stage` can never stay `Reject` after the
+    /// DialogView card is back (the divergence that made the next Escape a
+    /// no-op repaint).
+    fn restore_permission_card(&mut self, stage: RejectStage) -> bool {
+        // Detach the model before `reset()` ends its lifetime, bring it back to
+        // the options stage, then reattach it to the reopened permission card.
+        let mut live = self.live_permission.take();
+        if let Some(prompt) = live.as_mut() {
+            prompt.reject_cancel();
+        }
+        self.reset();
+        let restored = self.open_request(stage.request).is_ok();
+        if restored {
+            if let Some(dialog) = self.dialog.as_mut() {
+                dialog.session_has_parent = true;
+            }
+            self.selection = stage.selection;
+            if let Some(prompt) = live.take() {
+                self.live_permission = Some(prompt);
+            }
+        }
+        restored
     }
 
     /// F002-R2: cancel the nested rejection stage, restoring the permission
@@ -3194,16 +3417,7 @@ impl DialogView {
         let Some(stage) = self.reject_stage.take() else {
             return false;
         };
-        self.reset();
-        if self.open_request(stage.request).is_ok() {
-            if let Some(dialog) = self.dialog.as_mut() {
-                dialog.session_has_parent = true;
-            }
-            self.selection = stage.selection;
-            true
-        } else {
-            false
-        }
+        self.restore_permission_card(stage)
     }
 
     /// F002-R2: the rejection reason currently typed, or `""`.
@@ -3576,9 +3790,9 @@ impl DialogView {
             // other kind keeps the historical reopen-in-place behaviour.
             match self.reject_stage.take() {
                 Some(stage) => {
-                    self.reset();
-                    let _ = self.open_request(stage.request);
-                    self.selection = stage.selection;
+                    // FORM-002: use the same restore path as cancel so the
+                    // tested model leaves `Reject`, not just the local stage.
+                    self.restore_permission_card(stage);
                 }
                 None => self.selection = None,
             }
@@ -3704,7 +3918,11 @@ impl DialogView {
     fn layout(&self, metrics: DialogLayoutMetrics) -> (Vec<crate::native_ui_style::Line>, Vec<Option<usize>>, Option<usize>) {
         use crate::native_ui_style::{Line, Role};
         let width = metrics.width;
-        let height = metrics.content_height;
+        // FORM-002: the live permission paint derives its body budget from the
+        // tested geometry — normal mode caps at `max_height` (15), fullscreen
+        // leaves the caller's height intact. Pure `DialogView` tests have no
+        // live model, so this is a no-op for them.
+        let height = self.live_permission_content_height(metrics.terminal_height, metrics.content_height);
         if height == 0 {
             return (Vec::new(), Vec::new(), None);
         }
@@ -4355,10 +4573,50 @@ impl DialogView {
                 // so the generic dialog footer is suppressed.
                 DialogKind::Crash => {}
                 _ if height > 1 => {
-                    lines.truncate(height - 1);
-                    hits[height - 1] = None;
-                    lines.push(line(footer.to_owned(), if self.rejected { Role::Error } else { Role::Hint }));
-                    footer_row = (self.phase == Phase::Open).then(|| lines.len() - 1);
+                    // FORM-002: when the live composition root installed the
+                    // tested permission model, paint its `footer_rows()` — the
+                    // fullscreen/minimize state and the narrow-stack layout —
+                    // instead of the generic local footer. Pending/rejected
+                    // phases keep their status text (no action footer then).
+                    let live_footer = if dialog.kind == DialogKind::Permission
+                        && self.phase == Phase::Open
+                        && !self.rejected
+                    {
+                        // FORM-002: upstream's narrow/wide split is a TERMINAL
+                        // width (`width < 80`), not the dialog body width that
+                        // `metrics.width` carries. Use the width the composition
+                        // root recorded when it installed the live model; legacy
+                        // callers that installed none fall back to `width` so
+                        // their assertions are byte-for-byte unchanged.
+                        let footer_width = if self.live_permission_terminal_width > 0 {
+                            self.live_permission_terminal_width
+                        } else {
+                            width
+                        };
+                        self.live_permission_footer_rows(footer_width)
+                    } else {
+                        None
+                    };
+                    if let Some(rows) = live_footer {
+                        let reserved = rows.len().min(height - 1);
+                        lines.truncate(height - reserved);
+                        // Footer rows are never choice targets: clear any hit
+                        // a narrow three-row footer might otherwise inherit.
+                        for hit in hits.iter_mut().skip(height - reserved) {
+                            *hit = None;
+                        }
+                        for row in rows.iter().take(reserved) {
+                            lines.push(line(row.clone(), Role::Hint));
+                        }
+                        // The tested footer is a hint strip, not a
+                        // click-to-confirm target.
+                        footer_row = None;
+                    } else {
+                        lines.truncate(height - 1);
+                        hits[height - 1] = None;
+                        lines.push(line(footer.to_owned(), if self.rejected { Role::Error } else { Role::Hint }));
+                        footer_row = (self.phase == Phase::Open).then(|| lines.len() - 1);
+                    }
                 }
                 _ => {}
             }
@@ -4459,6 +4717,14 @@ impl DialogView {
         self.pending_attempt = 0;
         self.reject_stage = None;
         self.permission_save = Vec::new();
+        // FORM-002: the tested model's lifetime is bound to the dialog entry.
+        // Dropping the content ends that lifetime so no stale `Reject`/`expanded`
+        // stage survives a close/reopen. Internal transitions that must keep the
+        // model (entering the nested editor, restoring a rejected card) detach it
+        // before `reset()` and reattach it explicitly — see `open_reject_stage`
+        // and `restore_permission_card`.
+        self.live_permission = None;
+        self.live_permission_terminal_width = 0;
     }
 
     fn reconcile_closed_route(&mut self, route: ModalRoute) -> ModalRoute {
@@ -12475,5 +12741,292 @@ mod dialog07_tests {
             !row.contains(&"A".repeat(40)),
             "title truncated to make room: {row:?}"
         );
+    }
+}
+
+/// FORM-002: the tested [`PermissionPrompt`] model is instantiated by the live
+/// composition root and must drive the permission paint (footer rows + geometry)
+/// and its Escape/ctrl-f key path. These tests install that model exactly as the
+/// loop does; the legacy pure-`DialogView` tests above install none and are
+/// intentionally unchanged.
+#[cfg(test)]
+mod form_002_live_permission_tests {
+    use super::DialogView;
+    use crate::native_permissions::{EscapeOutcome, PermissionOutcome, PermissionPrompt};
+
+    fn live_permission_view() -> DialogView {
+        let mut view = DialogView::new();
+        view.open_permission("p1", "s1", "shell")
+            .expect("permission dialog opens");
+        view.set_live_permission(PermissionPrompt::new("shell", Vec::new(), false));
+        view
+    }
+
+    /// The live footer is the tested model's `footer_rows`, not the generic
+    /// local string. Wide (100 >= 80) keeps one row; narrow (< 80) stacks.
+    #[test]
+    fn form_002_live_permission_footer_rows_drive_the_live_paint() {
+        let view = live_permission_view();
+        let rows = view.render(100, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("ctrl+f fullscreen")),
+            "live paint uses the tested footer: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("enter confirm")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            view.live_permission_footer_rows(100),
+            vec!["ctrl+f fullscreen ⇆ select enter confirm".to_string()]
+        );
+        assert_eq!(view.live_permission_footer_rows(79).len(), 3);
+    }
+
+    /// ctrl-f toggles fullscreen: the footer flips to `minimize` and the
+    /// geometry cap is lifted (normal mode caps the body at 15 rows).
+    #[test]
+    fn form_002_live_permission_ctrl_f_flips_footer_and_geometry_cap() {
+        let mut view = live_permission_view();
+        assert_eq!(view.live_permission_content_height(40, 24), 15);
+        assert!(view.live_permission_toggle_fullscreen());
+        let rows = view.render(100, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("ctrl+f minimize")),
+            "fullscreen footer: {rows:?}"
+        );
+        assert_eq!(
+            view.live_permission_footer_rows(100),
+            vec!["ctrl+f minimize ⇆ select enter confirm".to_string()]
+        );
+        assert_eq!(view.live_permission_content_height(40, 24), 24, "no fullscreen cap");
+    }
+
+    /// Escape minimizes fullscreen before it reaches the reject decision
+    /// (`permission.tsx:432-438`), then the next Escape rejects.
+    #[test]
+    fn form_002_live_permission_escape_minimizes_before_reject() {
+        let mut view = live_permission_view();
+        view.live_permission_toggle_fullscreen();
+        assert_eq!(view.live_permission_escape(), Some(EscapeOutcome::Minimized));
+        let rows = view.render(100, 24);
+        assert!(rows.iter().any(|row| row.contains("ctrl+f fullscreen")), "{rows:?}");
+        assert!(view.live_permission().is_some_and(|prompt| !prompt.expanded()));
+        assert_eq!(
+            view.live_permission_escape(),
+            Some(EscapeOutcome::Rejected(PermissionOutcome::Reply("reject")))
+        );
+    }
+
+    /// With no live model the legacy footer and unrestrained content height
+    /// stay exactly as the historical state-machine tests expect.
+    #[test]
+    fn form_002_live_permission_absent_keeps_legacy_footer() {
+        let mut view = DialogView::new();
+        view.open_permission("p1", "s1", "shell").unwrap();
+        let rows = view.render(60, 24);
+        assert!(rows.iter().any(|row| row.contains("click here confirm")), "{rows:?}");
+        assert!(view.live_permission_footer_rows(100).is_none());
+        assert_eq!(view.live_permission_content_height(40, 24), 24);
+    }
+
+    /// Arrow/`h`/`l` keep the tested model's `selected` aligned with the
+    /// highlighted row. The live choice order matches `permission_options`,
+    /// so the `always` save-rule body and the marker cannot drift apart.
+    #[test]
+    fn form_002_live_permission_cycle_keeps_model_selection_in_sync() {
+        use crate::native_permissions::PermissionOption;
+
+        let mut view = DialogView::new();
+        view.open_permission_with_persistent("p1", "s1", "shell", true)
+            .expect("permission dialog opens");
+        view.set_permission_save(vec!["src/**".to_owned()]);
+        view.set_live_permission(PermissionPrompt::new(
+            "shell",
+            vec!["src/**".to_owned()],
+            false,
+        ));
+        assert_eq!(view.live_permission().unwrap().selected(), PermissionOption::Once);
+
+        // Permission dialogs start unselected: the first right press lands on
+        // the already-selected first option (no model move); subsequent presses
+        // advance both authorities in lockstep.
+        assert!(view.live_permission_cycle(true));
+        assert_eq!(view.live_permission().unwrap().selected(), PermissionOption::Once);
+        assert!(view.live_permission_cycle(true));
+        assert_eq!(view.live_permission().unwrap().selected(), PermissionOption::Always);
+        assert!(view.live_permission_cycle(true));
+        assert_eq!(view.live_permission().unwrap().selected(), PermissionOption::Reject);
+        assert!(view.live_permission_cycle(false));
+        assert_eq!(view.live_permission().unwrap().selected(), PermissionOption::Always);
+    }
+
+    /// The footer split uses the recorded TERMINAL width, not the dialog body
+    /// width. At a 100-column terminal the footer is one row even though the
+    /// dialog body is far below 80 columns; without the recorded width the
+    /// legacy body-width fallback would stack it into three rows.
+    #[test]
+    fn form_002_live_permission_footer_uses_terminal_width() {
+        let mut view = live_permission_view();
+        // No recorded terminal width: the legacy body-width fallback applies.
+        assert!(view.render(60, 24).iter().any(|row| row == "ctrl+f fullscreen"));
+
+        view.set_live_permission_terminal_width(100);
+        let rows = view.render(60, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("ctrl+f fullscreen ⇆ select enter confirm")),
+            "wide terminal paints a single-row footer regardless of body width: {rows:?}"
+        );
+    }
+}
+
+/// FORM-002 lifecycle/geometry regressions for the previously-unused tested
+/// model. These exercise the three paths the sidecar wiring used to diverge on:
+/// (1) a rejected child-session ACK must return the *model* to the options
+/// stage before the next Escape; (2) the model's lifetime is bound to the dialog
+/// entry, so close/reopen cannot inherit stale `Reject`/`expanded` state; (3)
+/// the full tested geometry relocates/resizes the composed panel, not just the
+/// footer string and body cap.
+#[cfg(test)]
+mod form_002_live_permission_lifecycle_tests {
+    use super::{AckOutcome, DialogAck, DialogKind, DialogRect, DialogView};
+    use crate::native_permissions::{
+        EscapeOutcome, PermissionOutcome, PermissionPrompt, PermissionStage,
+    };
+
+    fn live_permission_view() -> DialogView {
+        let mut view = DialogView::new();
+        view.open_permission("p1", "s1", "shell")
+            .expect("permission dialog opens");
+        view.set_live_permission(PermissionPrompt::new("shell", Vec::new(), false));
+        view
+    }
+
+    /// A child-session permission prompt with a live model and the `reject` row
+    /// selected, matching what `native_loop` instantiates.
+    fn child_live_permission_view() -> DialogView {
+        let mut view = DialogView::new();
+        view.open_permission_with_persistent("p1", "s1", "shell", true)
+            .expect("permission dialog opens");
+        view.set_permission_session_has_parent(true);
+        assert!(view.select(2), "the reject row is selectable");
+        view.set_live_permission(PermissionPrompt::new("shell", Vec::new(), true));
+        view
+    }
+
+    /// Divergence (1): after a child-session reject editor's decision is
+    /// rejected by the backend, the model must leave `Reject` just like the
+    /// local stage does, so the next Escape dispatches a real rejection
+    /// instead of returning `RejectionCancelled` into a no-op `cancel`.
+    #[test]
+    fn form_002_rejected_ack_leaves_model_on_options_and_escape_rejects() {
+        let mut view = child_live_permission_view();
+        assert!(view.begin_reject_stage());
+        assert_eq!(
+            view.live_permission().unwrap().stage(),
+            PermissionStage::Reject,
+            "entering the editor drives the model into the rejection stage"
+        );
+        let intent = view.confirm_reject_stage().expect("confirm emits intent");
+        assert_eq!(
+            view.live_permission().unwrap().stage(),
+            PermissionStage::Permission,
+            "confirm leaves the model's rejection stage"
+        );
+        let ack = DialogAck {
+            request_id: intent.request_id().to_owned(),
+            session_id: intent.session_id().to_owned(),
+            accepted: false,
+            attempt: intent.attempt(),
+        };
+        assert_eq!(view.ack(ack).unwrap(), AckOutcome::Rejected);
+        assert_eq!(view.open_kind(), Some(DialogKind::Permission));
+        assert_eq!(
+            view.live_permission().unwrap().stage(),
+            PermissionStage::Permission,
+            "the rejected ACK restores the model's options stage, not a stale Reject"
+        );
+        assert_eq!(
+            view.live_permission_escape(),
+            Some(EscapeOutcome::Rejected(PermissionOutcome::NestedReject)),
+            "the next Escape re-enters the child-session rejection editor; it \
+             must not be a `RejectionCancelled` no-op repaint"
+        );
+        assert_eq!(view.live_permission().unwrap().stage(), PermissionStage::Reject);
+    }
+
+    /// Divergence (2): the model is lifecycle-scoped to the dialog entry. A
+    /// fullscreen/reject-stage model must not survive a close and infect the
+    /// next permission dialog; a freshly installed model starts normal.
+    #[test]
+    fn form_002_close_clears_the_model_and_reopen_starts_fresh() {
+        let mut view = live_permission_view();
+        view.live_permission_toggle_fullscreen();
+        assert!(view.live_permission().unwrap().expanded());
+        view.close();
+        assert!(!view.is_open());
+        assert!(
+            view.live_permission().is_none(),
+            "closing the entry ends the model's lifetime"
+        );
+
+        view.open_permission("p2", "s2", "shell").unwrap();
+        assert!(
+            view.live_permission().is_none(),
+            "a reopened dialog does not inherit stale fullscreen/reject state"
+        );
+        view.set_live_permission(PermissionPrompt::new("shell", Vec::new(), false));
+        let prompt = view.live_permission().unwrap();
+        assert!(!prompt.expanded());
+        assert_eq!(prompt.stage(), PermissionStage::Permission);
+        assert_eq!(
+            view.live_permission_geometry(24).unwrap().max_height,
+            Some(15),
+            "the fresh model starts in normal geometry"
+        );
+    }
+
+    /// Divergence (3): the *full* tested geometry drives the frame that the
+    /// composition root actually paints. `native_view.rs` consumes
+    /// `DialogFrame.rows` (not the `panel` field), so the load-bearing
+    /// assertion is on the painted rows: normal geometry caps the body at the
+    /// tested `max_height` (15), fullscreen lifts the cap and paints the
+    /// `minimize` footer. The relayed panel is still checked for callers that
+    /// use it for hit testing, but it is not the painted surface.
+    #[test]
+    fn form_002_fullscreen_geometry_relocates_the_composed_panel() {
+        let mut view = live_permission_view();
+        let panel = DialogRect { x: 20, y: 6, width: 60, height: 24 };
+
+        let normal = view.compose_at(panel, 20).expect("normal frame");
+        // The painted frame is the tested 15-row normal cap, not the raw 20.
+        assert_eq!(normal.rows.len(), 15, "normal geometry caps the painted body");
+        assert!(
+            normal.rows.iter().any(|row| row.text.contains("ctrl+f fullscreen")),
+            "normal frame paints the tested footer: {:?}", normal.rows
+        );
+
+        assert!(view.live_permission_toggle_fullscreen());
+        let geometry = view.live_permission_geometry(24).expect("fullscreen geometry");
+        assert!(geometry.expanded);
+        assert_eq!((geometry.left, geometry.right, geometry.bottom), (2, 2, 1));
+        assert_eq!(geometry.max_height, None);
+
+        let expanded = view.compose_at(panel, 20).expect("fullscreen frame");
+        // Fullscreen lifts the cap: the *painted* frame grows past 15 rows.
+        assert!(
+            expanded.rows.len() > normal.rows.len(),
+            "fullscreen lifts the 15-row cap: {} vs {}",
+            expanded.rows.len(), normal.rows.len()
+        );
+        assert!(
+            expanded.rows.iter().any(|row| row.text.contains("ctrl+f minimize")),
+            "the fullscreen frame paints the tested footer: {:?}", expanded.rows
+        );
+        // The relayed panel still carries the insets for hit-testing callers.
+        assert_eq!(expanded.panel.x, panel.x + 2, "left inset");
+        assert_eq!(expanded.panel.y, panel.y + 1, "top inset");
+        assert_eq!(expanded.panel.width, panel.width - 4, "left+right insets");
+        assert_eq!(expanded.panel.height, panel.height - 2, "top+bottom insets");
     }
 }

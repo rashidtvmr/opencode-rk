@@ -776,6 +776,170 @@ mod lay_11_12_pane_focus_tests {
     }
 }
 
+/// FORM-002: the tested PermissionPrompt model is instantiated by native_loop
+/// when the permission dialog opens and driven by `permission_live_key` — the
+/// exact gate the running CLI uses for ctrl-f and Escape.
+#[cfg(all(test, feature = "native"))]
+mod form_002_live_permission_key_tests {
+    use super::native_input_decoder::InputEvent;
+    use super::{permission_live_key, LivePermissionKey};
+    use crate::native_permissions::PermissionPrompt;
+    use crate::native_view::NativeView;
+
+    fn live_permission_view() -> NativeView {
+        let mut view = NativeView::new(100, 40);
+        view.dialogs
+            .open_permission("p1", "s1", "shell")
+            .expect("permission dialog opens");
+        view.dialogs
+            .set_live_permission(PermissionPrompt::new("shell", Vec::new(), false));
+        view
+    }
+
+    /// ctrl-f routes to toggle_fullscreen and flips the tested footer row.
+    #[test]
+    fn form_002_ctrl_f_toggles_fullscreen_from_the_live_key_gate() {
+        let mut view = live_permission_view();
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Byte(6)),
+            LivePermissionKey::Repaint
+        );
+        let rows = view.dialogs.render(100, 24);
+        assert!(rows.iter().any(|row| row.contains("ctrl+f minimize")), "{rows:?}");
+        assert!(view.dialogs.live_permission().unwrap().expanded());
+        // A second ctrl-f restores the normal footer.
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Byte(6)),
+            LivePermissionKey::Repaint
+        );
+        let rows = view.dialogs.render(100, 24);
+        assert!(rows.iter().any(|row| row.contains("ctrl+f fullscreen")), "{rows:?}");
+    }
+
+    /// Escape minimizes fullscreen first, then reaches the root-session reject.
+    #[test]
+    fn form_002_escape_minimizes_then_rejects_from_the_live_key_gate() {
+        let mut view = live_permission_view();
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Byte(6)),
+            LivePermissionKey::Repaint
+        );
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Escape),
+            LivePermissionKey::Repaint
+        );
+        assert!(!view.dialogs.live_permission().unwrap().expanded());
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Escape),
+            LivePermissionKey::Reject
+        );
+    }
+
+    /// Without a live model (pure DialogView callers) the gate is inert, so
+    /// legacy Escape/Ctrl-C routing is untouched.
+    #[test]
+    fn form_002_live_key_gate_is_inert_without_a_model() {
+        let mut view = NativeView::new(100, 40);
+        view.dialogs.open_permission("p1", "s1", "shell").unwrap();
+        assert_eq!(permission_live_key(&mut view, &InputEvent::Byte(6)), LivePermissionKey::Pass);
+        assert_eq!(permission_live_key(&mut view, &InputEvent::Escape), LivePermissionKey::Pass);
+    }
+
+    /// Divergence (1) at the exact live dispatch: a child-session reject
+    /// editor whose ACK is rejected must leave the tested model on the options
+    /// stage. The next Escape must then reach a real denial through the live
+    /// key gate instead of `RejectionCancelled` into a no-op `cancel_reject_stage`
+    /// (the previous sidecar left the model in `Reject` and only repainted).
+    #[test]
+    fn form_002_rejected_ack_then_escape_rejects_from_the_live_key_gate() {
+        let mut view = NativeView::new(100, 40);
+        view.dialogs
+            .open_permission_with_persistent("p1", "s1", "shell", true)
+            .expect("permission dialog opens");
+        view.dialogs.set_permission_session_has_parent(true);
+        assert!(view.dialogs.select(2), "the reject row is selectable");
+        view.dialogs
+            .set_live_permission(PermissionPrompt::new("shell", Vec::new(), true));
+
+        assert!(view.dialogs.begin_reject_stage());
+        let intent = view.dialogs.confirm_reject_stage().expect("confirm emits intent");
+        let ack = crate::native_view_dialogs::DialogAck {
+            request_id: intent.request_id().to_owned(),
+            session_id: intent.session_id().to_owned(),
+            accepted: false,
+            attempt: intent.attempt(),
+        };
+        assert_eq!(
+            view.dialogs.ack(ack).unwrap(),
+            crate::native_view_dialogs::AckOutcome::Rejected
+        );
+        assert_eq!(view.dialogs.open_kind(), Some(crate::native_view_dialogs::DialogKind::Permission));
+
+        // The model is back on the options stage, so Escape re-enters the
+        // child-session rejection editor rather than returning
+        // `RejectionCancelled` into a no-op `cancel_reject_stage` repaint.
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Escape),
+            LivePermissionKey::Repaint
+        );
+        assert!(
+            view.dialogs.reject_stage(),
+            "Escape reopened the nested rejection editor"
+        );
+    }
+
+    /// The live key path and tested geometry are consumed by the REAL
+    /// composition root: `NativeView::render_typed` composes the permission
+    /// dialog and paints `DialogFrame.rows` at the modal origin. Drive that
+    /// exact path (not `dialogs.render`/`compose_at` alone) so the footer and
+    /// fullscreen flip are proven on the frame the CLI actually paints.
+    #[test]
+    fn form_002_live_permission_paints_in_the_composed_native_frame() {
+        let mut view = NativeView::new(100, 40);
+        view.set_session_route(true);
+        view.dialogs
+            .open_permission_with_persistent("p1", "s1", "shell", false)
+            .expect("permission dialog opens");
+        view.dialogs
+            .set_live_permission(PermissionPrompt::new("shell", Vec::new(), false));
+        view.dialogs.set_live_permission_terminal_width(100);
+
+        // A 100-column terminal paints the single tested footer row in the
+        // actual full frame, not the 3-row narrow stack.
+        let frame = view.render_typed("", &[], false, &[]);
+        assert!(
+            frame.iter().any(|row| row.contains("ctrl+f fullscreen ⇆ select enter confirm")),
+            "composed frame paints the wide tested footer: {frame:?}"
+        );
+
+        // ctrl-f through the real key gate flips that same painted row.
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Byte(6)),
+            LivePermissionKey::Repaint
+        );
+        let frame = view.render_typed("", &[], false, &[]);
+        assert!(
+            frame.iter().any(|row| row.contains("ctrl+f minimize ⇆ select enter confirm")),
+            "fullscreen footer is painted by the composition root: {frame:?}"
+        );
+
+        // Escape minimizes before reaching reject on the same live path.
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Escape),
+            LivePermissionKey::Repaint
+        );
+        let frame = view.render_typed("", &[], false, &[]);
+        assert!(
+            frame.iter().any(|row| row.contains("ctrl+f fullscreen ⇆ select enter confirm")),
+            "escape restores the normal footer in the composed frame: {frame:?}"
+        );
+        assert_eq!(
+            permission_live_key(&mut view, &InputEvent::Escape),
+            LivePermissionKey::Reject
+        );
+    }
+}
+
 #[cfg(all(test, feature = "native"))]
 mod tab23_leader_followup_tests {
     use super::{leader_followup_key, leader_followup_pane_event};
@@ -5966,11 +6130,11 @@ fn permission_modal_key(
     match event {
         native_input_decoder::InputEvent::ArrowLeft
         | native_input_decoder::InputEvent::Byte(b'h') => {
-            (true, view.dialogs.permission_cycle(false))
+            (true, view.dialogs.live_permission_cycle(false))
         }
         native_input_decoder::InputEvent::ArrowRight
         | native_input_decoder::InputEvent::Byte(b'l') => {
-            (true, view.dialogs.permission_cycle(true))
+            (true, view.dialogs.live_permission_cycle(true))
         }
         // Up/Down and Ctrl-N/Ctrl-B are NOT bound on a permission prompt
         // (`permission.tsx:465-485`); consume them so they stay inert.
@@ -5979,6 +6143,73 @@ fn permission_modal_key(
         | native_input_decoder::InputEvent::Byte(14)
         | native_input_decoder::InputEvent::Byte(2) => (true, false),
         _ => (false, false),
+    }
+}
+
+/// FORM-002: the outcome of routing a key through the live, tested
+/// [`crate::native_permissions::PermissionPrompt`] model in `native_loop`.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LivePermissionKey {
+    /// Not owned by the live permission path; keep normal dispatch.
+    Pass,
+    /// The model changed visible state (fullscreen toggle/minimize); repaint.
+    Repaint,
+    /// Escape selected `reject` on a root session: dispatch a real denial.
+    Reject,
+}
+
+/// FORM-002: route ctrl-f and Escape for the LIVE permission dialog through the
+/// tested model that `native_loop` instantiates when the request opens. ctrl-f
+/// toggles fullscreen (`permission.tsx:454-464`); Escape minimizes fullscreen
+/// before it reaches reject (`permission.tsx:432-438,493-495`). The pure
+/// `DialogView` state machine is still the authority for the actual reply —
+/// this gate only decides whether the key is a repaint, a real reject, or a
+/// pass-through for the legacy paths. Split out of the loop so a test drives
+/// the exact dispatch the running CLI uses.
+#[cfg(feature = "native")]
+fn permission_live_key(
+    view: &mut crate::native_view::NativeView,
+    event: &native_input_decoder::InputEvent,
+) -> LivePermissionKey {
+    use crate::native_permissions::{EscapeOutcome, PermissionOutcome};
+    if view.dialogs.open_kind() != Some(crate::native_view_dialogs::DialogKind::Permission)
+        || view.dialogs.live_permission().is_none()
+        // A decision already in flight cannot be locally re-decided; let the
+        // generic pending-guarded modal route own these keys.
+        || view.dialogs.pending()
+    {
+        return LivePermissionKey::Pass;
+    }
+    match event {
+        native_input_decoder::InputEvent::Byte(6) => {
+            // ctrl-f toggles fullscreen; it never moves the option selection.
+            if view.dialogs.live_permission_toggle_fullscreen() {
+                LivePermissionKey::Repaint
+            } else {
+                LivePermissionKey::Pass
+            }
+        }
+        native_input_decoder::InputEvent::Escape => match view.dialogs.live_permission_escape() {
+            Some(EscapeOutcome::Minimized) => LivePermissionKey::Repaint,
+            Some(EscapeOutcome::RejectionCancelled) => {
+                // The nested reason editor unmounts; restore the option card
+                // with no reply (`permission.tsx:299-302`).
+                view.dialogs.cancel_reject_stage();
+                LivePermissionKey::Repaint
+            }
+            Some(EscapeOutcome::Rejected(PermissionOutcome::NestedReject)) => {
+                // Child session: open the tested nested rejection reason editor
+                // rather than replying immediately (`permission.tsx:243-254`).
+                view.dialogs.escape_reject_stage();
+                LivePermissionKey::Repaint
+            }
+            // `escape()` only ever replies `reject`; treat any reply as the
+            // real denial dispatched by the caller.
+            Some(EscapeOutcome::Rejected(PermissionOutcome::Reply(_))) => LivePermissionKey::Reject,
+            _ => LivePermissionKey::Pass,
+        },
+        _ => LivePermissionKey::Pass,
     }
 }
 
@@ -13816,13 +14047,27 @@ fn native_loop(
                             // call consumes the pending request: the resolved
                             // tool part paints the live upstream presentation,
                             // FORM-002's resource body stays the fallback.
+                            // FORM-002: the terminal column count is captured
+                            // once here, before `view.dialogs` is mutably
+                            // borrowed below, so the live model's footer can
+                            // apply upstream's terminal `width < 80` split
+                            // (`permission.tsx:428,541-552`) instead of the
+                            // narrower dialog-body width.
+                            let permission_terminal_width =
+                                usize::from(view.presentation().cols);
                             let permission_message = permission_dialog_message(
                                 &pending,
-                                usize::from(view.presentation().cols),
+                                permission_terminal_width,
                                 view.diff_view_preference(),
                             )
                             .or_else(|| pending.message.clone());
                             let permission_request_id = pending.id.clone();
+                            // FORM-002: capture the request facts used to
+                            // instantiate the tested PermissionPrompt model
+                            // below, before `open_permission_with_persistent`
+                            // consumes `pending.title`.
+                            let live_permission_action = pending.title.clone();
+                            let live_permission_save = pending.save.clone();
                             let result = view.dialogs.open_permission_with_persistent(
                                 pending.id,
                                 snapshot.session_id.clone(),
@@ -13842,6 +14087,24 @@ fn native_loop(
                                 // save-ineligible request (no `always` option).
                                 view.dialogs
                                     .set_permission_save(pending.save.clone());
+                                // FORM-002: instantiate the tested, previously
+                                // unused PermissionPrompt model for this live
+                                // dialog. It is the authority for the ctrl-f
+                                // fullscreen toggle, Escape minimize-before-
+                                // reject, and the tested footer/geometry paint
+                                // (`permission.tsx:428,454-464,514-552`).
+                                view.dialogs.set_live_permission(
+                                    crate::native_permissions::PermissionPrompt::new(
+                                        live_permission_action,
+                                        live_permission_save,
+                                        snapshot.parent_session,
+                                    ),
+                                );
+                                // FORM-002: the action footer's narrow/wide
+                                // threshold is a terminal width, not the dialog
+                                // body width derived from the centered panel.
+                                view.dialogs
+                                    .set_live_permission_terminal_width(permission_terminal_width);
                                 // F002-R1: with a resolved source tool part the
                                 // request paints the live upstream
                                 // presentation — header rows plus per-action
@@ -16271,6 +16534,36 @@ fn native_loop(
                 utf8.reset();
                 continue;
             }
+        }
+        // FORM-002: ctrl-f (fullscreen) and Escape (minimize before reject) are
+        // owned by the live, tested PermissionPrompt model. This runs before the
+        // generic modal Escape/Ctrl-C arm so an open permission prompt is never
+        // silently dismissed by Escape.
+        match permission_live_key(&mut view, &event) {
+            LivePermissionKey::Repaint => {
+                needs_paint = true;
+                utf8.reset();
+                continue;
+            }
+            LivePermissionKey::Reject => {
+                match view.dialogs.cancel() {
+                    Ok(intent) => dispatch_permission_reply(
+                        &mut view,
+                        &mut transcript,
+                        live.as_ref().map(|snapshot| snapshot.origin.as_str()),
+                        auth,
+                        intent,
+                    ),
+                    Err(error) => append_transcript(
+                        &mut transcript,
+                        format!("error: permission reject: {}", error.code()),
+                    ),
+                }
+                utf8.reset();
+                needs_paint = true;
+                continue;
+            }
+            LivePermissionKey::Pass => {}
         }
         // DIALOG-17: stash navigation must run through its reversed-index
         // model, before the generic modal direction arm can call `step()`.
