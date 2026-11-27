@@ -676,7 +676,7 @@ fn semantic_from_json(
     let mut action_states = HashMap::new();
     action_states.insert("disabled".to_owned(), text_muted.clone());
     action_states.insert("hovered".to_owned(), background_panel.clone());
-    action_states.insert("focused".to_owned(), primary);
+    action_states.insert("focused".to_owned(), primary.clone());
     action_states.insert("selected".to_owned(), transparent.clone());
 
     let mut categorical = Vec::new();
@@ -695,7 +695,7 @@ fn semantic_from_json(
         background_raised_base: background_panel.clone(),
         background_raised_high: background_element,
         text_base: text,
-        text_muted,
+        text_muted: text_muted.clone(),
         text_feedback_error: role("error")?,
         text_feedback_warning: role("warning")?,
         text_feedback_success: role("success")?,
@@ -750,6 +750,8 @@ fn semantic_from_json(
             removed_line_number_background: role("diffRemovedLineNumberBg")?,
         },
         text_action_primary_focused: selected,
+        text_action_primary_disabled: text_muted.clone(),
+        text_formfield_focused: primary,
         prompt: accent,
         categorical,
         categorical_colors,
@@ -928,6 +930,10 @@ pub struct SemanticPalette {
     /// `text.action.primary.$focused` — the inverse foreground upstream pins
     /// for `extmark.paste`.
     pub text_action_primary_focused: HueColor,
+    /// `text.action.primary.$disabled` — disabled footer action foreground.
+    pub text_action_primary_disabled: HueColor,
+    /// `text.formfield.$focused` — the active dialog list gutter foreground.
+    pub text_formfield_focused: HueColor,
     /// `hue.accent.200` — upstream's prompt-editor foreground rule.
     pub prompt: HueColor,
     /// `categorical` hue names in document order.
@@ -1833,6 +1839,10 @@ impl V2Resolver {
             background_action_primary: V2StatefulColor { base: self.resolve_color(base, &self.mode, 0)?, states },
             markdown, syntax, diff,
             text_action_primary_focused: get(&["text", "action", "primary", "$focused"])?,
+            text_action_primary_disabled: get(&["text", "action", "primary", "$disabled"])
+                .or_else(|_| get(&["text", "muted"]))?,
+            text_formfield_focused: get(&["text", "formfield", "$focused"])
+                .or_else(|_| get(&["text", "action", "primary", "$focused"]))?,
             prompt: self.resolve_color(&Value::String("$hue.accent.200".into()), &self.mode, 0)?,
             categorical, categorical_colors, hues: self.hues.clone(),
         })
@@ -3766,6 +3776,21 @@ fn dark_semantic() -> SemanticPalette {
 fn hue_entry(semantic: &SemanticPalette, hue: &str, step: u16) -> HueColor {
     let index = (step / 100 - 1) as usize;
     semantic.hues.get(hue).expect("hue scale present")[index].clone()
+}
+
+
+#[test]
+fn dialog_text_state_tokens_remain_distinct_from_core_slots() {
+    let mut document: Value = serde_json::from_str(V2_DEFAULT_ASSET).expect("shipped asset parses");
+    document["dark"]["text"]["formfield"]["$focused"] = json!("#123456");
+    document["dark"]["text"]["action"]["primary"]["$disabled"] = json!("#654321");
+    let theme = RuntimeTheme::from_asset("distinct-dialog-text", &document, ThemeMode::Dark)
+        .expect("custom V2 theme resolves");
+    let semantic = theme.semantic.expect("semantic tokens resolve");
+    assert_eq!(semantic.text_formfield_focused.rgba, hex("#123456"));
+    assert_eq!(semantic.text_action_primary_disabled.rgba, hex("#654321"));
+    assert_ne!(semantic.text_formfield_focused.rgba, theme.palette.get(Slot::Primary));
+    assert_ne!(semantic.text_action_primary_disabled.rgba, theme.palette.get(Slot::TextMuted));
 }
 
 fn state_on(keys: &[&str]) -> HashMap<String, bool> {

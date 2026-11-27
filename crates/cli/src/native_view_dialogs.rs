@@ -642,6 +642,9 @@ pub struct DialogView {
     /// Shell focus target saved by the first open and restored after the last
     /// close (`ui/dialog.tsx:326-343,396-404`).
     focus: ModalFocus,
+    /// Command-backed footer actions whose configured shortcut is absent.
+    /// Seeded once by the live composition root from `preferences.keybinds`.
+    footer_hidden_commands: Vec<DialogFooterCommand>,
 }
 
 impl Default for DialogView {
@@ -758,12 +761,15 @@ pub struct DialogLayoutMetrics {
     pub content_height: usize,
     pub terminal_height: usize,
     pub viewport: DialogViewportPolicy,
+    /// Authoritative terminal columns for `dialog_footer_narrow`. Production
+    /// paint and pointer hit testing both supply this exact value.
+    pub center_cols: Option<u16>,
 }
 
 impl DialogLayoutMetrics {
     #[must_use]
     pub const fn legacy(width: usize, content_height: usize) -> Self {
-        Self { width, content_height, terminal_height: content_height, viewport: DialogViewportPolicy::ContentBudget }
+        Self { width, content_height, terminal_height: content_height, viewport: DialogViewportPolicy::ContentBudget, center_cols: None }
     }
 
     #[must_use]
@@ -773,13 +779,305 @@ impl DialogLayoutMetrics {
         terminal_height: usize,
         viewport: DialogViewportPolicy,
     ) -> Self {
-        Self { width, content_height, terminal_height, viewport }
+        Self { width, content_height, terminal_height, viewport, center_cols: None }
+    }
+
+    #[must_use]
+    pub const fn with_center_cols(
+        width: usize,
+        content_height: usize,
+        terminal_height: usize,
+        viewport: DialogViewportPolicy,
+        center_cols: u16,
+    ) -> Self {
+        Self { width, content_height, terminal_height, viewport, center_cols: Some(center_cols) }
     }
 
     #[must_use]
     pub const fn select(width: usize, content_height: usize, terminal_height: usize) -> Self {
         Self::new(width, content_height, terminal_height, DialogViewportPolicy::SelectTerminal)
     }
+}
+
+
+/// Recover terminal columns for synthetic/capture-backed `compose_at` callers.
+/// Production uses `compose_at_cols` and never relies on this reconstruction.
+fn dialog_center_cols(panel: &DialogRect) -> u16 {
+    let padding = if panel.x >= 3 {
+        usize::from(panel.x)
+            .saturating_sub(3)
+            .min(usize::from(crate::native_box_style::MAX_PADDING))
+    } else {
+        1
+    };
+    usize::from(panel.width)
+        .saturating_add(padding.saturating_mul(2))
+        .min(usize::from(u16::MAX)) as u16
+}
+
+/// Stable upstream command IDs used by both footer resolution and live dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogFooterCommand {
+    PromptSubmit,
+    SelectSubmit,
+    McpToggle,
+    StashDelete,
+}
+
+impl DialogFooterCommand {
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::PromptSubmit => "dialog.prompt.submit",
+            Self::SelectSubmit => "dialog.select.submit",
+            Self::McpToggle => "dialog.mcp.toggle",
+            Self::StashDelete => "stash.delete",
+        }
+    }
+}
+
+/// One live footer action. Hidden actions are resolved away; disabled actions
+/// remain painted but never acquire an enabled hit region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogFooterAction {
+    text: String,
+    command: Option<DialogFooterCommand>,
+    hidden: bool,
+    disabled: bool,
+    confirm: bool,
+}
+
+impl DialogFooterAction {
+    fn new(text: impl Into<String>, confirm: bool, disabled: bool) -> Self {
+        Self { text: text.into(), command: None, hidden: false, disabled, confirm }
+    }
+
+    fn command(mut self, command: Option<DialogFooterCommand>) -> Self {
+        self.command = command;
+        self
+    }
+
+    fn hidden(mut self) -> Self {
+        self.hidden = true;
+        self
+    }
+}
+
+/// Upstream's left/secondary and right/primary footer groups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FooterActions {
+    pub secondary: Vec<DialogFooterAction>,
+    pub primary: Vec<DialogFooterAction>,
+}
+
+impl FooterActions {
+    /// Visible actions in upstream group order.
+    #[must_use]
+    pub fn joined(&self) -> String {
+        self.secondary
+            .iter()
+            .chain(self.primary.iter())
+            .filter(|action| !action.hidden)
+            .map(|action| action.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    fn group_row(
+        actions: &[DialogFooterAction],
+        gap: usize,
+        budget: usize,
+        inset: usize,
+    ) -> FooterRow {
+        let mut row = FooterRow {
+            text: " ".repeat(inset.min(budget)),
+            actions: Vec::new(),
+        };
+        for action in actions.iter().filter(|action| !action.hidden) {
+            if !row.actions.is_empty() {
+                let used = visible_cells(&row.text, budget);
+                row.text.push_str(&" ".repeat(gap.min(budget.saturating_sub(used))));
+            }
+            let start = visible_cells(&row.text, budget);
+            let painted = visible_text(&action.text, budget.saturating_sub(start));
+            let cells = visible_cells(&painted, budget.saturating_sub(start));
+            row.text.push_str(&painted);
+            if cells > 0 {
+                let confirm_offset = if action.confirm {
+                    action
+                        .text
+                        .find("click here confirm")
+                        .map(|byte| visible_cells(&action.text[..byte], cells))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let confirm_cells = if action.confirm {
+                    visible_cells(
+                        "click here confirm",
+                        cells.saturating_sub(confirm_offset),
+                    )
+                } else {
+                    0
+                };
+                row.actions.push(FooterActionPlacement {
+                    start_cell: start,
+                    cells,
+                    disabled: action.disabled,
+                    confirm: action.confirm,
+                    confirm_offset,
+                    confirm_cells,
+                });
+            }
+        }
+        row
+    }
+
+    fn pad_left(row: &mut FooterRow, budget: usize) {
+        let used = visible_cells(&row.text, budget);
+        let padding = budget.saturating_sub(used);
+        if padding > 0 {
+            row.text = format!("{}{}", " ".repeat(padding), row.text);
+            for action in &mut row.actions {
+                action.start_cell = action.start_cell.saturating_add(padding);
+            }
+        }
+    }
+
+    fn render_rows(
+        &self,
+        center_cols: u16,
+        body_width: usize,
+        new_designs: bool,
+        inset: usize,
+    ) -> Vec<FooterRow> {
+        let secondary: Vec<_> = self.secondary.iter().filter(|action| !action.hidden).cloned().collect();
+        let primary: Vec<_> = self.primary.iter().filter(|action| !action.hidden).cloned().collect();
+        if secondary.is_empty() && primary.is_empty() {
+            return Vec::new();
+        }
+        if crate::native_modal_layer::dialog_footer_narrow(center_cols) {
+            let mut rows = Vec::new();
+            // Upstream changes the secondary group's flexDirection to column:
+            // every secondary action gets its own row, while primary stays a row.
+            for action in &secondary {
+                rows.push(Self::group_row(std::slice::from_ref(action), 0, body_width, inset));
+            }
+            if !primary.is_empty() {
+                let mut right = Self::group_row(
+                    &primary,
+                    if new_designs { 3 } else { 2 },
+                    body_width,
+                    0,
+                );
+                if !rows.is_empty() {
+                    Self::pad_left(&mut right, body_width);
+                }
+                rows.push(right);
+            }
+            rows
+        } else {
+            let mut right = Self::group_row(
+                &primary,
+                if new_designs { 3 } else { 2 },
+                body_width,
+                0,
+            );
+            if secondary.is_empty() {
+                return vec![right];
+            }
+            let right_width = visible_cells(&right.text, body_width);
+            let left_budget = body_width.saturating_sub(right_width.saturating_add(2));
+            let mut left = Self::group_row(&secondary, 2, left_budget, inset);
+            let left_width = visible_cells(&left.text, body_width);
+            let padding = body_width.saturating_sub(left_width.saturating_add(right_width));
+            left.text.push_str(&" ".repeat(padding));
+            let offset = left_width.saturating_add(padding);
+            left.text.push_str(&right.text);
+            for mut action in right.actions {
+                action.start_cell = action.start_cell.saturating_add(offset);
+                left.actions.push(action);
+            }
+            vec![left]
+        }
+    }
+
+    /// Paint rows for the exact terminal-column breakpoint.
+    #[must_use]
+    pub fn rows(
+        &self,
+        center_cols: u16,
+        body_width: usize,
+        new_designs: bool,
+        inset: usize,
+    ) -> Vec<String> {
+        self.render_rows(center_cols, body_width, new_designs, inset)
+            .into_iter()
+            .map(|row| row.text)
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FooterActionPlacement {
+    start_cell: usize,
+    cells: usize,
+    disabled: bool,
+    confirm: bool,
+    confirm_offset: usize,
+    confirm_cells: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FooterRow {
+    text: String,
+    actions: Vec<FooterActionPlacement>,
+}
+
+/// One painted action range, shared by styling and pointer hit testing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogFooterActionRegion {
+    pub row: usize,
+    pub start_cell: usize,
+    pub cells: usize,
+    pub disabled: bool,
+    pub confirm: bool,
+    pub confirm_offset: usize,
+    pub confirm_cells: usize,
+}
+
+/// Exact raised-band geometry. `row_count` includes the bottom-bleed row, which
+/// may be the panel row immediately after the content viewport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogFooterBand {
+    pub side_bleed: u16,
+    pub vertical_padding: u16,
+    pub bottom_bleed: u16,
+    pub first_row: usize,
+    pub row_count: usize,
+}
+
+impl DialogFooterBand {
+    #[must_use]
+    pub fn rows(&self) -> std::ops::Range<usize> {
+        self.first_row..self.first_row.saturating_add(self.row_count)
+    }
+}
+
+/// Producer metadata consumed by the real compositor/painter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogFooterLayout {
+    pub actions: Vec<DialogFooterActionRegion>,
+    pub band: Option<DialogFooterBand>,
+    pub error: bool,
+}
+
+struct DialogLayout {
+    rows: Vec<crate::native_ui_style::Line>,
+    hits: Vec<Option<usize>>,
+    footer_row: Option<usize>,
+    footer: Option<DialogFooterLayout>,
+    active_gutter_rows: Vec<usize>,
 }
 
 /// One frame of the painted dialog, derived from the modal stack: the entry
@@ -807,6 +1105,10 @@ pub struct DialogFrame {
     pub hits: Vec<Option<usize>>,
     /// Rendered confirm footer row, when the footer is live.
     pub footer_row: Option<usize>,
+    /// Action ranges and raised-band geometry derived with these exact rows.
+    pub footer: Option<DialogFooterLayout>,
+    /// Selected new-designs list rows whose first cell is the active `┃`.
+    pub active_gutter_rows: Vec<usize>,
 }
 
 
@@ -855,6 +1157,7 @@ impl DialogView {
             modal: ModalLayer::new(),
             open_sequence: 0,
             focus: ModalFocus::new(0),
+            footer_hidden_commands: Vec::new(),
         }
     }
 
@@ -931,6 +1234,184 @@ impl DialogView {
     #[must_use]
     pub fn new_designs(&self) -> bool {
         self.new_designs
+    }
+
+    /// Hide command-backed actions whose configured shortcut is absent. The
+    /// live composition root seeds this from preferences before first paint.
+    pub fn set_footer_hidden_commands(
+        &mut self,
+        commands: impl IntoIterator<Item = DialogFooterCommand>,
+    ) {
+        self.footer_hidden_commands = commands.into_iter().collect();
+    }
+
+    /// Whether a stable command-backed action may dispatch in the live loop.
+    #[must_use]
+    pub fn footer_command_enabled(&self, command: DialogFooterCommand) -> bool {
+        !self.footer_hidden_commands.contains(&command)
+    }
+
+    /// Live footer groups. Availability is derived from the same dialog state
+    /// that owns the action, so hidden/disabled actions cannot become dead,
+    /// test-only configuration. Disabled actions paint but do not hit-test.
+    #[must_use]
+    pub fn footer_actions(&self) -> FooterActions {
+        let selected_enabled = self.dialog.as_ref().is_some_and(|dialog| {
+            let index = match dialog.select.as_ref() {
+                Some(select) => select
+                    .selected_option()
+                    .and_then(|option| option.id.parse::<usize>().ok()),
+                None => self.selection,
+            };
+            index.is_some_and(|index| dialog.disabled.get(index).copied() == Some(false))
+        });
+        let mut actions = if self.phase == Phase::Pending {
+            FooterActions {
+                secondary: Vec::new(),
+                primary: vec![DialogFooterAction::new(
+                    "decision sent — waiting for backend acknowledgement",
+                    false,
+                    true,
+                )],
+            }
+        } else if self.rejected {
+            FooterActions {
+                secondary: vec![
+                    DialogFooterAction::new("Decision rejected — ↑/↓ choose", false, false),
+                    DialogFooterAction::new("Esc deny", false, false),
+                ],
+                primary: vec![DialogFooterAction::new("Enter retry", false, false)],
+            }
+        } else {
+            match self.dialog.as_ref().map(|dialog| dialog.kind) {
+                Some(DialogKind::Mcp) => FooterActions {
+                    secondary: vec![
+                        DialogFooterAction::new("↑↓ choose", false, false),
+                        DialogFooterAction::new("Esc close", false, false),
+                    ],
+                    primary: vec![DialogFooterAction::new(
+                        "Space toggle",
+                        false,
+                        self.focused_choice().is_none(),
+                    )
+                    .command(Some(DialogFooterCommand::McpToggle))],
+                },
+                Some(DialogKind::Sessions) => FooterActions {
+                    secondary: vec![
+                        DialogFooterAction::new("↑↓ choose", false, false),
+                        DialogFooterAction::new("Esc close", false, false),
+                    ],
+                    primary: vec![DialogFooterAction::new(
+                        "Enter open",
+                        false,
+                        self.sessions_focused_id().is_none(),
+                    )],
+                },
+                Some(DialogKind::Stash) => FooterActions {
+                    secondary: vec![
+                        DialogFooterAction::new("↑↓ choose", false, false),
+                        DialogFooterAction::new("Esc close", false, false),
+                    ],
+                    primary: vec![
+                        DialogFooterAction::new(
+                            "Enter restore",
+                            false,
+                            self.stash_state().is_none_or(|state| state.entries.is_empty()),
+                        ),
+                        DialogFooterAction::new(
+                            "ctrl+d delete",
+                            false,
+                            self.stash_state().is_none_or(|state| state.entries.is_empty()),
+                        )
+                        .command(Some(DialogFooterCommand::StashDelete)),
+                    ],
+                },
+                Some(DialogKind::Prompt) => {
+                    let busy = self
+                        .dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.prompt.as_ref())
+                        .is_some_and(|prompt| prompt.busy_line().is_some());
+                    FooterActions {
+                        secondary: Vec::new(),
+                        primary: vec![
+                            DialogFooterAction::new("Enter: save", false, busy)
+                                .command(Some(DialogFooterCommand::PromptSubmit)),
+                            DialogFooterAction::new("Esc: cancel", false, busy),
+                        ],
+                    }
+                }
+                Some(DialogKind::Workspaces) => FooterActions {
+                    secondary: vec![
+                        DialogFooterAction::new("↑↓ choose", false, false),
+                        DialogFooterAction::new("Esc close", false, false),
+                    ],
+                    primary: vec![DialogFooterAction::new(
+                        "Enter open",
+                        false,
+                        self.workspaces_state().is_none(),
+                    )],
+                },
+                // These surfaces have no production commit handler. Keeping a
+                // hidden producer action makes that availability decision live,
+                // while the resolved bar contains only real actions.
+                Some(DialogKind::Integration) => FooterActions {
+                    secondary: vec![
+                        DialogFooterAction::new("↑↓ choose", false, false),
+                        DialogFooterAction::new("Esc close", false, false),
+                    ],
+                    primary: vec![DialogFooterAction::new("Enter connect", false, true).hidden()],
+                },
+                Some(DialogKind::DiffViewer) => FooterActions {
+                    secondary: vec![DialogFooterAction::new("Esc close", false, false)],
+                    primary: vec![DialogFooterAction::new(
+                        "Enter / click here confirm",
+                        true,
+                        true,
+                    )
+                    .hidden()],
+                },
+                kind => FooterActions {
+                    secondary: vec![
+                        DialogFooterAction::new("1–9 / ↑↓ choose", false, false),
+                        DialogFooterAction::new("Esc deny", false, false),
+                    ],
+                    primary: vec![DialogFooterAction::new(
+                        "Enter / click here confirm",
+                        true,
+                        !selected_enabled,
+                    )
+                    .command((kind == Some(DialogKind::Select)).then_some(DialogFooterCommand::SelectSubmit))],
+                },
+            }
+        };
+        actions.secondary.retain(|action| {
+            !action.hidden
+                && !action
+                    .command
+                    .is_some_and(|command| !self.footer_command_enabled(command))
+        });
+        actions.primary.retain(|action| {
+            !action.hidden
+                && !action
+                    .command
+                    .is_some_and(|command| !self.footer_command_enabled(command))
+        });
+        actions
+    }
+
+    fn footer_inset(&self) -> usize {
+        usize::from(matches!(
+            self.dialog.as_ref().map(|dialog| dialog.kind),
+            Some(
+                DialogKind::Select
+                    | DialogKind::Mcp
+                    | DialogKind::Sessions
+                    | DialogKind::Workspaces
+                    | DialogKind::Stash
+                    | DialogKind::Integration
+            )
+        ))
     }
 
     /// The visible dialog's kind when it gates session-tab attention: a
@@ -1150,7 +1631,7 @@ impl DialogView {
         content_height: usize,
     ) -> Option<DialogFrame> {
         let paint = self.paint(terminal_width, terminal_height, content_height)?;
-        Some(self.frame_over(paint.panel, content_height))
+        Some(self.frame_over(paint.panel, content_height, Some(terminal_width)))
     }
 
     /// [`DialogView::compose`] with a caller-supplied panel rect, for
@@ -1160,10 +1641,28 @@ impl DialogView {
     #[must_use]
     pub fn compose_at(&self, panel: DialogRect, content_height: usize) -> Option<DialogFrame> {
         self.modal.top_entry()?;
-        Some(self.frame_over(panel, content_height))
+        Some(self.frame_over(panel, content_height, None))
     }
 
-    fn frame_over(&self, panel: DialogRect, content_height: usize) -> DialogFrame {
+    /// Capture-backed composition with the authoritative terminal width. This
+    /// is the production path: paint and hit tests must use the same 59/60 input.
+    #[must_use]
+    pub fn compose_at_cols(
+        &self,
+        panel: DialogRect,
+        content_height: usize,
+        center_cols: u16,
+    ) -> Option<DialogFrame> {
+        self.modal.top_entry()?;
+        Some(self.frame_over(panel, content_height, Some(center_cols)))
+    }
+
+    fn frame_over(
+        &self,
+        panel: DialogRect,
+        content_height: usize,
+        center_cols: Option<u16>,
+    ) -> DialogFrame {
         // `DialogLayout` re-applies the shared side padding inside the panel
         // (`ui/dialog.tsx:163-166`), so the body width is the panel minus
         // `DIALOG_INSET` on each side.
@@ -1172,21 +1671,25 @@ impl DialogView {
                 .width
                 .saturating_sub(2 * crate::native_modal_layer::DIALOG_INSET),
         );
-        let metrics = DialogLayoutMetrics::new(
+        let center_cols = center_cols.unwrap_or_else(|| dialog_center_cols(&panel));
+        let metrics = DialogLayoutMetrics::with_center_cols(
             width,
             content_height,
             usize::from(panel.height),
             self.production_viewport_policy(),
+            center_cols,
         );
-        let (rows, hits, footer_row) = self.layout(metrics);
+        let layout = self.layout_with_footer(metrics);
         DialogFrame {
             entry: self.modal.top_entry().expect("frame builder requires an entry"),
             size: self.modal.size(),
             centered: self.modal.centered(),
             panel,
-            rows,
-            hits,
-            footer_row,
+            rows: layout.rows,
+            hits: layout.hits,
+            footer_row: layout.footer_row,
+            footer: layout.footer,
+            active_gutter_rows: layout.active_gutter_rows,
         }
     }
 
@@ -2270,6 +2773,9 @@ impl DialogView {
     /// first press arms the focused entry, the second removes it. Removing
     /// the last entry closes the dialog like an emptied upstream list.
     pub fn stash_delete(&mut self) -> bool {
+        if !self.footer_command_enabled(DialogFooterCommand::StashDelete) {
+            return false;
+        }
         if self.phase != Phase::Open {
             return false;
         }
@@ -2845,6 +3351,9 @@ impl DialogView {
     /// DIALOG-10: the value Enter would submit, or `None` while busy / closed.
     #[must_use]
     pub fn prompt_submit(&self) -> Option<String> {
+        if !self.footer_command_enabled(DialogFooterCommand::PromptSubmit) {
+            return None;
+        }
         self.dialog
             .as_ref()
             .and_then(|dialog| dialog.prompt.as_ref())
@@ -3370,6 +3879,11 @@ impl DialogView {
     /// all disabled — yields no answer.
     pub fn answer(&mut self) -> Result<DecisionIntent, DialogError> {
         self.require_interactive()?;
+        if self.dialog.as_ref().is_some_and(|dialog| dialog.kind == DialogKind::Select)
+            && !self.footer_command_enabled(DialogFooterCommand::SelectSubmit)
+        {
+            return Err(DialogError::DisabledChoice);
+        }
         let Some(dialog) = self.dialog.as_ref() else {
             return Err(DialogError::NotOpen);
         };
@@ -3685,38 +4199,80 @@ impl DialogView {
 
     #[must_use]
     pub fn confirm_at_cell_with_metrics(&self, metrics: DialogLayoutMetrics, row: usize, col: usize) -> bool {
-        let (lines, _, footer) = self.layout(metrics);
-        if footer != Some(row) { return false; }
-        let text = lines.get(row).map(|line| line.text.as_str()).unwrap_or("");
-        let Some(start) = text
-            .match_indices("click here confirm")
-            .next()
-            .map(|(byte, _)| text[..byte].chars().count())
-        else { return false };
-        let end = start + "click here confirm".chars().count();
-        col >= start && col < end
+        self.confirm_region_at_cell_with_metrics(metrics, row, col, false)
+    }
+
+    /// Production pointer gate: unlike the compatibility visibility query,
+    /// this rejects a visible but disabled commit action.
+    #[must_use]
+    pub fn confirm_enabled_at_cell_with_metrics(
+        &self,
+        metrics: DialogLayoutMetrics,
+        row: usize,
+        col: usize,
+    ) -> bool {
+        self.confirm_region_at_cell_with_metrics(metrics, row, col, true)
+    }
+
+    fn confirm_region_at_cell_with_metrics(
+        &self,
+        metrics: DialogLayoutMetrics,
+        row: usize,
+        col: usize,
+        require_enabled: bool,
+    ) -> bool {
+        let layout = self.layout_with_footer(metrics);
+        layout.footer.is_some_and(|footer| {
+            footer.actions.iter().any(|action| {
+                action.confirm
+                    && action.confirm_cells > 0
+                    && action.row == row
+                    && col >= action.start_cell.saturating_add(action.confirm_offset)
+                    && col < action
+                        .start_cell
+                        .saturating_add(action.confirm_offset)
+                        .saturating_add(action.confirm_cells)
+                    && (!require_enabled || !action.disabled)
+            })
+        })
     }
 
     pub fn confirm_at_cell(&self, width: usize, height: usize, row: usize, col: usize) -> bool {
         self.confirm_at_cell_with_metrics(DialogLayoutMetrics::legacy(width, height), row, col)
     }
 
-    fn layout(&self, metrics: DialogLayoutMetrics) -> (Vec<crate::native_ui_style::Line>, Vec<Option<usize>>, Option<usize>) {
+    fn layout(
+        &self,
+        metrics: DialogLayoutMetrics,
+    ) -> (Vec<crate::native_ui_style::Line>, Vec<Option<usize>>, Option<usize>) {
+        let layout = self.layout_with_footer(metrics);
+        (layout.rows, layout.hits, layout.footer_row)
+    }
+
+    fn layout_with_footer(&self, metrics: DialogLayoutMetrics) -> DialogLayout {
         use crate::native_ui_style::{Line, Role};
         let width = metrics.width;
         let height = metrics.content_height;
         if height == 0 {
-            return (Vec::new(), Vec::new(), None);
+            return DialogLayout { rows: Vec::new(), hits: Vec::new(), footer_row: None, footer: None, active_gutter_rows: Vec::new() };
         }
         // Visibility is decided by the modal stack, not by leftover content:
         // the provider paints only the top entry of a non-empty stack
         // (`packages/tui/src/ui/dialog.tsx:472-480`), so a dialog whose entry
         // was removed must paint nothing even before its content is dropped.
         if !self.modal.is_open() {
-            return (Vec::new(), Vec::new(), None);
+            return DialogLayout { rows: Vec::new(), hits: Vec::new(), footer_row: None, footer: None, active_gutter_rows: Vec::new() };
         }
         let mut hits = vec![None; height];
         let mut footer_row: Option<usize> = None;
+        let mut footer_emitted = false;
+        let mut footer_first_row = 0usize;
+        let mut footer_rows = 0usize;
+        let mut footer_painted_rows = 0usize;
+        let mut footer_vertical_padding = 0usize;
+        let mut action_regions = Vec::new();
+        let mut active_gutter_rows = Vec::new();
+        let mut roomy = false;
         let mut lines = Vec::new();
         let line = |text, role| Line {text,role,detail_from:None};
         if let Some(dialog) = self.dialog.as_ref() {
@@ -3736,7 +4292,7 @@ impl DialogView {
                     Role::Heading
                 },
             ));
-            let roomy = height >= dialog.choices.len() + 7;
+            roomy = height >= dialog.choices.len() + 7;
             if roomy {
                 // DIALOG-02 (`ui/dialog.tsx:105-119`): the new-designs shell
                 // paints the dialog's `description` as a faint line directly
@@ -3825,7 +4381,7 @@ impl DialogView {
                         None => lines.push(line("execute — code and output".to_string(), Role::Description)),
                     }
                 }
-                DialogKind::Mcp => lines.push(line("select a server · Enter toggle".to_string(), Role::Description)),
+                DialogKind::Mcp => lines.push(line("select a server · Space toggle".to_string(), Role::Description)),
                 DialogKind::DiffViewer => {
                     lines.push(line("diff viewer · Esc to close".to_string(), Role::Description));
                     let patch = dialog.message_lines.join("\n");
@@ -4114,7 +4670,23 @@ impl DialogView {
                 && !matches!(dialog.kind, DialogKind::Execute)
                 && !matches!(dialog.kind, DialogKind::Form)
                 && !(dialog.kind == DialogKind::Question && !self.question_capable);
-            let footer_rows = usize::from(has_footer && height > 1);
+            let center_cols = metrics.center_cols.unwrap_or_else(|| {
+                width
+                    .saturating_add(2 * usize::from(crate::native_modal_layer::DIALOG_INSET))
+                    .saturating_add(2)
+                    .min(usize::from(u16::MAX)) as u16
+            });
+            let footer_text_rows = if has_footer && height > 1 {
+                self.footer_actions().render_rows(
+                    center_cols,
+                    width,
+                    self.new_designs,
+                    self.footer_inset(),
+                )
+            } else {
+                Vec::new()
+            };
+            footer_rows = footer_text_rows.len();
             let choice_rows = dialog.choices.len().min(height.saturating_sub(3)).max(1);
             let message_budget = height.saturating_sub(
                 lines.len() + footer_rows + choice_rows + if roomy { 2 } else { 0 },
@@ -4276,6 +4848,9 @@ impl DialogView {
                         format!("{left}{}{footer}", " ".repeat(pad))
                     } else { left }
                 };
+                if marked && select_experiment.is_some_and(|experiment| experiment.new_markers) {
+                    active_gutter_rows.push(lines.len());
+                }
                 lines.push(line(text,
                     // DIALOG-07: the row's own role is unchanged by the footer
                     // (the selection highlight must still win). Upstream paints
@@ -4328,23 +4903,15 @@ impl DialogView {
             // `dialog.tsx:157`: the outer layout's `gap={1}` puts one blank row
             // between the body and the footer.
             if roomy && has_footer {
-                lines.push(line(String::new(), Role::Description));
+                lines.push(line(
+                    String::new(),
+                    if self.new_designs && !footer_text_rows.is_empty() {
+                        Role::DialogFooterBand
+                    } else {
+                        Role::Description
+                    },
+                ));
             }
-            let footer = if self.phase == Phase::Pending {
-                "decision sent — waiting for backend acknowledgement"
-            } else if self.rejected {
-                "Decision rejected — ↑/↓ choose · Enter retry · Esc deny"
-            } else if dialog.kind == DialogKind::Mcp {
-                "↑↓ choose · Enter toggle · Esc close"
-            } else if dialog.kind == DialogKind::Sessions {
-                "↑↓ choose · Enter open · Esc close"
-            } else if dialog.kind == DialogKind::Stash {
-                "↑↓ choose · Enter restore · ctrl+d delete · Esc close"
-            } else if dialog.kind == DialogKind::Prompt {
-                "Enter: save · Esc: cancel"
-            } else {
-                "1–9 / ↑↓ choose · Enter / click here confirm · Esc deny"
-            };
             match dialog.kind {
                 DialogKind::Question if !self.question_capable => {}
                 DialogKind::Error => {}
@@ -4354,11 +4921,59 @@ impl DialogView {
                 // The crash overlay owns its own footer (`error-component.tsx`),
                 // so the generic dialog footer is suppressed.
                 DialogKind::Crash => {}
-                _ if height > 1 => {
-                    lines.truncate(height - 1);
-                    hits[height - 1] = None;
-                    lines.push(line(footer.to_owned(), if self.rejected { Role::Error } else { Role::Hint }));
-                    footer_row = (self.phase == Phase::Open).then(|| lines.len() - 1);
+                _ if height > 1 && !footer_text_rows.is_empty() => {
+                    let base = height.saturating_sub(footer_rows);
+                    lines.truncate(base);
+                    for hit in hits.iter_mut().skip(base) {
+                        *hit = None;
+                    }
+                    footer_first_row = lines.len();
+                    footer_vertical_padding = usize::from(
+                        roomy
+                            && footer_first_row > 0
+                            && lines
+                                .get(footer_first_row.saturating_sub(1))
+                                .is_some_and(|row| row.role == Role::DialogFooterBand),
+                    );
+                    let role = if self.rejected {
+                        if self.new_designs {
+                            Role::DialogFooterError
+                        } else {
+                            Role::Error
+                        }
+                    } else if self.new_designs {
+                        Role::DialogFooter
+                    } else {
+                        Role::Hint
+                    };
+                    for (offset, rendered) in footer_text_rows.iter().enumerate() {
+                        let row = footer_first_row.saturating_add(offset);
+                        if row >= height {
+                            break;
+                        }
+                        lines.push(line(rendered.text.clone(), role));
+                        footer_painted_rows += 1;
+                        for action in &rendered.actions {
+                            action_regions.push(DialogFooterActionRegion {
+                                row,
+                                start_cell: action.start_cell,
+                                cells: action.cells,
+                                disabled: action.disabled,
+                                confirm: action.confirm,
+                                confirm_offset: action.confirm_offset,
+                                confirm_cells: action.confirm_cells,
+                            });
+                        }
+                    }
+                    let confirm_row = action_regions
+                        .iter()
+                        .find(|action| action.confirm)
+                        .map(|action| action.row);
+                    footer_row = (self.phase == Phase::Open)
+                        .then_some(confirm_row)
+                        .flatten()
+                        .filter(|row| *row < height);
+                    footer_emitted = footer_painted_rows > 0;
                 }
                 _ => {}
             }
@@ -4368,10 +4983,38 @@ impl DialogView {
         while lines.len() < height {
             lines.push(line(String::new(), Role::Description));
         }
-        (lines.into_iter().map(|mut line| {
-            line.text = visible_text(&line.text, width);
-            line
-        }).collect(), hits, footer_row)
+        let band = (self.new_designs && footer_emitted).then(|| DialogFooterBand {
+            side_bleed: crate::native_modal_layer::DIALOG_INSET,
+            vertical_padding: footer_vertical_padding as u16,
+            bottom_bleed: 1,
+            first_row: footer_first_row.saturating_sub(footer_vertical_padding),
+            row_count: footer_painted_rows
+                .saturating_add(footer_vertical_padding)
+                .saturating_add(1),
+        });
+        if band.is_some() {
+            let bleed = footer_first_row.saturating_add(footer_painted_rows);
+            if let Some(row) = lines.get_mut(bleed) {
+                if row.text.is_empty() {
+                    row.role = Role::DialogFooterBand;
+                }
+            }
+        }
+        let footer = footer_emitted.then(|| DialogFooterLayout {
+            actions: action_regions,
+            band,
+            error: self.rejected,
+        });
+        DialogLayout {
+            rows: lines.into_iter().map(|mut line| {
+                line.text = visible_text(&line.text, width);
+                line
+            }).collect(),
+            hits,
+            footer_row,
+            footer,
+            active_gutter_rows,
+        }
     }
 
     fn require_interactive(&self) -> Result<(), DialogError> {
@@ -12476,4 +13119,203 @@ mod dialog07_tests {
             "title truncated to make room: {row:?}"
         );
     }
+
+    #[test]
+    fn dialog02_59_60_paint_and_hit_metrics_share_terminal_columns() {
+        for (terminal, stacked) in [(59u16, true), (60u16, false)] {
+            let mut view = DialogView::new();
+            view.open_request(DialogRequest {
+                id: "d02-width".into(),
+                session_id: "s".into(),
+                kind: DialogKind::Confirm,
+                title: "Confirm".into(),
+                choices: vec!["yes".into(), "no".into()],
+                message: None,
+                disabled: Vec::new(),
+                error: None,
+                description: None,
+            })
+            .expect("open");
+            assert!(view.select(0), "select enabled choice");
+            let frame = view.compose(terminal, 30, 16).expect("compose");
+            let footer = frame.footer.as_ref().expect("footer metadata");
+            let secondary_rows: Vec<_> = footer
+                .actions
+                .iter()
+                .filter(|action| {
+                    frame.rows[action.row].text.contains("1–9 / ↑↓ choose")
+                        || frame.rows[action.row].text.contains("Esc deny")
+                })
+                .map(|action| action.row)
+                .collect();
+            assert_eq!(!stacked, secondary_rows.iter().all(|row| *row == secondary_rows[0]));
+            let metrics = DialogLayoutMetrics::with_center_cols(
+                usize::from(frame.panel.width.saturating_sub(2 * crate::native_modal_layer::DIALOG_INSET)),
+                16,
+                30,
+                DialogViewportPolicy::ContentBudget,
+                terminal,
+            );
+            let confirm = footer
+                .actions
+                .iter()
+                .find(|action| action.confirm && !action.disabled)
+                .expect("enabled confirm region");
+            assert!(view.confirm_enabled_at_cell_with_metrics(
+                metrics,
+                confirm.row,
+                confirm.start_cell.saturating_add(confirm.confirm_offset)
+            ));
+            assert!(!view.confirm_enabled_at_cell_with_metrics(
+                metrics,
+                confirm.row,
+                confirm.start_cell.saturating_add(confirm.confirm_offset).saturating_sub(1)
+            ));
+        }
+    }
+
+    #[test]
+    fn dialog02_hidden_and_disabled_actions_are_production_derived() {
+        let mut prompt = DialogView::new();
+        prompt.open_prompt("p", "s", "Rename", "value", None).expect("open prompt");
+        prompt.prompt_set_busy(true);
+        assert!(prompt.footer_actions().primary.iter().all(|action| action.disabled));
+        assert!(prompt.render(60, 14).iter().any(|row| row.contains("Enter: save")));
+
+        let mut integration = DialogView::new();
+        integration.open_integration("server", 0, 0).expect("open integration");
+        assert!(integration.footer_actions().primary.is_empty());
+        assert!(integration.footer_actions().secondary.iter().any(|action| action.text == "Esc close"));
+
+        let mut shortcut = DialogView::new();
+        shortcut.open_request(DialogRequest {
+            id: "d02-shortcut".into(),
+            session_id: "s".into(),
+            kind: DialogKind::Select,
+            title: "Confirm".into(),
+            choices: vec!["yes".into()],
+            message: None,
+            disabled: Vec::new(),
+            error: None,
+            description: None,
+        })
+        .expect("open");
+        shortcut.set_footer_hidden_commands([DialogFooterCommand::SelectSubmit]);
+        assert!(shortcut.footer_actions().primary.is_empty());
+        assert!(shortcut.render(60, 14).iter().all(|row| !row.contains("click here confirm")));
+
+        let mut unselected = DialogView::new();
+        unselected.open_request(DialogRequest {
+            id: "d02-disabled".into(),
+            session_id: "s".into(),
+            kind: DialogKind::Confirm,
+            title: "Confirm".into(),
+            choices: vec!["yes".into()],
+            message: None,
+            disabled: Vec::new(),
+            error: None,
+            description: None,
+        })
+        .expect("open");
+        let frame = unselected.compose(60, 30, 16).expect("compose");
+        let confirm = frame
+            .footer
+            .as_ref()
+            .and_then(|footer| footer.actions.iter().find(|action| action.confirm))
+            .expect("visible disabled confirm");
+        assert!(confirm.disabled);
+        assert!(!unselected.confirm_enabled_at_cell_with_metrics(
+            DialogLayoutMetrics::with_center_cols(54, 16, 30, DialogViewportPolicy::ContentBudget, 60),
+            confirm.row,
+            confirm.start_cell.saturating_add(confirm.confirm_offset),
+        ));
+    }
+
+
+    #[test]
+    fn dialog02_active_focused_gutter_is_published_from_the_selected_row() {
+        use crate::native_ui_style::Role;
+
+        let mut selected = select_view(
+            vec![
+                SelectOption::new("0", "First"),
+                SelectOption::new("1", "Second"),
+            ],
+            true,
+        );
+        selected.set_new_designs(true);
+        assert!(selected.select(0), "select first row");
+        let frame = selected.compose(100, 30, 16).expect("composed");
+        let row = frame
+            .rows
+            .iter()
+            .position(|line| line.role == Role::Selected && line.text.contains("First"))
+            .expect("selected row");
+        assert!(frame.rows[row].text.starts_with('┃'));
+        assert_eq!(frame.active_gutter_rows, vec![row]);
+        assert_eq!(
+            crate::native_ui_style::style(Role::DialogGutter).background,
+            Some(crate::native_theme_runtime::Slot::BackgroundPanel)
+        );
+
+        let legacy = select_view(
+            vec![
+                SelectOption::new("0", "First"),
+                SelectOption::new("1", "Second"),
+            ],
+            false,
+        );
+        let legacy = legacy.compose(100, 30, 16).expect("composed");
+        assert!(legacy.active_gutter_rows.is_empty());
+    }
+
+
+    #[test]
+    fn dialog02_stable_commands_gate_the_real_submit_and_delete_paths() {
+        assert_eq!(DialogFooterCommand::PromptSubmit.id(), "dialog.prompt.submit");
+        assert_eq!(DialogFooterCommand::SelectSubmit.id(), "dialog.select.submit");
+        assert_eq!(DialogFooterCommand::McpToggle.id(), "dialog.mcp.toggle");
+        assert_eq!(DialogFooterCommand::StashDelete.id(), "stash.delete");
+
+        let mut prompt = DialogView::new();
+        prompt.open_prompt("p", "s", "Rename", "value", None).expect("prompt");
+        prompt.set_footer_hidden_commands([DialogFooterCommand::PromptSubmit]);
+        assert!(prompt.prompt_submit().is_none(), "hidden prompt command cannot submit");
+        prompt.set_footer_hidden_commands(std::iter::empty());
+        assert_eq!(prompt.prompt_submit().as_deref(), Some("value"));
+
+        let mut select = DialogView::new();
+        select.open_request(DialogRequest {
+            id: "d02-command".into(),
+            session_id: "s".into(),
+            kind: DialogKind::Select,
+            title: "Pick".into(),
+            choices: vec!["one".into()],
+            message: None,
+            disabled: Vec::new(),
+            error: None,
+            description: None,
+        })
+        .expect("select");
+        assert!(select.select(0), "select row");
+        select.set_footer_hidden_commands([DialogFooterCommand::SelectSubmit]);
+        assert_eq!(select.answer().unwrap_err(), DialogError::DisabledChoice);
+        assert!(!select.pending(), "refused Enter burns no decision attempt");
+
+        let mut stash = DialogView::new();
+        stash
+            .open_stash(
+                vec![crate::native_paste::StashEntry {
+                    prompt: crate::native_paste::DraftEntry::default(),
+                    timestamp: 0,
+                }],
+                0,
+            )
+            .expect("stash");
+        stash.set_footer_hidden_commands([DialogFooterCommand::StashDelete]);
+        assert!(!stash.stash_delete(), "hidden stash.delete cannot arm or delete");
+        stash.set_footer_hidden_commands(std::iter::empty());
+        assert!(stash.stash_delete(), "enabled stash.delete arms the live entry");
+    }
+
 }

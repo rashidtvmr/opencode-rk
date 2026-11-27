@@ -84,7 +84,23 @@ pub fn attribute_names(mask: u32) -> Vec<&'static str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role { Heading, SidebarHeading, Item, Description, Selected, Hint, Error, Warning, Action }
+pub enum Role {
+    Heading,
+    SidebarHeading,
+    Item,
+    Description,
+    Selected,
+    Hint,
+    Error,
+    Warning,
+    Action,
+    Disabled,
+    DialogFooter,
+    DialogFooterBand,
+    DialogFooterDisabled,
+    DialogFooterError,
+    DialogGutter,
+}
 
 pub struct Style {
     pub foreground: Slot,
@@ -225,6 +241,14 @@ pub fn style(role: Role) -> Style {
         Role::Error => (Slot::Error, None, ATTR_BOLD),
         Role::Warning => (Slot::Warning, None, ATTR_BOLD),
         Role::Action => (Slot::Text, Some(Slot::BackgroundPanel), ATTR_NONE),
+        Role::Disabled => (Slot::TextMuted, None, ATTR_NONE),
+        Role::DialogFooter => (Slot::Text, Some(Slot::BackgroundElement), ATTR_NONE),
+        Role::DialogFooterBand => (Slot::Text, Some(Slot::BackgroundElement), ATTR_NONE),
+        Role::DialogFooterDisabled => (Slot::TextMuted, Some(Slot::BackgroundElement), ATTR_NONE),
+        Role::DialogFooterError => (Slot::Error, Some(Slot::BackgroundElement), ATTR_BOLD),
+        // The active ┃ sits outside the selected row box upstream, so it
+        // restores the dialog surface instead of inheriting the row fill.
+        Role::DialogGutter => (Slot::Text, Some(Slot::BackgroundPanel), ATTR_NONE),
     };
     Style { foreground, background, attributes }
 }
@@ -265,6 +289,20 @@ mod tests {
         assert!(matches!(selected.foreground, Slot::Background));
         assert_eq!(selected.attributes, 1);
     }
+    #[test]
+    fn dialog_footer_band_uses_raised_high_and_disabled_actions_stay_distinct() {
+        let band = style(Role::DialogFooterBand);
+        assert_eq!(band.background, Some(Slot::BackgroundElement));
+        let disabled = style(Role::DialogFooterDisabled);
+        assert_eq!(disabled.background, Some(Slot::BackgroundElement));
+        assert_eq!(disabled.foreground, Slot::TextMuted);
+        assert_eq!(disabled.attributes, ATTR_NONE);
+        assert_eq!(style(Role::Disabled).background, None);
+        let gutter = style(Role::DialogGutter);
+        assert_eq!(gutter.foreground, Slot::Text);
+        assert_eq!(gutter.background, Some(Slot::BackgroundPanel));
+    }
+
     #[test]
     fn hints_and_errors_remain_distinct() {
         assert!(matches!(style(Role::Hint).foreground, Slot::TextMuted));

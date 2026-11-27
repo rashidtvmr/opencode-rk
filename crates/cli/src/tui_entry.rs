@@ -66,6 +66,15 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+/// DIALOG-02 test probe for the exact foreground/background handed to the
+/// renderer for each painted cell. Region metadata alone cannot prove that a
+/// gutter or bottom-bleed cell survived the modal text clip.
+#[cfg(all(test, feature = "native"))]
+thread_local! {
+    static DIALOG_PAINT_BG: std::cell::RefCell<Option<Vec<(u32, u32, Rgba, Rgba)>>> =
+        std::cell::RefCell::new(None);
+}
+
 #[cfg(feature = "native")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoryRequestKind { Older, Newer, Tail, Refresh }
@@ -811,12 +820,56 @@ mod tab23_leader_followup_tests {
     }
 }
 
+
+/// Resolve command-backed footer actions whose configured shortcut is absent.
+/// Stable upstream command IDs are shared by footer filtering and live dispatch.
+#[cfg(feature = "native")]
+fn dialog_footer_hidden_commands(
+    overrides: Option<&serde_json::Value>,
+) -> Vec<crate::native_view_dialogs::DialogFooterCommand> {
+    use crate::native_view_dialogs::DialogFooterCommand;
+    let Some(object) = overrides.and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let disabled = |command: &DialogFooterCommand| {
+        let underscore = command.id().replace('.', "_");
+        object
+            .get(command.id())
+            .or_else(|| object.get(underscore.as_str()))
+            .is_some_and(|value| match value {
+                serde_json::Value::Bool(false) => true,
+                serde_json::Value::String(text) => text.trim().eq_ignore_ascii_case("none"),
+                serde_json::Value::Array(items) => items.is_empty(),
+                _ => false,
+            })
+    };
+    [
+        DialogFooterCommand::PromptSubmit,
+        DialogFooterCommand::SelectSubmit,
+        DialogFooterCommand::McpToggle,
+        DialogFooterCommand::StashDelete,
+    ]
+    .into_iter()
+    .filter(disabled)
+    .collect()
+}
+
+/// The exact Enter gate used by the live generic modal dispatcher.
+#[cfg(feature = "native")]
+fn dialog_select_submit_enabled(view: &crate::native_view::NativeView) -> bool {
+    view.dialogs.open_kind() != Some(crate::native_view_dialogs::DialogKind::Select)
+        || view
+            .dialogs
+            .footer_command_enabled(crate::native_view_dialogs::DialogFooterCommand::SelectSubmit)
+}
+
 /// CP-28: every live arm (Enter submit, Tab complete, shift+tab agent cycle,
 /// Ctrl-C clear) consults the one keymap built at startup from
 /// `preferences.keybinds`, rather than a hard-coded physical byte.
 #[cfg(all(test, feature = "native"))]
 mod cp28_live_keymap_tests {
-    use super::{keymap_action_enabled, submit_enabled, SubmitKeymap};
+    use super::{dialog_footer_hidden_commands, dialog_select_submit_enabled, keymap_action_enabled, submit_enabled, SubmitKeymap};
+    use crate::native_view_dialogs::DialogFooterCommand;
     use crate::native_composer::KeymapAction as A;
 
     #[test]
@@ -850,6 +903,52 @@ mod cp28_live_keymap_tests {
         assert!(keymap_action_enabled(&disabled, A::Complete));
         assert!(keymap_action_enabled(&disabled, A::CycleAgent));
         assert!(keymap_action_enabled(&disabled, A::Clear));
+    }
+
+    #[test]
+    fn dialog_footer_shortcut_absence_hides_only_the_command_backed_action() {
+        assert!(dialog_footer_hidden_commands(None).is_empty());
+        let hidden = dialog_footer_hidden_commands(Some(&serde_json::json!({
+            "dialog.prompt.submit": false,
+            "dialog.select.submit": "none",
+            "dialog.mcp.toggle": []
+        })));
+        assert_eq!(
+            hidden,
+            vec![
+                DialogFooterCommand::PromptSubmit,
+                DialogFooterCommand::SelectSubmit,
+                DialogFooterCommand::McpToggle,
+            ]
+        );
+        let stash = dialog_footer_hidden_commands(Some(&serde_json::json!({
+            "stash.delete": false
+        })));
+        assert_eq!(stash, vec![DialogFooterCommand::StashDelete]);
+
+        let mut view = crate::native_view::NativeView::new(80, 24);
+        view.dialogs
+            .open_request(crate::native_view_dialogs::DialogRequest {
+                id: "d02-enter".to_owned(),
+                session_id: "s".to_owned(),
+                kind: crate::native_view_dialogs::DialogKind::Select,
+                title: "Pick".to_owned(),
+                choices: vec!["one".to_owned()],
+                message: None,
+                disabled: Vec::new(),
+                error: None,
+                description: None,
+            })
+            .expect("select opens");
+        assert!(view.dialogs.select(0), "select row");
+        assert!(dialog_select_submit_enabled(&view));
+        view.dialogs
+            .set_footer_hidden_commands([DialogFooterCommand::SelectSubmit]);
+        assert!(!dialog_select_submit_enabled(&view), "live Enter gate is closed");
+        assert_eq!(
+            view.dialogs.answer().unwrap_err(),
+            crate::native_view_dialogs::DialogError::DisabledChoice
+        );
     }
 
     #[test]
@@ -5773,7 +5872,12 @@ fn select_menu_key(
         // Backspace removes one filter code point.
         8 | 127 => (view.dialogs.select_backspace(), None),
         b' '..=b'~' => (view.dialogs.select_push_filter(char::from(byte)), None),
-        13 | 10 => (false, view.working_directory_choice()),
+        13 | 10 if dialog_select_submit_enabled(view) => {
+            (false, view.working_directory_choice())
+        }
+        // A hidden `dialog.select.submit` consumes Enter without producing a
+        // FooterAction. This is the exact working-directory Select dispatcher.
+        13 | 10 => (false, None),
         27 | 3 => {
             view.dialogs.close();
             (true, None)
@@ -5993,6 +6097,15 @@ fn stash_modal_key(
 ) -> (bool, bool) {
     if view.dialogs.open_kind() != Some(crate::native_view_dialogs::DialogKind::Stash) {
         return (false, false);
+    }
+    if matches!(event, native_input_decoder::InputEvent::Byte(4)) {
+        if !view.dialogs.footer_command_enabled(
+            crate::native_view_dialogs::DialogFooterCommand::StashDelete,
+        ) {
+            return (true, false);
+        }
+        view.dialogs.stash_delete();
+        return (true, true);
     }
     let delta = match event {
         native_input_decoder::InputEvent::ArrowUp
@@ -7635,13 +7748,24 @@ fn native_paint(
             |x, glyph, cells| {
                 let x = u32::from(x);
                 let sidebar = sidebar_cell(presentation, x, y);
+                let band_region = ctx.ui_regions.iter().rev().find(|region| {
+                    region.modal
+                        && region.role == crate::native_ui_style::Role::DialogFooterBand
+                        && u32::from(region.y) == y
+                        && x >= u32::from(region.x)
+                        && x < u32::from(region.x + region.width)
+                });
                 let in_modal = modal.is_some_and(|(left, top, width, height)| {
                     x >= left && x < left + width && y >= top && y < top + height
-                });
+                }) || band_region.is_some();
                 if in_modal {
                     let Some((left, top, width, height)) = modal_content_rect else { return; };
-                    if x < left || x >= left.saturating_add(width)
-                        || y < top || y >= top.saturating_add(height) { return; }
+                    if (x < left || x >= left.saturating_add(width)
+                        || y < top || y >= top.saturating_add(height))
+                        && band_region.is_none()
+                    {
+                        return;
+                    }
                 }
                 let composer = ctx.composer.is_some_and(|(left, top, width, height)| {
                     x >= u32::from(left)
@@ -7684,8 +7808,27 @@ fn native_paint(
                             crate::native_ui_style::Role::Description
                         } else { region.role };
                         let style = crate::native_ui_style::style(role);
-                        fg = paint_color(ctx.palette, style.foreground);
-                        if let Some(slot) = style.background { bg = paint_color(ctx.palette, slot); }
+                        let region_palette = if in_modal { ctx.dialog } else { ctx.palette };
+                        let token_fg = match role {
+                            crate::native_ui_style::Role::DialogGutter => ctx
+                                .semantic
+                                .as_ref()
+                                .map(|semantic| semantic.text_formfield_focused.rgba),
+                            crate::native_ui_style::Role::Disabled
+                            | crate::native_ui_style::Role::DialogFooterDisabled => ctx
+                                .semantic
+                                .as_ref()
+                                .map(|semantic| semantic.text_action_primary_disabled.rgba),
+                            _ => None,
+                        };
+                        if let Some([r, g, b, a]) = token_fg {
+                            fg = Rgba::new(r, g, b, a);
+                        } else {
+                            fg = paint_color(region_palette, style.foreground);
+                        }
+                        if let Some(slot) = style.background {
+                            bg = paint_color(region_palette, slot);
+                        }
                         attributes = style.attributes;
                 }
                 // Context pages publish their own usage spans; the composer
@@ -7901,6 +8044,22 @@ fn native_paint(
                     for (offset, _) in text.chars().enumerate() {
                         capture.push((x + offset as u32, y, fg));
                     }
+                }
+            });
+            #[cfg(all(test, feature = "native"))]
+            DIALOG_PAINT_BG.with(|slot| {
+                if let Some(capture) = slot.borrow_mut().as_mut() {
+                    let mut column = x;
+                    crate::native_view_layout::visit_unpadded_cells(
+                        &text,
+                        usize::MAX,
+                        |_, cells| {
+                            for _ in 0..cells {
+                                capture.push((column, y, fg, bg));
+                                column = column.saturating_add(1);
+                            }
+                        },
+                    );
                 }
             });
             renderer.draw_text_styled(x, y, &text, fg, Some(bg), attributes)?;
@@ -8207,6 +8366,14 @@ fn native_paint(
         let bottom = top
             .saturating_add(height.saturating_sub(1))
             .min(rows.saturating_sub(1));
+        let band_at = |y| {
+            ctx.ui_regions.iter().any(|region| {
+                region.modal
+                    && region.role == crate::native_ui_style::Role::DialogFooterBand
+                    && u32::from(region.y) == y
+            })
+        };
+        let bottom_band = band_at(bottom);
         if style.has_border() && width >= 4 && count > 0 && bottom > top {
             let modal_rect = (left as u16, top as u16, width as u16, height as u16);
             let underlay_at = |x: u32, y: u32| {
@@ -8247,13 +8414,22 @@ fn native_paint(
             let br = modal_surface_background(style, modal_rect, left + width - 1, bottom, &corners.bottom_right.to_string(), underlay_at(left + width - 1, bottom), dialog_panel, ctx.modal.backdrop_alpha);
             renderer.draw_text_styled(left, top, &corners.top_left.to_string(), accent, Some(tl), 0)?;
             renderer.draw_text_styled(left + width - 1, top, &corners.top_right.to_string(), accent, Some(tr), 0)?;
-            renderer.draw_text_styled(left, bottom, &corners.bottom_left.to_string(), accent, Some(bl), 0)?;
-            renderer.draw_text_styled(left + width - 1, bottom, &corners.bottom_right.to_string(), accent, Some(br), 0)?;
+            // The native appearance extension must not paint over the band's
+            // bottom bleed or lateral edge cells.
+            if !bottom_band {
+                renderer.draw_text_styled(left, bottom, &corners.bottom_left.to_string(), accent, Some(bl), 0)?;
+                renderer.draw_text_styled(left + width - 1, bottom, &corners.bottom_right.to_string(), accent, Some(br), 0)?;
+            }
             if width > 2 {
                 draw_horizontal_rule(renderer, left + 1, top, width - 2, horizontal, accent, dialog_panel)?;
-                draw_horizontal_rule(renderer, left + 1, bottom, width - 2, horizontal, accent, dialog_panel)?;
+                if !bottom_band {
+                    draw_horizontal_rule(renderer, left + 1, bottom, width - 2, horizontal, accent, dialog_panel)?;
+                }
             }
             for y in top + 1..bottom {
+                if band_at(y) {
+                    continue;
+                }
                 renderer.draw_text_styled(left, y, &vertical.to_string(), accent, Some(dialog_panel), 0)?;
                 renderer.draw_text_styled(left + width - 1, y, &vertical.to_string(), accent, Some(dialog_panel), 0)?;
             }
@@ -9042,7 +9218,7 @@ mod cp09_composer_reveal_tests {
         composer_reveal_next_tick_ms, composer_reveal_tint, composer_shell_color, paint_color,
         native_paint, ComposerRevealPaint, PaintCtx,
     };
-    use crate::native_theme_runtime::{Palette, RuntimeTheme, Slot, ThemeMode};
+    use crate::native_theme_runtime::{Palette, RuntimeTheme, SemanticPalette, Slot, ThemeMode};
     use crate::native_view_chat::ChatRowClass;
     use opencode_rk_opentui_bridge::{Renderer as NativeRenderer, Rgba};
 
@@ -9434,6 +9610,176 @@ mod cp09_composer_reveal_tests {
         let snapshot = renderer.snapshot_text().expect("native text snapshot");
         let painted = snapshot.lines().nth(metadata_row).expect("painted metadata row");
         assert_eq!(painted.chars().nth(usize::from(left)), Some('┃'));
+    }
+
+
+    fn dialog02_view(
+        kind: crate::native_view_dialogs::DialogKind,
+        new_designs: bool,
+    ) -> crate::native_view::NativeView {
+        let mut view = crate::native_view::NativeView::new(120, 40);
+        view.set_session_route(true);
+        view.dialogs.set_new_designs(new_designs);
+        view.dialogs
+            .open_request(crate::native_view_dialogs::DialogRequest {
+                id: "d02-painted".to_owned(),
+                session_id: "ses-1".to_owned(),
+                kind,
+                title: "Pick".to_owned(),
+                choices: vec!["First".to_owned(), "Second".to_owned()],
+                message: None,
+                disabled: Vec::new(),
+                error: None,
+                description: None,
+            })
+            .expect("dialog opens");
+        if kind == crate::native_view_dialogs::DialogKind::Select {
+            assert!(view.dialogs.select(0), "select first row");
+        }
+        view
+    }
+
+    fn paint_dialog02_cells(
+        view: &crate::native_view::NativeView,
+        lines: &[String],
+        semantic: Option<SemanticPalette>,
+    ) -> (Vec<(u32, u32, Rgba, Rgba)>, Palette) {
+        let composer = view.composer_region("draft").expect("composer region");
+        let mut ctx = ctx_for(view, composer, None);
+        ctx.semantic = semantic;
+        let rows = super::modal_content_rows(&view.dialogs.render_with_metrics(
+            view.dialog_layout_metrics(view.modal_presentation().content_width),
+        ));
+        ctx.modal_rows = Some(rows.min(view.modal_content_height())).filter(|count| *count > 0);
+        let dialog = ctx.dialog;
+        let _renderer_lock = super::renderer_test_lock();
+        let mut renderer = NativeRenderer::create_memory(120, 40).expect("memory renderer");
+        super::DIALOG_PAINT_BG.with(|slot| {
+            *slot.borrow_mut() = Some(Vec::new());
+        });
+        native_paint(&mut renderer, lines, ctx).expect("paint dialog frame");
+        let cells = super::DIALOG_PAINT_BG
+            .with(|slot| slot.borrow_mut().take())
+            .expect("background probe armed");
+        (cells, dialog)
+    }
+
+    #[test]
+    fn dialog02_footer_band_and_bottom_bleed_paint_raised_high_cells() {
+        let mut view = dialog02_view(crate::native_view_dialogs::DialogKind::Confirm, true);
+        let lines = view.render_typed("draft", &[], false, &[]);
+        let (cells, dialog) = paint_dialog02_cells(&view, &lines, Some(semantic()));
+        let modal = view.modal_presentation();
+        let high = paint_color(dialog, Slot::BackgroundElement);
+        let panel = paint_color(dialog, Slot::BackgroundPanel);
+        assert_ne!(high, panel, "test distinguishes raised.high from raised.base");
+        let footer = lines
+            .iter()
+            .position(|line| line.contains("click here confirm"))
+            .expect("painted footer")
+            - usize::from(modal.content_y);
+        let footer_y = u32::from(modal.content_y) + footer as u32;
+        let at = |x, y| {
+            cells
+                .iter()
+                .rev()
+                .find(|(cx, cy, _, _)| *cx == x && *cy == y)
+                .map(|cell| cell.3)
+        };
+        for x in [
+            u32::from(modal.x),
+            u32::from(modal.content_x),
+            u32::from(modal.x + modal.width - 1),
+        ] {
+            assert_eq!(at(x, footer_y), Some(high), "footer cell {x},{footer_y} is raised.high");
+        }
+        assert_eq!(
+            at(u32::from(modal.x) + 1, footer_y + 1),
+            Some(high),
+            "bottom bleed paints raised.high instead of the native bottom border"
+        );
+
+        let mut legacy = dialog02_view(crate::native_view_dialogs::DialogKind::Confirm, false);
+        let legacy_lines = legacy.render_typed("draft", &[], false, &[]);
+        let (legacy_cells, legacy_dialog) = paint_dialog02_cells(&legacy, &legacy_lines, Some(semantic()));
+        let legacy_modal = legacy.modal_presentation();
+        let legacy_footer = legacy_lines
+            .iter()
+            .position(|line| line.contains("click here confirm"))
+            .expect("legacy footer")
+            - usize::from(legacy_modal.content_y);
+        let legacy_y = u32::from(legacy_modal.content_y) + legacy_footer as u32;
+        let legacy_bg = legacy_cells
+            .iter()
+            .find(|(x, y, _, _)| *x == u32::from(legacy_modal.x) && *y == legacy_y)
+            .map(|cell| cell.3);
+        assert_ne!(
+            legacy_bg,
+            Some(paint_color(legacy_dialog, Slot::BackgroundElement)),
+            "legacy footer must not acquire the new-designs band"
+        );
+    }
+
+    #[test]
+    fn dialog02_active_gutter_paints_focused_fg_on_dialog_surface() {
+        let mut view = dialog02_view(crate::native_view_dialogs::DialogKind::Select, true);
+        let lines = view.render_typed("draft", &[], false, &[]);
+        let mut tokens = semantic();
+        tokens.text_formfield_focused.rgba = [0x12, 0x34, 0x56, 0xff];
+        let expected = Rgba::new(0x12, 0x34, 0x56, 0xff);
+        let (cells, dialog) = paint_dialog02_cells(&view, &lines, Some(tokens));
+        let modal = view.modal_presentation();
+        let selected = lines
+            .iter()
+            .position(|line| line.contains("First"))
+            .expect("selected row")
+            - usize::from(modal.content_y);
+        let y = u32::from(modal.content_y) + selected as u32;
+        let x = u32::from(modal.content_x);
+        let cell = cells
+            .iter()
+            .find(|(cx, cy, _, _)| *cx == x && *cy == y)
+            .expect("active gutter cell is actually painted");
+        assert_eq!(cell.2, expected, "gutter uses text.formfield.$focused, not Slot::Primary");
+        assert_ne!(cell.2, paint_color(dialog, Slot::Primary));
+        assert_eq!(
+            cell.3,
+            paint_color(dialog, Slot::BackgroundPanel),
+            "gutter stays on the dialog surface, not the selected row fill"
+        );
+        assert!(
+            lines[y as usize][usize::from(modal.content_x)..].starts_with('┃'),
+            "the painted gutter cell is the upstream active bar"
+        );
+    }
+
+
+    #[test]
+    fn dialog02_disabled_footer_uses_action_disabled_token_without_dim() {
+        let mut view = dialog02_view(crate::native_view_dialogs::DialogKind::Confirm, true);
+        let lines = view.render_typed("draft", &[], false, &[]);
+        let mut tokens = semantic();
+        tokens.text_action_primary_disabled.rgba = [0x65, 0x43, 0x21, 0xff];
+        let expected = Rgba::new(0x65, 0x43, 0x21, 0xff);
+        let (cells, dialog) = paint_dialog02_cells(&view, &lines, Some(tokens));
+        let (y, line) = lines
+            .iter()
+            .enumerate()
+            .find(|(_, line)| line.contains("click here confirm"))
+            .expect("disabled confirm remains painted");
+        let byte = line.find("click here confirm").expect("confirm label");
+        let x = line[..byte].chars().count() as u32;
+        let cell = cells
+            .iter()
+            .find(|(cx, cy, _, _)| *cx == x && *cy == y as u32)
+            .expect("disabled action cell painted");
+        assert_eq!(cell.2, expected, "disabled fg is text.action.primary.$disabled");
+        assert_ne!(cell.2, paint_color(dialog, Slot::TextMuted));
+        assert_eq!(
+            crate::native_ui_style::style(crate::native_ui_style::Role::DialogFooterDisabled).attributes,
+            crate::native_ui_style::ATTR_NONE,
+            "disabled color comes from the token, not invented DIM"
+        );
     }
 }
 
@@ -12364,6 +12710,8 @@ fn native_loop(
     // `new_designs` state (dialog.tsx:105-160). Seeded from the same preference
     // read that selected the theme and passed `new_designs` to `load_native_theme`.
     view.dialogs.set_new_designs(new_designs);
+    view.dialogs
+        .set_footer_hidden_commands(dialog_footer_hidden_commands(preferences.keybinds.as_ref()));
     // SIDE-09: seed the persisted MCP disclosure BEFORE the first
     // `refresh_session_mcp` below, so the first ACK cannot clobber it
     // (`sidebar/mcp.tsx:6/25-31`, `plugin/api.tsx:201`).
@@ -16586,6 +16934,13 @@ fn native_loop(
                 continue;
             }
             if rename_submits(&event) {
+                if !view
+                    .dialogs
+                    .footer_command_enabled(crate::native_view_dialogs::DialogFooterCommand::PromptSubmit)
+                {
+                    utf8.reset();
+                    continue;
+                }
                 // Enter is disabled while busy (`dialog-prompt.tsx:43-46`).
                 let Some(title) = view.dialogs.prompt_submit() else {
                     continue;
@@ -17388,7 +17743,7 @@ fn native_loop(
                             if let Some(index) = view.dialogs.choice_at_cell_with_metrics(
                                     view.dialog_layout_metrics(modal.content_width), row, col) {
                                 view.dialogs.select(index);
-                            } else if view.dialogs.confirm_at_cell_with_metrics(
+                            } else if view.dialogs.confirm_enabled_at_cell_with_metrics(
                                     view.dialog_layout_metrics(modal.content_width), row, col) {
                                 // F002-R2: a child-session `reject` opens the
                                 // nested reason editor instead of replying
@@ -18647,7 +19002,9 @@ fn native_loop(
                     }
                     // `dialog.mcp.toggle` is bound to space
                     // (`config/keybind.ts:283`), not Enter.
-                    b' ' => {
+                    b' ' if view.dialogs.footer_command_enabled(
+                        crate::native_view_dialogs::DialogFooterCommand::McpToggle,
+                    ) => {
                         if let Some((name, included)) = view.mcp_dialog_toggle() {
                             dispatch_mcp_toggle(
                                 &mut view,
@@ -18659,6 +19016,7 @@ fn native_loop(
                             );
                         }
                     }
+                    b' ' => {}
                     27 | 3 => view.dialogs.close(),
                     _ => {}
                 }
@@ -18850,7 +19208,8 @@ fn native_loop(
                     // rejection-reason editor instead of replying immediately
                     // (`permission.tsx:243-254`); every other confirmation
                     // answers as before.
-                    if !view.dialogs.begin_reject_stage() {
+                    let submit_enabled = dialog_select_submit_enabled(&view);
+                    if submit_enabled && !view.dialogs.begin_reject_stage() {
                         match view.dialogs.answer() {
                             Ok(intent) => dispatch_permission_reply(
                                 &mut view,
@@ -24695,6 +25054,27 @@ mod select_menu_key_tests {
     }
 
     #[test]
+    fn dialog06_live_handler_hidden_select_submit_consumes_enter_without_action() {
+        use crate::native_view_status::native_sidebar::FooterAction;
+        let mut view = open_menu();
+        let hidden = dialog_footer_hidden_commands(Some(&serde_json::json!({
+            "dialog.select.submit": false
+        })));
+        view.dialogs.set_footer_hidden_commands(hidden);
+        assert!(!dialog_select_submit_enabled(&view));
+
+        let (repaint, action) = select_menu_key(&mut view, 13);
+        assert!(!repaint, "hidden Enter changes no visible state");
+        assert_eq!(action, None, "hidden Enter cannot return a FooterAction");
+        assert_ne!(action, Some(FooterAction::CopyPath));
+        assert!(view.dialogs.is_open(), "hidden Enter leaves the Select open");
+
+        view.dialogs.set_footer_hidden_commands(std::iter::empty());
+        let (_, action) = select_menu_key(&mut view, 13);
+        assert_eq!(action, Some(FooterAction::CopyPath), "enabled Enter dispatches");
+    }
+
+    #[test]
     fn dialog08_live_handler_moves_rows_and_escape_closes() {
         let mut view = open_menu();
         let (repaint, _) = select_menu_key(&mut view, 2);
@@ -24877,7 +25257,7 @@ mod stash_modal_key_tests {
     use super::*;
     use super::native_input_decoder::InputEvent;
     use crate::native_paste::{DraftEntry, PromptMode, StashEntry};
-    use crate::native_view_dialogs::DialogKind;
+    use crate::native_view_dialogs::{DialogFooterCommand, DialogKind};
 
     fn entry(text: &str, timestamp: u64) -> StashEntry {
         StashEntry {
@@ -24924,6 +25304,21 @@ mod stash_modal_key_tests {
             Some(painted.as_str()),
             "Ctrl-N and ArrowDown select the same row"
         );
+    }
+
+    #[test]
+    fn d017_ctrl_d_respects_hidden_stash_delete_command() {
+        let mut view = open_stash();
+        view.dialogs
+            .set_footer_hidden_commands([DialogFooterCommand::StashDelete]);
+        let (handled, paint) = stash_modal_key(&mut view, &InputEvent::Byte(4));
+        assert!(handled && !paint, "hidden command is consumed without effects");
+        assert!(view.dialogs.stash_state().unwrap().armed.armed().is_none());
+
+        view.dialogs.set_footer_hidden_commands(std::iter::empty());
+        let (handled, paint) = stash_modal_key(&mut view, &InputEvent::Byte(4));
+        assert!(handled && paint);
+        assert!(view.dialogs.stash_state().unwrap().armed.armed().is_some());
     }
 
     #[test]

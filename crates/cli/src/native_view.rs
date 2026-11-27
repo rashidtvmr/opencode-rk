@@ -745,6 +745,12 @@ mod page_spacing_tests {
             view.mcp_dialog_toggle(),
             Some(("alpha".to_string(), true))
         );
+        view.dialogs.set_footer_hidden_commands([
+            crate::native_view_dialogs::DialogFooterCommand::McpToggle,
+        ]);
+        assert!(view.mcp_dialog_toggle().is_none(), "hidden dialog.mcp.toggle cannot dispatch");
+        view.dialogs.set_footer_hidden_commands(std::iter::empty());
+        assert_eq!(view.mcp_dialog_toggle(), Some(("alpha".to_string(), true)));
         let rows = view.dialogs.render(56, 14);
         assert!(rows.iter().any(|row| row.contains("MCP servers")), "{rows:?}");
         assert!(
@@ -2832,11 +2838,12 @@ impl NativeView {
     /// mixed-frame defect reviewed in
     /// `modal-full-viewport-review-combined/REPORT.md` finding 4).
     pub fn dialog_layout_metrics(&self, content_width: u16) -> crate::native_view_dialogs::DialogLayoutMetrics {
-        crate::native_view_dialogs::DialogLayoutMetrics::new(
+        crate::native_view_dialogs::DialogLayoutMetrics::with_center_cols(
             usize::from(content_width),
             self.modal_content_height(),
             usize::from(self.layout.rows),
             self.dialogs.production_viewport_policy(),
+            self.layout.cols,
         )
     }
 
@@ -4171,7 +4178,11 @@ impl NativeView {
     /// /api/sessions/{id}/mcp/{name}` the sidebar row toggle uses.
     #[must_use]
     pub fn mcp_dialog_toggle(&self) -> Option<(String, bool)> {
-        if self.dialogs.open_kind() != Some(crate::native_view_dialogs::DialogKind::Mcp) {
+        if self.dialogs.open_kind() != Some(crate::native_view_dialogs::DialogKind::Mcp)
+            || !self
+                .dialogs
+                .footer_command_enabled(crate::native_view_dialogs::DialogFooterCommand::McpToggle)
+        {
             return None;
         }
         let name = self.dialogs.focused_choice()?;
@@ -6215,10 +6226,19 @@ impl NativeView {
         // in the chat column, so it keeps the overlay path here.
         let dialog_frame = if permission_rows.is_none() {
             self.dialogs
-                .compose_at(self.dialog_frame_rect(modal_geometry), modal_content_height)
+                .compose_at_cols(
+                    self.dialog_frame_rect(modal_geometry),
+                    modal_content_height,
+                    self.layout.cols,
+                )
         } else {
             None
         };
+        let dialog_footer = dialog_frame.as_ref().and_then(|frame| frame.footer.clone());
+        let dialog_gutter_rows = dialog_frame
+            .as_ref()
+            .map(|frame| frame.active_gutter_rows.clone())
+            .unwrap_or_default();
         let modal_lines = if let Some(frame) = dialog_frame {
             frame.rows
         } else if self.command_palette.is_open() {
@@ -6265,6 +6285,12 @@ impl NativeView {
             if y >= modal_frame_footer {
                 break;
             }
+            // The raised band is published below at full panel width. The
+            // generic content-width line region would otherwise overlap it
+            // with a narrower surface and make hit/paint geometry disagree.
+            if line.role == crate::native_ui_style::Role::DialogFooterBand {
+                continue;
+            }
             self.ui_regions.push(crate::native_ui_style::Region {
                 x: modal_geometry.content_x,
                 y: modal_geometry
@@ -6275,6 +6301,80 @@ impl NativeView {
                 detail_from: line.detail_from,
                 modal: true,
             });
+        }
+        // Publish the focused ┃ after the selected row region. Its explicit
+        // dialog-surface background prevents the whole-row selection fill from
+        // leaking into the upstream one-cell outer gutter.
+        for row in dialog_gutter_rows {
+            let y = usize::from(modal_geometry.content_y).saturating_add(row);
+            if y >= modal_frame_footer || modal_geometry.content_width == 0 {
+                continue;
+            }
+            self.ui_regions.push(crate::native_ui_style::Region {
+                x: modal_geometry.content_x,
+                y: y as u16,
+                width: 1,
+                role: crate::native_ui_style::Role::DialogGutter,
+                detail_from: None,
+                modal: true,
+            });
+        }
+        if let Some(footer) = &dialog_footer {
+            // The band spans the real panel edge-to-edge. Publish the bottom
+            // bleed too: it may be the panel row just after content_height.
+            if let Some(band) = &footer.band {
+                for row in band.rows() {
+                    let y = usize::from(modal_geometry.content_y).saturating_add(row);
+                    if y >= modal_frame_footer {
+                        break;
+                    }
+                    self.ui_regions.push(crate::native_ui_style::Region {
+                        x: modal_geometry.x,
+                        y: y as u16,
+                        width: modal_geometry.width,
+                        role: crate::native_ui_style::Role::DialogFooterBand,
+                        detail_from: None,
+                        modal: true,
+                    });
+                }
+            }
+            // Action regions use the exact cell ranges used by pointer hit
+            // testing. They override only foreground/disabled styling; the
+            // raised-band region below them owns the surface fill.
+            for action in &footer.actions {
+                let y = usize::from(modal_geometry.content_y).saturating_add(action.row);
+                if y >= modal_frame_footer || action.start_cell >= usize::from(modal_geometry.content_width) {
+                    continue;
+                }
+                let role = if footer.error {
+                    if footer.band.is_some() {
+                        crate::native_ui_style::Role::DialogFooterError
+                    } else {
+                        crate::native_ui_style::Role::Error
+                    }
+                } else if action.disabled {
+                    if footer.band.is_some() {
+                        crate::native_ui_style::Role::DialogFooterDisabled
+                    } else {
+                        crate::native_ui_style::Role::Disabled
+                    }
+                } else if footer.band.is_some() {
+                    crate::native_ui_style::Role::DialogFooter
+                } else {
+                    continue;
+                };
+                let cells = action
+                    .cells
+                    .min(usize::from(modal_geometry.content_width).saturating_sub(action.start_cell));
+                self.ui_regions.push(crate::native_ui_style::Region {
+                    x: modal_geometry.content_x.saturating_add(action.start_cell as u16),
+                    y: y as u16,
+                    width: cells as u16,
+                    role,
+                    detail_from: None,
+                    modal: true,
+                });
+            }
         }
         let modal: Vec<String> = modal_lines.into_iter().map(|line| line.text).collect();
         let content_rows = modal
@@ -6322,6 +6422,34 @@ impl NativeView {
                                 .saturating_sub(modal_geometry.content_width)
                         ))
                     ),
+                    right
+                );
+            }
+        }
+        // The bottom bleed is a real panel row below the composed content.
+        // Clear it explicitly so transcript/underlay glyphs cannot survive
+        // underneath the raised-high region.
+        if let Some(band) = dialog_footer.as_ref().and_then(|footer| footer.band.as_ref()) {
+            let left = self.layout.cols.saturating_sub(dialog_width) / 2;
+            for band_row in band.rows().filter(|row| *row >= modal_content_height) {
+                let Some(y) = modal_geometry
+                    .content_y
+                    .checked_add(u16::try_from(band_row).unwrap_or(u16::MAX))
+                else {
+                    continue;
+                };
+                if usize::from(y) >= modal_frame_footer || usize::from(y) >= frame.len() {
+                    continue;
+                }
+                let right = crate::native_view_layout::slice_cells(
+                    &frame[usize::from(y)],
+                    left + dialog_width,
+                    self.layout.cols.saturating_sub(left + dialog_width),
+                );
+                frame[usize::from(y)] = format!(
+                    "{}{}{}",
+                    fit(&frame[usize::from(y)], left),
+                    " ".repeat(usize::from(dialog_width)),
                     right
                 );
             }
@@ -14857,4 +14985,113 @@ mod composer_metadata_reveal_tests {
         view.set_session_location_missing(true);
         assert!(view.composer_muted(), "a missing location mutes the prompt");
     }
+
+    #[test]
+    fn dialog_footer_band_regions_cover_panel_and_use_exact_terminal_width() {
+        for padding in [0u8, 1, 2] {
+            for terminal in [59u16, 60] {
+                let mut view = NativeView::new(terminal, 30);
+                view.set_session_route(true);
+                let mut appearance = crate::native_box_style::BoxAppearance::default();
+                appearance.padding = padding;
+                view.set_box_appearance(appearance);
+                view.dialogs.set_new_designs(true);
+                view.dialogs
+                    .open_permission("req-d02", "ses-d02", "Permission")
+                    .expect("open permission");
+                assert!(view.dialogs.select(0), "select");
+                let modal = view.modal_presentation();
+                let metrics = view.dialog_layout_metrics(modal.content_width);
+                assert_eq!(metrics.center_cols, Some(terminal));
+
+                let frame = view.render("", &[], false, &[]);
+                let composed = view
+                    .dialogs
+                    .compose_at_cols(view.dialog_frame_rect(modal), view.modal_content_height(), terminal)
+                    .expect("compose");
+                let footer = composed.footer.as_ref().expect("footer");
+                let band = footer.band.as_ref().expect("raised band");
+                let regions: Vec<_> = view
+                    .ui_regions()
+                    .into_iter()
+                    .filter(|region| {
+                        region.modal && region.role == crate::native_ui_style::Role::DialogFooterBand
+                    })
+                    .collect();
+                assert!(regions.len() >= band.row_count.min(2));
+                assert!(regions.iter().all(|region| {
+                    region.x == modal.x && region.width == modal.width
+                }));
+                let confirm = footer
+                    .actions
+                    .iter()
+                    .find(|action| action.confirm && !action.disabled)
+                    .expect("enabled confirm");
+                assert!(view.dialogs.confirm_enabled_at_cell_with_metrics(
+                    metrics,
+                    confirm.row,
+                    confirm.start_cell.saturating_add(confirm.confirm_offset)
+                ));
+                assert!(frame.iter().any(|row| row.contains("click here confirm")));
+                let bleed = band.rows().last().expect("bottom bleed row");
+                let bleed_y = usize::from(modal.content_y).saturating_add(bleed);
+                if bleed_y < frame.len() {
+                    assert!(
+                        frame[bleed_y][usize::from(modal.x)..usize::from(modal.x + modal.width)]
+                            .trim()
+                            .is_empty(),
+                        "bottom bleed cannot retain underlay glyphs"
+                    );
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn dialog_active_gutter_region_follows_the_selected_row_and_restores_surface() {
+        let mut view = NativeView::new(120, 40);
+        view.set_session_route(true);
+        view.dialogs.set_new_designs(true);
+        view.dialogs.open_request(crate::native_view_dialogs::DialogRequest {
+            id: "d02-gutter".to_owned(),
+            session_id: "ses-1".to_owned(),
+            kind: crate::native_view_dialogs::DialogKind::Select,
+            title: "Pick".to_owned(),
+            choices: vec!["First".to_owned(), "Second".to_owned()],
+            message: None,
+            disabled: Vec::new(),
+            error: None,
+            description: None,
+        })
+        .expect("dialog opens");
+        assert!(view.dialogs.select(0), "select first row");
+        view.render_typed("draft", &[], false, &[]);
+        let modal = view.modal_presentation();
+        let composed = view
+            .dialogs
+            .compose_at_cols(view.dialog_frame_rect(modal), view.modal_content_height(), 120)
+            .expect("composed");
+        let selected = composed
+            .rows
+            .iter()
+            .position(|row| row.role == crate::native_ui_style::Role::Selected && row.text.contains("First"))
+            .expect("selected row");
+        let regions = view.ui_regions();
+        let position = regions
+            .iter()
+            .position(|region| region.role == crate::native_ui_style::Role::DialogGutter)
+            .expect("gutter region");
+        let gutter = &regions[position];
+        assert_eq!(
+            (gutter.x, gutter.y, gutter.width),
+            (modal.content_x, modal.content_y + selected as u16, 1)
+        );
+        assert!(regions[..position].iter().any(|region| {
+            region.modal
+                && region.role == crate::native_ui_style::Role::Selected
+                && region.y == gutter.y
+        }));
+    }
+
 }
