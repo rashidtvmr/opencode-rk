@@ -112,6 +112,25 @@ const CODE_KEYWORDS: &[&str] = &[
 /// keywords would paint them italic, which upstream does not.
 const CODE_CONSTANTS: &[&str] = &["true", "false", "null", "nil", "none"];
 
+/// TOOL-011: TypeScript-specific keyword capture set (`syntax.ts:46-71`,
+/// tree-sitter `typescript` scopes). A superset of [`CODE_KEYWORDS`] plus the
+/// TS-only spellings, kept **separate** from the base set so the execute
+/// dialog's wider capture never changes fenced-code lexing for ordinary
+/// markdown — a bare `string`/`number` stays plain outside the dialog. It is a
+/// standalone table (not concatenated at runtime) so the per-line classifier
+/// stays allocation-free, and it still only paints whole identifier words.
+const TS_KEYWORDS: &[&str] = &[
+    "fn", "let", "const", "var", "return", "if", "else", "for", "while", "loop", "match",
+    "struct", "enum", "impl", "pub", "use", "mod", "trait", "where", "def", "class", "import",
+    "from", "function", "await", "async", "self", "new",
+    "try", "catch", "throw", "except", "yield", "static", "final", "void", "int", "float",
+    "bool", "break", "continue", "lambda", "type", "interface",
+    "export", "default", "extends", "implements", "readonly", "as", "typeof", "instanceof",
+    "number", "string", "boolean", "satisfies", "keyof", "infer",
+];
+/// Superset of [`CODE_CONSTANTS`] plus `undefined`.
+const TS_CONSTANTS: &[&str] = &["true", "false", "null", "nil", "none", "undefined"];
+
 /// True when the identifier starting at `at` is a member of the expression
 /// immediately before it (`foo.bar`); upstream's `member_expression` has no
 /// space before the dot either.
@@ -133,6 +152,17 @@ fn followed_by_open_paren(bytes: &[u8], end: usize) -> bool {
 /// a string it belongs to.
 #[must_use]
 pub fn code_token_spans(text: &str) -> Vec<(usize, usize, u32)> {
+    code_token_spans_with(text, CODE_KEYWORDS, CODE_CONSTANTS)
+}
+
+/// One bounded lexical pass with an explicit keyword/literal set. Shared by
+/// the base fenced-code classifier and the opt-in TypeScript capture set so
+/// the two can never drift in their tokenization, only in what they classify.
+fn code_token_spans_with(
+    text: &str,
+    keywords: &[&str],
+    constants: &[&str],
+) -> Vec<(usize, usize, u32)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut at = 0usize;
@@ -191,9 +221,9 @@ pub fn code_token_spans(text: &str) -> Vec<(usize, usize, u32)> {
                 // member, call/definition head, or an uppercase-lead type
                 // name. A bare identifier stays unclassified (plain code
                 // color) instead of being guessed into a scope.
-                let class = if CODE_KEYWORDS.contains(&word) {
+                let class = if keywords.contains(&word) {
                     SYN_KEYWORD
-                } else if CODE_CONSTANTS.contains(&word) {
+                } else if constants.contains(&word) {
                     SYN_CONSTANT
                 } else if receiver_dot(bytes, at) {
                     SYN_PROPERTY
@@ -221,6 +251,51 @@ pub fn code_token_spans(text: &str) -> Vec<(usize, usize, u32)> {
 #[must_use]
 pub fn code_token_cell_spans(text: &str) -> Vec<(usize, usize, u32)> {
     code_token_spans(text)
+        .into_iter()
+        .map(|(start, end, flags)| {
+            (byte_cell_offset(text, start), byte_cell_offset(text, end), flags)
+        })
+        .filter(|(start, end, _)| start < end)
+        .collect()
+}
+
+/// TOOL-011: [`Self::code_token_cell_spans`] with the TypeScript capture set
+/// (`TS_KEYWORDS`/`TS_CONSTANTS`). Used only by the execute dialog's code
+/// block; ordinary fenced code keeps the narrower base set. Byte intervals
+/// are snapped to display cells exactly like [`Self::code_token_cell_spans`].
+#[must_use]
+pub fn typescript_token_cell_spans(text: &str) -> Vec<(usize, usize, u32)> {
+    code_token_spans_with(text, TS_KEYWORDS, TS_CONSTANTS)
+        .into_iter()
+        .map(|(start, end, flags)| {
+            (byte_cell_offset(text, start), byte_cell_offset(text, end), flags)
+        })
+        .filter(|(start, end, _)| start < end)
+        .collect()
+}
+
+/// The JSON capture set. A quoted string immediately followed by `:` is an
+/// object key and is captured as a `property`/`variable.member` token
+/// (`syntax.ts:113-115`), not as a generic string literal; every other string,
+/// number and literal is classified exactly like [`code_token_spans`]. Byte
+/// intervals are snapped to display cells just like [`code_token_cell_spans`],
+/// so a JSON block can be wrapped without splitting a cluster.
+#[must_use]
+pub fn json_token_cell_spans(text: &str) -> Vec<(usize, usize, u32)> {
+    let bytes = text.as_bytes();
+    let mut spans = code_token_spans(text);
+    for (start, end, flags) in &mut spans {
+        if *flags == SYN_STRING {
+            let mut at = *end;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if bytes.get(at) == Some(&b':') {
+                *flags = SYN_PROPERTY;
+            }
+        }
+    }
+    spans
         .into_iter()
         .map(|(start, end, flags)| {
             (byte_cell_offset(text, start), byte_cell_offset(text, end), flags)
@@ -959,5 +1034,45 @@ mod tests {
             assert_eq!(LIST & other, 0, "LIST collides with {other:#x}");
         }
         assert_eq!(LIST & SYN_MASK, 0, "a list marker is not a code token");
+    }
+
+    /// TOOL-011: the opt-in TypeScript capture set recognises `export` and
+    /// `undefined`; the JSON capture set paints object keys as properties while
+    /// leaving values as strings/numbers/literals. Crucially the **base**
+    /// fenced-code classifier stays narrow: the TS-only spellings never leak
+    /// into ordinary markdown (`typescript_token_cell_spans`'s additions are
+    /// isolated from `code_token_cell_spans`). All spans stay cluster-aligned
+    /// so a wrapped execute-dialog block never splits a glyph.
+    #[test]
+    fn execute_dialog_ts_and_json_capture_sets() {
+        let line = "export let s: string = undefined";
+        let ts = typescript_token_cell_spans(line);
+        let ts_keywords: Vec<&str> = ts
+            .iter()
+            .filter(|(_, _, flags)| *flags == SYN_KEYWORD)
+            .map(|(s, e, _)| &line[*s..*e])
+            .collect();
+        assert!(ts_keywords.contains(&"export"), "{ts_keywords:?}");
+        assert!(ts_keywords.contains(&"string"), "TS type keyword: {ts_keywords:?}");
+        assert!(ts.iter().any(|(_, _, flags)| *flags == SYN_CONSTANT), "undefined is a constant");
+
+        // The base fenced-code classifier is unchanged by the execute dialog:
+        // neither `export` nor `string` is a keyword there.
+        let base = code_token_cell_spans(line);
+        let base_keywords: Vec<&str> = base
+            .iter()
+            .filter(|(_, _, flags)| *flags == SYN_KEYWORD)
+            .map(|(s, e, _)| &line[*s..*e])
+            .collect();
+        assert!(!base_keywords.contains(&"export"), "{base_keywords:?}");
+        assert!(!base_keywords.contains(&"string"), "{base_keywords:?}");
+
+        let json = json_token_cell_spans(r#"{"ok":true,"n":2}"#);
+        let key = json.iter().find(|(_, _, flags)| *flags == SYN_PROPERTY).expect("JSON key is a property token");
+        assert_eq!(&r#"{"ok":true,"n":2}"#[key.0..key.1], "\"ok\"");
+        assert!(json.iter().any(|(_, _, flags)| *flags == SYN_CONSTANT), "true is a constant");
+        assert!(json.iter().any(|(_, _, flags)| *flags == SYN_NUMBER), "2 is a number");
+        assert!(json.iter().all(|(start, end, _)| start < end), "disjoint cell spans");
+        assert!(ts.iter().all(|(start, end, _)| start < end), "disjoint TS cell spans");
     }
 }

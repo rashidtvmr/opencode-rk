@@ -341,6 +341,143 @@ pub fn execute_call_summary(call: &ExecuteCall) -> String {
     }
 }
 
+/// TOOL-010: stable identity of one execute child row. Expansion is a view
+/// decision, keyed by the owning message id, the per-message `ToolState` part
+/// index and the child's index in `metadata.toolCalls`, so a re-render or a
+/// second execute part with the same children never shares an expand flag
+/// (`routes/session/index.tsx:3400-3427`, `execute-metadata` fixture).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExecuteChildKey {
+    pub message_id: String,
+    pub tool_index: usize,
+    pub child_index: usize,
+}
+
+impl ExecuteChildKey {
+    #[must_use]
+    pub fn new(message_id: impl Into<String>, tool_index: usize, child_index: usize) -> Self {
+        Self { message_id: message_id.into(), tool_index, child_index }
+    }
+}
+
+/// TOOL-010: the identity a click on an execute child row routes to. Children
+/// are `metadata.toolCalls` entries, never child sessions ("Children are
+/// metadata, not child sessions"), so every child resolves to its enclosing
+/// execute tool — the row that opens `DialogExecute`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecuteOwner {
+    pub message_id: String,
+    pub tool_index: usize,
+}
+
+/// TOOL-010: per-view execute-child UI state. `expanded` carries the children
+/// whose structured arguments are revealed; `click_owner` maps every child row
+/// back to the enclosing execute tool so a click opens details, never a child
+/// session. Both are bounded by the caller's rendering budget.
+#[derive(Clone, Debug, Default)]
+pub struct ExecuteUiState {
+    pub expanded: std::collections::HashSet<ExecuteChildKey>,
+    pub click_owner: std::collections::HashMap<ExecuteChildKey, ExecuteOwner>,
+}
+
+impl ExecuteUiState {
+    #[must_use]
+    pub fn is_expanded(&self, key: &ExecuteChildKey) -> bool {
+        self.expanded.contains(key)
+    }
+
+    /// Flip one child's expand flag without touching any other child.
+    pub fn toggle(&mut self, key: &ExecuteChildKey) {
+        if !self.expanded.remove(key) {
+            self.expanded.insert(key.clone());
+        }
+    }
+
+    /// Bind a child row to its enclosing execute tool.
+    pub fn set_owner(&mut self, key: ExecuteChildKey, owner: ExecuteOwner) {
+        self.click_owner.insert(key, owner);
+    }
+
+    #[must_use]
+    pub fn owner(&self, key: &ExecuteChildKey) -> Option<&ExecuteOwner> {
+        self.click_owner.get(key)
+    }
+}
+
+/// TOOL-010: render the `toolCalls` children of one execute part.
+///
+/// A collapsed child paints **only** [`execute_call_summary`]; an expanded
+/// child prepends its tool name and prints every input entry — a string is
+/// printed verbatim, every other JSON value through
+/// `serde_json::to_string_pretty`. Expanding also binds each child row's click
+/// owner to the enclosing execute tool (`message_id`, `tool_index`).
+#[must_use]
+pub fn execute_child_rows(
+    calls: &[ExecuteCall],
+    message_id: &str,
+    tool_index: usize,
+    state: &mut ExecuteUiState,
+) -> Vec<ToolRow> {
+    let mut rows = Vec::new();
+    for (child_index, call) in calls.iter().enumerate() {
+        if rows.len() >= MAX_TOOL_ROWS {
+            break;
+        }
+        let key = ExecuteChildKey::new(message_id, tool_index, child_index);
+        // Every child — expanded or collapsed — is owned by the root execute
+        // tool, never by a child session.
+        state.set_owner(
+            key.clone(),
+            ExecuteOwner { message_id: message_id.to_owned(), tool_index },
+        );
+        let class = if call.status == ExecuteCallStatus::Error {
+            ChatRowClass::ToolError
+        } else {
+            ChatRowClass::ToolResult
+        };
+        let marker = if call.status == ExecuteCallStatus::Error { "✗" } else { "›" };
+        if !state.is_expanded(&key) {
+            rows.push((format!("{marker} {}", execute_call_summary(call)), class));
+            continue;
+        }
+        // Expanded: prepend the tool name, then every input entry in order.
+        rows.push((format!("{marker} {}", clip(&call.tool, MAX_FIELD_BYTES)), class));
+        if let Some(input) = &call.input {
+            for (name, value) in input.iter().take(MAX_EXECUTE_ARG_ROWS) {
+                rows.extend(expanded_input_rows(name, value, class));
+                if rows.len() >= MAX_TOOL_ROWS {
+                    break;
+                }
+            }
+        }
+    }
+    rows.truncate(MAX_TOOL_ROWS);
+    rows
+}
+
+/// One expanded argument entry. Strings are verbatim (no JSON quotes);
+/// numbers, booleans, arrays and objects use `to_string_pretty`, whose
+/// continuation lines are indented so a multi-line value stays readable.
+fn expanded_input_rows(name: &str, value: &Value, class: ChatRowClass) -> Vec<ToolRow> {
+    let name = clip(name, MAX_FIELD_BYTES);
+    let rendered = match value {
+        Value::String(text) => clip(text, MAX_FIELD_BYTES),
+        other => clip(
+            &serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+            MAX_FIELD_BYTES * 2,
+        ),
+    };
+    let mut lines = rendered.split('\n');
+    let mut out = Vec::new();
+    if let Some(first) = lines.next() {
+        out.push((format!("  {name}: {first}"), class));
+    }
+    for line in lines {
+        out.push((format!("      {line}"), class));
+    }
+    out
+}
+
 /// `toolDisplayContent` (`util/tool-display.ts:59-62`): no output is shown
 /// while the tool is still streaming or running.
 #[must_use]
@@ -1834,6 +1971,17 @@ pub fn execute_dialog_gutter(text: &str, width: usize, digits: usize) -> Vec<Str
     rows
 }
 
+/// TOOL-011: one painted execute-dialog body row plus the syntax token spans
+/// for its code cells. `spans` carries `(start_cell, end_cell, syn_flag)`
+/// cell intervals relative to `text` (gutter included), already split across
+/// wrapped chunks, so a painter can apply the token color without ever
+/// splitting a display cluster or renumbering a continuation row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecuteStyledRow {
+    pub text: String,
+    pub spans: Vec<(usize, usize, u32)>,
+}
+
 /// TOOL-011 render rows (`dialog-execute.tsx:222-282`): the gutter-numbered
 /// code block, then the shared-gutter JSON output, then the plain
 /// `Warnings:`/`Logs:` tail. One string per physical row; wrapped
@@ -1849,40 +1997,71 @@ pub fn execute_dialog_rows(
     digits: usize,
     max_rows: usize,
 ) -> Vec<String> {
+    execute_dialog_rows_styled(code, output_json, output_rest, width, digits, max_rows)
+        .into_iter()
+        .map(|row| row.text)
+        .collect()
+}
+
+/// TOOL-011: [`execute_dialog_rows`] with the TypeScript capture set applied
+/// to the code block and the JSON capture set applied to the output block.
+/// The gutter and wrapping are byte-identical to the plain renderer; only the
+/// per-cell `spans` are added.
+#[must_use]
+pub fn execute_dialog_rows_styled(
+    code: &str,
+    output_json: Option<&str>,
+    output_rest: Option<&str>,
+    width: usize,
+    digits: usize,
+    max_rows: usize,
+) -> Vec<ExecuteStyledRow> {
     let digits = digits.max(1);
     let width = width.max(1);
     // Upstream row width (`dialog-execute.tsx:57-60`): the code budget is the
     // dialog body minus the gutter column and its separating cell.
     let code_width = width.saturating_sub(digits + 1).max(1);
     let mut rows = Vec::new();
-    let mut guttered = |block: &str, rows: &mut Vec<String>| {
-        let mut number = 0usize;
-        for logical in block.split('\n') {
-            number += 1;
-            let physical = wrap_cells(logical, code_width);
-            let physical: Vec<String> =
-                if physical.is_empty() { vec![String::new()] } else { physical };
-            for (offset, row) in physical.iter().enumerate() {
-                if rows.len() >= max_rows {
-                    return;
+    let guttered =
+        |block: &str, classify: fn(&str) -> Vec<(usize, usize, u32)>, rows: &mut Vec<ExecuteStyledRow>| {
+            let mut number = 0usize;
+            for logical in block.split('\n') {
+                number += 1;
+                let tokens = classify(logical);
+                let physical = wrap_cells_with_offsets(logical, code_width);
+                let physical: Vec<(String, usize)> =
+                    if physical.is_empty() { vec![(String::new(), 0)] } else { physical };
+                for (offset, (row, start_cell)) in physical.iter().enumerate() {
+                    if rows.len() >= max_rows {
+                        return;
+                    }
+                    let gutter = if offset == 0 {
+                        format!("{number:>digits$}")
+                    } else {
+                        " ".repeat(digits)
+                    };
+                    // The gutter plus its single separating space are painted
+                    // before the code cell, so token spans start after them.
+                    let shift = cells(&gutter).saturating_add(1);
+                    let spans = token_spans_for_chunk(&tokens, *start_cell, cells(row), shift);
+                    rows.push(ExecuteStyledRow {
+                        text: format!("{gutter} {row}"),
+                        spans,
+                    });
                 }
-                let gutter = if offset == 0 {
-                    format!("{number:>digits$}")
-                } else {
-                    " ".repeat(digits)
-                };
-                rows.push(format!("{gutter} {row}"));
             }
-        }
-    };
+        };
     if !code.is_empty() {
-        guttered(code, &mut rows);
+        // TOOL-011: the execute dialog uses the wider TypeScript capture set,
+        // isolated from the base fenced-code classifier so ordinary markdown
+        // is unaffected.
+        guttered(code, crate::markdown_runs::typescript_token_cell_spans, &mut rows);
         if rows.len() >= max_rows { return rows; }
     }
     if let Some(json) = output_json {
         if !json.is_empty() {
             if rows.len() >= max_rows { return rows; }
-            guttered(json, &mut rows);
+            guttered(json, crate::markdown_runs::json_token_cell_spans, &mut rows);
         }
     }
     if rows.len() >= max_rows { return rows; }
@@ -1891,15 +2070,67 @@ pub fn execute_dialog_rows(
             if rows.len() >= max_rows {
                 return rows;
             }
-            for chunk in wrap_cells(logical, width) {
+            for (chunk, _) in wrap_cells_with_offsets(logical, width) {
                 if rows.len() >= max_rows {
                     return rows;
                 }
-                rows.push(chunk);
+                rows.push(ExecuteStyledRow { text: chunk, spans: Vec::new() });
             }
         }
     }
     rows
+}
+
+/// Intersect the logical-line token spans with one wrapped physical chunk and
+/// shift them past the painted gutter. A token that straddles a wrap becomes
+/// two adjacent spans, one per physical row; a token outside the chunk is
+/// dropped, never stretched across the boundary.
+fn token_spans_for_chunk(
+    tokens: &[(usize, usize, u32)],
+    chunk_start: usize,
+    chunk_cells: usize,
+    shift: usize,
+) -> Vec<(usize, usize, u32)> {
+    let chunk_end = chunk_start.saturating_add(chunk_cells);
+    let mut out = Vec::new();
+    for &(start, end, flags) in tokens {
+        let from = start.max(chunk_start);
+        let to = end.min(chunk_end);
+        if from < to {
+            out.push((from - chunk_start + shift, to - chunk_start + shift, flags));
+        }
+    }
+    out
+}
+
+/// [`wrap_cells`] that also reports the cell offset of each chunk inside the
+/// unwrapped logical line, so token spans can be mapped onto wrapped rows.
+fn wrap_cells_with_offsets(text: &str, budget: usize) -> Vec<(String, usize)> {
+    if budget == 0 || text.is_empty() {
+        return vec![(text.to_owned(), 0)];
+    }
+    let mut out = Vec::new();
+    let mut chunk = String::new();
+    let mut used = 0usize;
+    // Cumulative display cells consumed before the current chunk in the
+    // unwrapped logical line — the offset token spans are measured against.
+    let mut offset = 0usize;
+    let mut visit = |glyph: &str, width: usize| {
+        if used > 0 && used + width > budget {
+            out.push((std::mem::take(&mut chunk), offset));
+            offset += used;
+            used = 0;
+        }
+        chunk.push_str(glyph);
+        used += width;
+    };
+    visit_unpadded_cells(text, MAX_CELLS, &mut visit);
+    if !chunk.is_empty() {
+        out.push((chunk, offset));
+    } else if out.is_empty() {
+        out.push((String::new(), 0));
+    }
+    out
 }
 
 fn line_count(text: Option<&str>) -> usize {
@@ -3599,5 +3830,117 @@ mod tests {
             assert!(row.starts_with("    "), "continuation has blank icon column: {row:?}");
             assert!(!row.starts_with("     "), "no leaked separator space: {row:?}");
         }
+    }
+
+    /// TOOL-010: a collapsed execute child paints only its summary; no input
+    /// entry, nested or primitive, leaks into the inline row.
+    #[test]
+    fn execute_child_collapsed_renders_only_summary() {
+        let calls = execute_calls(&json!([
+            {"tool": "read", "status": "running", "input": {"path": "a.rs", "n": 2}},
+            {"tool": "grep", "status": "error", "input": {"pattern": "x"}}
+        ]));
+        let mut state = ExecuteUiState::default();
+        let rows = execute_child_rows(&calls, "m1", 3, &mut state);
+        assert_eq!(
+            rows,
+            vec![
+                ("› read [n=2, path=a.rs]".to_owned(), ChatRowClass::ToolResult),
+                ("✗ grep [pattern=x]".to_owned(), ChatRowClass::ToolError),
+            ]
+        );
+        assert!(state.expanded.is_empty(), "collapsed children add no expand flag");
+    }
+
+    /// TOOL-010: an expanded child prepends its tool name and prints every
+    /// input entry — strings verbatim, other JSON values pretty-printed —
+    /// including nested values that never appear in the collapsed summary.
+    #[test]
+    fn execute_child_expanded_prints_every_input_entry() {
+        let calls = execute_calls(&json!([
+            {"tool": "read", "status": "completed", "input": {
+                "path": "a.rs",
+                "count": 2,
+                "enabled": true,
+                "options": {"nested": [1, 2]}
+            }}
+        ]));
+        let mut state = ExecuteUiState::default();
+        state.toggle(&ExecuteChildKey::new("m1", 0, 0));
+        let rows = execute_child_rows(&calls, "m1", 0, &mut state);
+        let texts: Vec<&str> = rows.iter().map(|(row, _)| row.as_str()).collect();
+        assert_eq!(texts[0], "› read", "expanded child prepends the tool name");
+        assert!(texts.contains(&"  count: 2"), "{texts:?}");
+        assert!(texts.contains(&"  enabled: true"), "{texts:?}");
+        assert!(texts.contains(&"  path: a.rs"), "{texts:?}");
+        assert!(texts.iter().any(|row| row.contains("\"nested\"")), "nested JSON is pretty-printed: {texts:?}");
+        assert!(texts.iter().all(|row| !row.contains("\"a.rs\"")), "string is verbatim, not JSON-quoted");
+        assert!(rows.iter().all(|(_, class)| *class == ChatRowClass::ToolResult));
+    }
+
+    /// TOOL-010: every child row's click owner is the enclosing execute tool —
+    /// never a child session — and expand flags are isolated per
+    /// (message id, tool index, child index).
+    #[test]
+    fn execute_child_click_owner_routes_to_root_tool() {
+        let calls = execute_calls(&json!([
+            {"tool": "read", "status": "running", "input": {}},
+            {"tool": "grep", "status": "running", "input": {}}
+        ]));
+        let mut state = ExecuteUiState::default();
+        let _ = execute_child_rows(&calls, "m1", 7, &mut state);
+        assert_eq!(state.click_owner.len(), 2);
+        for index in 0..2 {
+            let key = ExecuteChildKey::new("m1", 7, index);
+            assert_eq!(
+                state.owner(&key),
+                Some(&ExecuteOwner { message_id: "m1".into(), tool_index: 7 }),
+                "child {index} resolves to the root execute tool"
+            );
+        }
+        // Expanding one child does not expand another message/tool's child.
+        state.toggle(&ExecuteChildKey::new("m1", 7, 0));
+        assert!(state.is_expanded(&ExecuteChildKey::new("m1", 7, 0)));
+        assert!(!state.is_expanded(&ExecuteChildKey::new("m1", 7, 1)));
+        assert!(!state.is_expanded(&ExecuteChildKey::new("m2", 7, 0)));
+        assert!(!state.is_expanded(&ExecuteChildKey::new("m1", 8, 0)));
+    }
+
+    /// TOOL-011: the TypeScript and JSON capture sets paint token spans past
+    /// the shared gutter, wrap without dropping a token, and keep the plain
+    /// renderer byte-identical.
+    #[test]
+    fn execute_dialog_styled_rows_carry_token_spans_and_gutters() {
+        use crate::markdown_runs::{SYN_CONSTANT, SYN_KEYWORD, SYN_PROPERTY};
+        let rows = execute_dialog_rows_styled(
+            "const a = 1",
+            Some("{\"ok\":true}"),
+            None,
+            80,
+            1,
+            100,
+        );
+        assert_eq!(rows[0].text, "1 const a = 1");
+        assert!(
+            rows[0].spans.iter().any(|(start, _, flags)| *flags == SYN_KEYWORD && *start == 2),
+            "keyword starts after the one-digit gutter and its space: {:?}",
+            rows[0].spans
+        );
+        assert_eq!(rows[1].text, "1 {\"ok\":true}");
+        assert!(rows[1].spans.iter().any(|(_, _, flags)| *flags == SYN_PROPERTY), "{:?}", rows[1]);
+        assert!(rows[1].spans.iter().any(|(_, _, flags)| *flags == SYN_CONSTANT), "{:?}", rows[1]);
+        assert_eq!(
+            execute_dialog_rows("const a = 1", Some("{\"ok\":true}"), None, 80, 1, 100),
+            rows.iter().map(|row| row.text.clone()).collect::<Vec<_>>(),
+            "plain and styled renderers agree on gutters and wrapping"
+        );
+
+        // A token straddling a wrap is split across physical rows and the
+        // continuation gutter stays blank.
+        let wrapped = execute_dialog_rows_styled("const abcdef", None, None, 6, 1, 100);
+        assert_eq!(wrapped.len(), 3, "{wrapped:?}");
+        assert!(wrapped[0].spans.iter().any(|(_, _, flags)| *flags == SYN_KEYWORD));
+        assert!(wrapped[1].spans.iter().any(|(_, _, flags)| *flags == SYN_KEYWORD));
+        assert!(wrapped[1].text.starts_with("  "), "blank continuation gutter: {}", wrapped[1].text);
     }
 }
