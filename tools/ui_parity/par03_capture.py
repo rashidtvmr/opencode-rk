@@ -58,7 +58,19 @@ def main() -> int:
     upstream = args.upstream or Path("/Users/mymac/Projects/.oc2-features-20261103/artifacts/upstream-opentui068")
     up = run([sys.executable, str(wrapper), "--oracle", str(upstream), "--component"], request, args.repo)
     rust = run([sys.executable, str(args.repo / "tools/ui_parity/renderers/oc2_pty.py"), "--bin", str(args.rust_bin)], request, args.repo)
-    comparable = ("viewport", "default_style", "rows", "cursor", "focus", "hit_targets", "actions")
+    # Keep the physical replay trace and the opt-in semantic observer as
+    # separate comparable members.  A dialog/form edit can be semantically
+    # observed even when the protocol action itself is intentionally generic.
+    comparable = (
+        "viewport",
+        "default_style",
+        "rows",
+        "cursor",
+        "focus",
+        "hit_targets",
+        "actions",
+        "semantic_actions",
+    )
     diffs = [key for key in comparable if up.get(key) != rust.get(key)]
     result = {"schema": "oc2.ui-parity.par03/v1", "fixture_id": fixture["id"],
               "upstream": up, "rust": rust, "diff_keys": diffs,

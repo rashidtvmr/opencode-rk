@@ -24,8 +24,17 @@ TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent.parent
 sys.path.insert(0, str(TOOLS))
 import ui_parity as harness  # noqa: E402
+sys.path.insert(0, str(TOOLS / "renderers"))
+import oc2_pty  # noqa: E402
 
 PASSED = []
+
+
+class Options:
+    """Compare options used by the direct semantic self-test."""
+
+    max_diffs = 25
+    allow_pin_drift = False
 
 
 def ok(name: str, condition: bool, detail: str = "") -> None:
@@ -214,6 +223,244 @@ def main() -> int:
             diff_kinds(report),
         )
 
+        # Semantic observations are an opt-in channel distinct from the
+        # physical replay trace. Exercise the comparator directly with the
+        # same portable screen envelope used by renderers; this avoids making
+        # the deterministic static renderer pretend to be a live observer.
+        semantic_expected = dict(golden)
+        semantic_expected["semantic_actions"] = [
+            {
+                "seq": 1,
+                "action": "dialog.prompt.edit",
+                "focus_target": "dialog.prompt.editor",
+                "text_bytes": 1,
+                "text_redacted": True,
+            }
+        ]
+        semantic_actual = {
+            "schema": harness.SCHEMA_SCREEN,
+            "viewport": semantic_expected["viewport"],
+            "default_style": semantic_expected["default_style"],
+            "theme": semantic_expected["theme"],
+            "cursor": semantic_expected["cursor"],
+            "focus": semantic_expected["focus"],
+            "hit_targets": semantic_expected.get("hit_targets") or [],
+            "rows": semantic_expected["rows"],
+            "actions": semantic_expected["actions"],
+            "semantic_actions": semantic_expected["semantic_actions"] + [
+                {
+                    "seq": 2,
+                    "action": "form.edit",
+                    "focus_target": "dialog.form.editor",
+                    "text_bytes": 1,
+                    "text_redacted": True,
+                }
+            ],
+            "environment": {
+                "adapter": semantic_expected["capture"]["adapter"],
+                "product": semantic_expected["capture"]["product"],
+            },
+        }
+        semantic_diffs, _ = harness.compare_screens(
+            semantic_expected,
+            semantic_actual,
+            case,
+            semantic_expected["capture"]["pins"],
+            Options(),
+        )
+        ok(
+            "semantic-only action reports semantic trace",
+            "semantic_action_trace" in semantic_diffs.counts,
+            semantic_diffs.counts,
+        )
+
+        # The PTY adapter is an explicit privacy boundary, not just a JSON
+        # copier.  Exercise it with hostile journal-shaped data: dialog/form
+        # values and unknown debug fields must be discarded while bounded byte,
+        # cursor, focus and selection facts survive.  This keeps the registered
+        # semantic PTY self-test meaningful without launching a second product
+        # process or pretending that a static renderer produced live facts.
+        redacted = oc2_pty.redact_semantic_record(
+            {
+                "seq": 4,
+                "action": "dialog.prompt.edit",
+                "classification": "dialog.prompt.edit",
+                "focus_target": "dialog.prompt.editor",
+                "text_bytes": 3,
+                "text_redacted": True,
+                "raw": "top-secret prompt",
+                "input": {
+                    "kind": "text",
+                    "key": "byte:120",
+                    "text_bytes": 3,
+                    "text_redacted": True,
+                    "raw": "top-secret input",
+                },
+                "fingerprint": {
+                    "actual_focus_target": "dialog.prompt.editor",
+                    "dialog_kind": "prompt",
+                    "dialog_prompt_bytes": 3,
+                    "dialog_prompt_cursor": 3,
+                    "dialog_prompt_cursor_chars": 3,
+                    "form_selected": 1,
+                    "form_editing": True,
+                    "form_cursor": 2,
+                    "form_input_bytes": 2,
+                    "form_editor_bytes": 2,
+                    "form_selected_value_count": 2,
+                    "form_selected_value_bytes": 7,
+                    "dialog_prompt": {
+                        "bytes": 3,
+                        "cursor": 3,
+                        "cursor_chars": 3,
+                        "value": "top-secret prompt",
+                    },
+                    "form": {
+                        "selected": 1,
+                        "tab": 0,
+                        "editing": True,
+                        "cursor": 2,
+                        "cursor_chars": 2,
+                        "input_bytes": 2,
+                        "editor_bytes": 2,
+                        "error_bytes": 0,
+                        "selected_value_count": 0,
+                        "selected_value_bytes": 0,
+                        "value": "top-secret form",
+                    },
+                    "unknown": "top-secret fingerprint field",
+                },
+            }
+        )
+        redacted_text = json.dumps(redacted, sort_keys=True)
+        ok("PTY semantic redaction removes raw text", "top-secret" not in redacted_text, redacted)
+        ok(
+            "PTY semantic redaction keeps bounded prompt facts",
+            redacted["fingerprint"]["dialog_prompt"] == {"bytes": 3, "cursor": 3, "cursor_chars": 3},
+            redacted,
+        )
+        ok(
+            "PTY semantic redaction keeps form edit facts",
+            redacted["fingerprint"]["form"]["selected"] == 1
+            and redacted["fingerprint"]["form"]["editing"] is True
+            and redacted["fingerprint"]["form"]["editor_bytes"] == 2,
+            redacted,
+        )
+        ok(
+            "PTY semantic redaction keeps form selection byte facts",
+            redacted["fingerprint"]["form"]["selected_value_count"] == 0
+            and redacted["fingerprint"]["form"]["selected_value_bytes"] == 0,
+            redacted,
+        )
+        ok(
+            "PTY semantic redaction keeps flat bounded facts",
+            redacted["fingerprint"]["dialog_prompt_bytes"] == 3
+            and redacted["fingerprint"]["dialog_prompt_cursor"] == 3
+            and redacted["fingerprint"]["form_selected"] == 1
+            and redacted["fingerprint"]["form_editing"] is True
+            and redacted["fingerprint"]["form_editor_bytes"] == 2
+            and redacted["fingerprint"]["form_selected_value_count"] == 2
+            and redacted["fingerprint"]["form_selected_value_bytes"] == 7,
+            redacted,
+        )
+        malformed = oc2_pty.redact_semantic_record(
+            {
+                "seq": "not-a-number",
+                "action": {"raw": "secret"},
+                "focus_target": "../../secret",
+                "input": {"key": "secret", "text_bytes": -1},
+                "fingerprint": {
+                    "dialog_prompt": {"bytes": 10**9, "cursor": "secret"},
+                    "dialog_kind": {"raw": "secret"},
+                },
+            }
+        )
+        ok(
+            "PTY semantic redaction rejects malformed facts",
+            "secret" not in json.dumps(malformed)
+            and "dialog_kind" not in malformed.get("fingerprint", {}),
+            malformed,
+        )
+
+        # JSON arrays/objects are untrusted journal values.  Redaction must
+        # fail closed and return a bounded object rather than raising Python's
+        # ``unhashable type`` error while checking an allow-list.
+        hostile_types = oc2_pty.redact_semantic_record(
+            {
+                "action": ["secret"],
+                "classification": {"secret": True},
+                "fingerprint": {"dialog_kind": ["secret"]},
+            }
+        )
+        ok(
+            "PTY semantic redaction handles hostile JSON types",
+            "secret" not in json.dumps(hostile_types)
+            and "action" not in hostile_types
+            and "classification" not in hostile_types,
+            hostile_types,
+        )
+
+        # Exercise the registered journal reader as well as the pure redactor.
+        # The capture must ignore unrelated/malformed journal rows and project a
+        # real ui.semantic event without copying raw prompt/form values.
+        journal_root = root / "semantic-journal"
+        journal_logs = journal_root / "data" / "logs"
+        journal_logs.mkdir(parents=True)
+        journal_row = {
+            "event": "ui.semantic",
+            "fields": {
+                "seq": 7,
+                "action": "form.edit",
+                "focus_target": "dialog.form.editor",
+                "text_bytes": 3,
+                "text_redacted": True,
+                "raw": "journal secret",
+                "fingerprint": {
+                    "dialog_kind": "form",
+                    "form": {
+                        "selected": 0,
+                        "editing": True,
+                        "input_bytes": 3,
+                        "editor_bytes": 3,
+                        "value": "journal secret",
+                    },
+                },
+            },
+        }
+        (journal_logs / "client-test.jsonl").write_text(
+            json.dumps({"event": "input.raw", "fields": {"raw": "journal secret"}})
+            + "\n{not-json}\n"
+            + json.dumps(journal_row)
+            + "\n",
+            encoding="utf-8",
+        )
+        journal_actions = oc2_pty.read_semantic_actions(journal_root, {})
+        ok(
+            "PTY semantic journal reader projects only redacted observations",
+            len(journal_actions) == 1
+            and journal_actions[0]["seq"] == 7
+            and journal_actions[0]["action"] == "form.edit"
+            and journal_actions[0]["fingerprint"]["form"]["editor_bytes"] == 3
+            and "journal secret" not in json.dumps(journal_actions),
+            journal_actions,
+        )
+
+        # The live path is opt-in: the adapter must continue to represent a
+        # disabled channel as absent rather than an empty semantic assertion.
+        ok(
+            "semantic channel remains opt-in",
+            oc2_pty.isolated_env({"environment": {}}, root)[0].get("OPENCODE_RK_UI_SEMANTICS") is None,
+        )
+        opted_env = oc2_pty.isolated_env(
+            {"fixture": {"semantic_observations": True}, "environment": {"env": {"OPENCODE_RK_UI_SEMANTICS": "0"}}},
+            root,
+        )[0]
+        ok(
+            "semantic channel requires the explicit fixture opt-in",
+            opted_env.get("OPENCODE_RK_UI_SEMANTICS") == "1",
+            opted_env,
+        )
+
         result, report = mutated("hit_target_extra")
         ok("extra hit target fails", result.returncode == 1, result.stdout)
         ok(
@@ -239,10 +486,6 @@ def main() -> int:
                 "product": expected["capture"]["product"],
             },
         }
-
-        class Options:
-            max_diffs = 25
-            allow_pin_drift = False
 
         diffs, _ = harness.compare_screens(
             expected, screen, case, {"product": "different"}, Options()

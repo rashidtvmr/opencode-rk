@@ -24,6 +24,9 @@ include!("native_hover_rail_paint_tests.rs");
 #[path = "native_input_decoder.rs"]
 mod native_input_decoder;
 #[cfg(feature = "native")]
+#[path = "native_capture_semantics.rs"]
+mod native_capture_semantics;
+#[cfg(feature = "native")]
 #[path = "native_setup.rs"]
 mod native_setup;
 #[cfg(feature = "native")]
@@ -11991,6 +11994,12 @@ fn native_loop(
     let mut delta_stream = LiveDeltaStream::default();
     let mut utf8 = NativeUtf8Decoder::default();
     let mut input = native_input_decoder::TerminalInputDecoder::default();
+    // The semantic channel is deliberately process-local and opt-in.  Keep
+    // only the decoded event between turns; the fingerprint is sampled at the
+    // start of the next turn, after every early-returning dispatch arm has
+    // applied its mutation.  Disabled mode does not allocate an input record.
+    let mut semantic_observer = native_capture_semantics::SemanticObserver::from_environment();
+    let mut semantic_pending: Option<native_capture_semantics::SemanticInput> = None;
     let mut observed_size = (cols, rows);
     // TAB-21: last observed terminal focus report. Startup assumes focused
     // (`Some(true)`) like the upstream renderer's initial focus state.
@@ -12553,6 +12562,50 @@ fn native_loop(
     // cannot spin the loop on repeated panics.
     let mut crash_paint_catches = 0usize;
     loop {
+        // Sample the post-dispatch state for the previous decoded event.  This
+        // sits before rendering and before the next input dispatch, so dialog
+        // edits, form selection and focus transitions are observed from the
+        // same live view that the painter uses.  Keeping this at the loop
+        // boundary also covers all of the many modal/page `continue` arms.
+        if let Some(semantic_input) = semantic_pending.take() {
+            let semantic_page_open = !matches!(view.page(), crate::native_view_pages::Page::Chat);
+            let semantic_intercepted = view.dialogs.intercepts_input()
+                || help_open
+                || dialog != native_setup::Dialog::None
+                || semantic_page_open;
+            if view.dialogs.intercepts_input() != prompt_focus_intercepted {
+                if view.dialogs.intercepts_input() {
+                    prompt_focus.open_dialog("modal");
+                    prompt_focus_dialogs.insert("modal");
+                } else {
+                    prompt_focus.close_dialog("modal");
+                    prompt_focus_dialogs.remove("modal");
+                }
+                prompt_focus_intercepted = view.dialogs.intercepts_input();
+            }
+            if dialog != native_setup::Dialog::None {
+                prompt_focus.open_dialog("setup");
+                prompt_focus_dialogs.insert("setup");
+            } else if prompt_focus_dialogs.contains("setup") {
+                prompt_focus.close_dialog("setup");
+                prompt_focus_dialogs.remove("setup");
+            }
+            prompt_focus.remount();
+            prompt_focus.sync(true, semantic_intercepted);
+            semantic_observer.observe(
+                semantic_input,
+                native_capture_semantics::fingerprint(
+                    &view,
+                    &draft,
+                    draft_cursor,
+                    &prompt_focus,
+                    semantic_page_open,
+                    help_open,
+                    dialog != native_setup::Dialog::None,
+                ),
+            );
+            semantic_observer.flush_to_journal();
+        }
         // MSG-002 review fix: the active session id keys live group
         // disclosure, and `live` is reassigned inside this loop on a session
         // switch (child-route commit). Refresh it every frame from the current
@@ -15333,6 +15386,9 @@ fn native_loop(
             input.push(byte[0], Instant::now());
         }
         let Some(mut event) = input.pop() else { continue };
+        if semantic_observer.enabled() {
+            semantic_pending = Some(native_capture_semantics::SemanticInput::from_event(&event));
+        }
         // DIALOG-03: the modal layer snapshots the currently focused shell
         // target on first open.  Keep that snapshot meaningful while the
         // shell is visible, and consume the one-shot refocus timer after a
@@ -21516,6 +21572,31 @@ fn native_loop(
                 utf8.reset();
             }
         }
+    }
+    // A terminal-exit event can end the loop before the next iteration reaches
+    // the post-dispatch sampling boundary.  Preserve that final observation
+    // without changing the ordinary exit path.
+    if let Some(semantic_input) = semantic_pending.take() {
+        let semantic_page_open = !matches!(view.page(), crate::native_view_pages::Page::Chat);
+        let semantic_intercepted = view.dialogs.intercepts_input()
+            || help_open
+            || dialog != native_setup::Dialog::None
+            || semantic_page_open;
+        prompt_focus.remount();
+        prompt_focus.sync(true, semantic_intercepted);
+        semantic_observer.observe(
+            semantic_input,
+            native_capture_semantics::fingerprint(
+                &view,
+                &draft,
+                draft_cursor,
+                &prompt_focus,
+                semantic_page_open,
+                help_open,
+                dialog != native_setup::Dialog::None,
+            ),
+        );
+        semantic_observer.flush_to_journal();
     }
     if let Some(load) = completion_load { load.abort(); }
     let _ = renderer.disable_kitty_keyboard();

@@ -2825,6 +2825,20 @@ impl DialogView {
             .map(crate::native_palette::select::PromptState::value)
     }
 
+    /// The live prompt editor currently appends at its end.  Expose that
+    /// editor-owned position as a bounded observation fact without exposing
+    /// the value itself to the semantic capture channel.
+    #[must_use]
+    pub fn prompt_cursor(&self) -> Option<usize> {
+        self.prompt_value().map(str::len)
+    }
+
+    /// Scalar counterpart to [`Self::prompt_cursor`].
+    #[must_use]
+    pub fn prompt_cursor_chars(&self) -> Option<usize> {
+        self.prompt_value().map(|value| value.chars().count())
+    }
+
     /// DIALOG-10: append one character to the live prompt. Returns whether the
     /// prompt accepted it (busy/blurred/control input is refused).
     pub fn prompt_push(&mut self, ch: char) -> bool {
@@ -5303,6 +5317,14 @@ pub mod form_overlay {
             self.editing
         }
 
+        /// Whether the live form owns an editor-like focus surface. Textual
+        /// fields are focused as editors even before their first character;
+        /// custom option rows become editors only after they are opened.
+        #[must_use]
+        pub fn editor_focused(&self) -> bool {
+            self.editing || self.textual()
+        }
+
         #[must_use]
         pub fn error(&self) -> &str {
             &self.error
@@ -6136,6 +6158,46 @@ pub mod form_overlay {
             self.input()
         }
 
+        /// Return bounded, redacted editor facts for semantic observers.
+        ///
+        /// The renderer needs [`Self::editor_text`] as an owned display value,
+        /// but an opt-in observation must not clone or scan an unbounded form
+        /// answer merely to report lengths and a cursor. The first two values
+        /// are lengths only; no text leaves the form model.
+        #[must_use]
+        pub fn editor_facts(&self, max_bytes: usize) -> (usize, usize, usize, usize) {
+            let input = self.input_text();
+            let (editor_bytes, cursor_bytes, cursor_chars) = if self.textual() && input.is_empty() {
+                match self
+                    .answer_field()
+                    .and_then(|field| self.answers.get(&field.key))
+                {
+                    Some(FormValue::Text(text)) => bounded_editor_facts(text, self.cursor, max_bytes),
+                    Some(FormValue::Number(number)) => {
+                        let display = num(*number);
+                        bounded_editor_facts(&display, self.cursor, max_bytes)
+                    }
+                    _ => bounded_editor_facts("", self.cursor, max_bytes),
+                }
+            } else {
+                bounded_editor_facts(input, self.cursor, max_bytes)
+            };
+            (
+                input.len().min(max_bytes),
+                editor_bytes,
+                cursor_bytes,
+                cursor_chars,
+            )
+        }
+
+        /// Borrow the transient editor value without cloning it. The public
+        /// `input()` method predates semantic capture and intentionally
+        /// returns an owned value for callers that need to retain it.
+        fn input_text(&self) -> &str {
+            let key = self.answer_field().map(|field| field.key.as_str()).unwrap_or("");
+            self.custom.get(key).map(String::as_str).unwrap_or("")
+        }
+
         /// Leave the overlay. Upstream stashes a draft whenever the form is
         /// still listed after unmount (terminal/stale/revalidation failure)
         /// and restores composer focus (`form.tsx:211-228`).
@@ -6425,6 +6487,39 @@ pub mod form_overlay {
             rows.push(clip(&footer.join(" ")));
             rows
         }
+    }
+
+    /// Bounded measurement of an editor string. `cursor` is the model's
+    /// Unicode-scalar position; the returned byte offset is always a UTF-8
+    /// boundary and is clamped to `max_bytes`.
+    fn bounded_editor_facts(text: &str, cursor: usize, max_bytes: usize) -> (usize, usize, usize) {
+        // A byte length is a count rather than an offset. Keep the exact
+        // bounded count even when the cap falls between UTF-8 scalars; only
+        // cursor offsets must remain on a valid boundary.
+        let length_bytes = text.len().min(max_bytes);
+        let mut bytes = 0usize;
+        let mut chars = 0usize;
+        let mut cursor_bytes = 0usize;
+        let mut cursor_chars = 0usize;
+        let mut cursor_recorded = cursor == 0;
+        for character in text.chars() {
+            let width = character.len_utf8();
+            if bytes.saturating_add(width) > max_bytes {
+                break;
+            }
+            bytes += width;
+            chars += 1;
+            if !cursor_recorded && chars >= cursor {
+                cursor_bytes = bytes;
+                cursor_chars = chars;
+                cursor_recorded = true;
+            }
+        }
+        if !cursor_recorded {
+            cursor_bytes = bytes;
+            cursor_chars = chars;
+        }
+        (length_bytes, cursor_bytes, cursor_chars)
     }
 
     /// Keys routed into [`FormPrompt::handle_key`].
