@@ -597,6 +597,11 @@ def run(binary, library, manifest, artifacts):
         if child is not None and child.poll() is None:
             try:
                 send_fragments(master, b"\x03", delay=0)
+                # Upstream `app.exit` requires an empty prompt
+                # (`packages/tui/src/app.tsx:1327-1332`): a draft left by this
+                # journey clears on the first Ctrl-C and only the second exits.
+                if child.poll() is None:
+                    send_fragments(master, b"\x03", delay=0)
                 reap_deadline = time.monotonic() + 10
                 capture_until_child_exit(child, master, captures, screen, reap_deadline)
                 child.wait(timeout=max(0, reap_deadline - time.monotonic()))

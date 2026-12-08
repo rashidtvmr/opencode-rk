@@ -182,6 +182,17 @@ class NativeInteractivePTY(unittest.TestCase):
             update = bytes(captured)[len(before) :]
             self.assertTrue(update, "one byte without newline must drive a frame/event")
             self.assertIn(b"x", update, "the frame update must represent the submitted character")
+            # Upstream `app.exit` is enabled only while the prompt text is
+            # empty (`packages/tui/src/app.tsx:1327-1332`), and `prompt.clear`
+            # is enabled only while it is non-empty
+            # (`component/prompt/index.tsx:958-963`). The draft holds `x`
+            # above, so the first Ctrl-C clears it and the second exits.
+            os.write(self.master, b"\x03")
+            read_until(self.master, time.monotonic() + DEADLINE, captured)
+            self.assertIsNone(
+                self.child.poll(),
+                "a non-empty draft must clear on the first Ctrl-C, not exit",
+            )
             os.write(self.master, b"\x03")
             self.child.wait(timeout=DEADLINE)
             self.assertEqual(self.child.returncode, 0, "Ctrl-C must terminate the owned interactive session")
