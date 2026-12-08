@@ -84,6 +84,10 @@ def _read_bounded(fd: int, size: int, limit: int = 1024 * 1024) -> bytes:
 
 ZERO = "0" * 40
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
+# Authorized ceiling for `recovery/feature-NN` lanes (`maxFixedRecoveryLanes` was
+# raised 30 -> 60 by an approved workspace-capacity amendment). Workspace
+# capacity may extend toward this number but never past it.
+MAX_FEATURE_REFS = 60
 ACTIVE_STATES = {"CLAIMED", "CANDIDATE", "PREVERIFIED", "INTEGRATION_READY", "INTEGRATING"}
 REQUIRED_APPROVALS = 2
 REQUIRED_ROLES = ("security", "test")
@@ -94,6 +98,12 @@ OBSERVER_PATHS = {
     "tests/e2e/native_escape_input.py",
     "tests/e2e/native_resize.py",
     "tests/e2e/native_bracketed_paste.py",
+    # Admitted so the approved Ctrl-C supersession (`app.tsx:1327-1332`: a
+    # non-empty draft clears on the first Ctrl-C and exits on the second)
+    # can correct this fixture through the same reviewed path. Without it
+    # the gate is unclosable: the fixture asserts the superseded
+    # single-Ctrl-C exit and no sanctioned mechanism may amend it.
+    "tests/e2e/native_interactive_pty.py",
 }
 ALLOWED_PATHS = [
     "config/recovery-mode.json",
@@ -1028,8 +1038,16 @@ def validate_bootstrap_repair_delta(old: dict, new: dict) -> list[str]:
         # laneSyncController pin must be preserved if present
         if "laneSyncController" in old_tp and old_tp.get("laneSyncController") != new_tp.get("laneSyncController"):
             errors.append("transitionPolicy.laneSyncController changed")
+    # Workspace capacity is owned by `workspace-capacity`, not this vehicle.
+    # Bootstrap repair fixes topology/guard integrity, so capacity lists must
+    # be byte-identical here. (The previous check hardcoded feature-01..30 and
+    # therefore rejected every config revision after the authorized 30->60
+    # widening, including a no-op delta.)
+    for k in ("featureWorkspacePolicy", "fixedMutableBranches"):
+        if old_n.get(k) != new_n.get(k):
+            errors.append(f"{k} changed; use a workspace-capacity capability")
     # allowed additions/changes for topology bootstrap repair
-    allowed_mutable = {"fixedMutableBranches", "maxFixedRecoveryLanes", "featureWorkspacePolicy",
+    allowed_mutable = {"maxFixedRecoveryLanes",
                        "subagentPolicy", "approvedManagedWorkspaceRoots", "transitionPolicy",
                        "executionLanes", "approvedRecoveryWorktrees", "approvedNonExecutionBranches",
                        "lanePathIntent"}
@@ -1038,21 +1056,10 @@ def validate_bootstrap_repair_delta(old: dict, new: dict) -> list[str]:
             continue
         if old_n.get(k) != new_n.get(k):
             errors.append(f"unexpected change: {k}")
-    # feature refs must be exact enumerated recovery/feature-01..30 only
-    fwp = new_n.get("featureWorkspacePolicy") or {}
-    refs = fwp.get("refs") or []
-    expected = [f"refs/heads/recovery/feature-{i:02d}" for i in range(1, 31)]
-    if refs != expected:
-        errors.append("featureWorkspacePolicy.refs must be exact refs/heads/recovery/feature-01..30")
-    if fwp.get("root") != "/Users/mymac/Projects/opencode-rk-recovery-lanes/workspaces":
-        errors.append("featureWorkspacePolicy.root mismatch")
     fixed = new_n.get("fixedMutableBranches") or []
     required_base = ["main-v2", "recovery/core", "recovery/runtime", "recovery/ui", "recovery/platform"]
     if fixed[:5] != required_base:
         errors.append("base fixed mutable branches changed")
-    for r in [f"recovery/feature-{i:02d}" for i in range(1, 31)]:
-        if r not in fixed:
-            errors.append(f"missing feature branch {r}")
     # must not remove existing execution lanes or canonical/bootstrap identity
     for r in required_base:
         if r not in fixed:
@@ -1297,21 +1304,39 @@ def cancel_driver_policy_reconciliation(root: pathlib.Path, capability_id: str, 
         return capability_id
 
 def validate_workspace_capacity_delta(old: dict, new: dict) -> list[str]:
-    """Allow only appending feature refs 31..60 to the two closed lists."""
+    """Allow only appending feature refs to the two closed lists.
+
+    Written generically (baseline 01..N -> proposed 01..M, M >= N) because the
+    previous hardcoded 30->60 pair rejected a no-op delta once the widening had
+    already landed, which made the vehicle unusable for any later revision.
+    """
     import copy as _copy
-    old_refs = [f"refs/heads/recovery/feature-{i:02d}" for i in range(1, 31)]
-    new_refs = [f"refs/heads/recovery/feature-{i:02d}" for i in range(1, 61)]
     errors = []
-    old_fwp = old.get("featureWorkspacePolicy") or {}
-    new_fwp = new.get("featureWorkspacePolicy") or {}
-    if old_fwp.get("refs") != old_refs:
-        errors.append("baseline feature refs are not exactly 01..30")
-    if new_fwp.get("refs") != new_refs:
-        errors.append("proposed feature refs are not exactly 01..60")
+
+    def _contiguous(refs: object, label: str) -> int:
+        if not isinstance(refs, list) or not refs:
+            errors.append(f"{label} feature refs are not a non-empty list")
+            return 0
+        for i, ref in enumerate(refs, 1):
+            if str(ref) != f"refs/heads/recovery/feature-{i:02d}":
+                errors.append(f"{label} feature refs are not contiguous from 01")
+                return 0
+        return len(refs)
+
+    old_refs = (old.get("featureWorkspacePolicy") or {}).get("refs") or []
+    new_refs = (new.get("featureWorkspacePolicy") or {}).get("refs") or []
+    n_old = _contiguous(old_refs, "baseline")
+    n_new = _contiguous(new_refs, "proposed")
+    if n_old and n_new and n_new < n_old:
+        errors.append("proposed feature refs shrink the baseline")
+    # Capacity is a closed, authorized ceiling, not an open-ended append: the
+    # vehicle may extend toward it but never past it.
+    if n_new > MAX_FEATURE_REFS:
+        errors.append(f"proposed feature refs exceed the authorized ceiling of {MAX_FEATURE_REFS}")
     old_fixed = list(old.get("fixedMutableBranches") or [])
     new_fixed = list(new.get("fixedMutableBranches") or [])
-    if new_fixed != old_fixed + new_refs[30:]:
-        errors.append("fixedMutableBranches must append only feature-31..60")
+    if n_old and n_new and new_fixed != old_fixed + new_refs[n_old:]:
+        errors.append(f"fixedMutableBranches must append only feature-{n_old + 1:02d}..{n_new:02d}")
     old_n = _copy.deepcopy(old)
     new_n = _copy.deepcopy(new)
     old_n["fixedMutableBranches"] = old_fixed

@@ -89,7 +89,12 @@ def transition_window_allows(rows: list[tuple[str, str, str]]) -> bool:
     bootstrap_repair = {"config/recovery-mode.json", "tools/recovery_ref_hook.py", "tools/recovery_transition.py",
                         "tools/recovery_state.py", "tools/recovery_guard.py"}
     lane_controller = {"tools/recovery_state.py"}
-    observer = {"tests/e2e/native_provider_setup.py", "tests/e2e/native_stream_tool.py", "tests/e2e/native_utf8_input.py", "tests/e2e/native_escape_input.py", "tests/e2e/native_resize.py", "tests/e2e/native_bracketed_paste.py"}
+    # Transcribed from `recovery_transition.OBSERVER_PATHS`; the hook keeps a
+    # second copy so an ARMED capability is re-validated independently of the
+    # tool that wrote it. Keep the two sets identical: a path missing here
+    # makes its capability unactivatable (fail-closed), which is how the
+    # approved Ctrl-C fixture correction was blocked.
+    observer = {"tests/e2e/native_provider_setup.py", "tests/e2e/native_stream_tool.py", "tests/e2e/native_utf8_input.py", "tests/e2e/native_escape_input.py", "tests/e2e/native_resize.py", "tests/e2e/native_bracketed_paste.py", "tests/e2e/native_interactive_pty.py"}
     workspace_capacity = {"config/recovery-mode.json", "tools/recovery_ref_hook.py", "tools/recovery_transition.py"}
     kind = cap.get("kind")
     expected = (bootstrap if kind == "bootstrap-controller" else
