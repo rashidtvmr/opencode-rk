@@ -1107,22 +1107,29 @@ async fn create_session(
     Extension(events): Extension<event_bus::EventBus>,
     Json(body): Json<CreateSessionBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiFailure> {
-    let directory = match body.directory.as_deref() {
-        Some(path) => Some(validate_directory(path, None).await?),
-        None => None,
+    let raw_directory = match body.directory.as_deref() {
+        Some(path) => path.to_owned(),
+        // Upstream `session.create` defaults an absent location to
+        // `process.cwd()` (`handlers/session.ts:110`). A session without a
+        // directory paints `SessionLocationMissing` over the composer and
+        // can never submit, so the daemon supplies the default here rather
+        // than making every client repeat it.
+        None => std::env::current_dir()
+            .map_err(ApiFailure::internal)?
+            .to_string_lossy()
+            .into_owned(),
     };
+    let directory = validate_directory(&raw_directory, None).await?;
     let session = state
         .sessions
-        .create_in_directory(body.title, directory.clone())
+        .create_in_directory(body.title, Some(directory.clone()))
         .await
         .map_err(ApiFailure::internal)?;
     // Publish only after the durable create succeeded; the bus allocates the
     // shared publication identity (all SSE subscribers observe the same id).
     let _ = events.publish(event_bus::ServerEvent::SessionCreated(session.id));
     let mut value = serde_json::to_value(session).map_err(ApiFailure::internal)?;
-    if let Some(directory) = directory {
-        value["directory"] = json!(directory);
-    }
+    value["directory"] = json!(directory);
     Ok((StatusCode::CREATED, Json(json!({"session":value}))))
 }
 async fn get_session(
