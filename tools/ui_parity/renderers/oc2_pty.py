@@ -52,8 +52,22 @@ def resolve_binary(raw: str) -> Path:
     return path
 
 
+def semantic_observations_enabled(request) -> bool:
+    """Return the explicit opt-in bit for the semantic journal channel.
+
+    Older request producers put adapter environment values under
+    ``request.environment`` while newer fixtures put the semantic switch on
+    the fixture itself. Accept both representations, but never infer opt-in
+    from the caller's process environment.
+    """
+    fixture = request.get("fixture") or {}
+    environment = request.get("environment") or {}
+    return fixture.get("semantic_observations") is True or environment.get("semantic_observations") is True
+
+
 def isolated_env(request, root: Path):
     env = dict(os.environ)
+    fixture_env = request.get("environment") or {}
     for key in (
         "OPENCODE_RK_HOME",
         "OPENCODE_CONFIG_DIR",
@@ -90,13 +104,23 @@ def isolated_env(request, root: Path):
             "TZ": "UTC",
         }
     )
-    fixture_env = request.get("environment") or {}
+    # The semantic channel is opt-in and must be requested by the fixture. Do
+    # not inherit it from the caller's shell: ordinary parity captures remain
+    # free of journal allocation and semantic records. This special variable
+    # is re-applied after fixture overrides below so an arbitrary ``env`` map
+    # cannot accidentally turn the channel on (or turn an opted-in capture
+    # off) without the explicit fixture switch.
+    semantic_observations = semantic_observations_enabled(request)
     inline = fixture_env.get("inline_cli_config")
     if inline:
         env["OPENCODE_CLI_CONFIG_CONTENT"] = inline
     for key, value in (fixture_env.get("env") or {}).items():
         if isinstance(key, str) and isinstance(value, str):
             env[key] = value
+    if semantic_observations:
+        env["OPENCODE_RK_UI_SEMANTICS"] = "1"
+    else:
+        env.pop("OPENCODE_RK_UI_SEMANTICS", None)
     native_lib = (
         repo_root()
         / "crates"
@@ -356,6 +380,7 @@ def capture(request, binary: Path, min_total: float, quiet: float, max_total: fl
                 # the comparator member is exercised by the static renderer.
                 "hit_targets": [],
                 "actions": actions,
+                "semantic_actions_source": "oc2_journal_opt_in" if semantic_observations_enabled(request) else "disabled_by_fixture",
                 "environment": {
                     "adapter": "oc2-pty",
                     "product": {
@@ -377,6 +402,11 @@ def capture(request, binary: Path, min_total: float, quiet: float, max_total: fl
                 },
             }
         )
+        # Keep the member genuinely optional. A disabled capture must not
+        # manufacture an empty/null semantic assertion in a golden or in the
+        # comparator; only an explicit opt-in gets the observer channel.
+        if semantic_observations_enabled(request):
+            snapshot["semantic_actions"] = read_semantic_actions(root, env)
         return snapshot
     finally:
         if proc is not None and proc.poll() is None:
@@ -400,6 +430,297 @@ def capture(request, binary: Path, min_total: float, quiet: float, max_total: fl
         shutil.rmtree(root, ignore_errors=True)
         fcntl.flock(lock_handle, fcntl.LOCK_UN)
         lock_handle.close()
+
+
+def read_semantic_actions(root: Path, env: dict) -> list[dict]:
+    """Read only the opt-in client journal and project semantic records.
+
+    The Rust observer emits bounded ``ui.semantic`` JSONL events.  The PTY
+    adapter returns their redacted fields as the optional parity channel while
+    keeping protocol replay actions separate.  Missing/partial journal bytes
+    are treated as an empty channel rather than guessed observations.
+    """
+    logs = root / "data" / "logs"
+    records = []
+    if not logs.is_dir():
+        return records
+    for path in sorted(logs.glob("client-*.jsonl")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("event") != "ui.semantic":
+                continue
+            fields = row.get("fields")
+            if isinstance(fields, dict):
+                redacted = redact_semantic_record(fields)
+                # The journal adapter is a best-effort read of the opt-in
+                # channel.  Do not manufacture a semantic record from a
+                # malformed row, and do not let an empty projection compare as
+                # an observed action.
+                if redacted:
+                    records.append(redacted)
+    return records
+
+
+def redact_semantic_record(record: dict) -> dict:
+    """Keep only the bounded, redacted semantic observation envelope.
+
+    The Rust observer is the source of truth, but this adapter is an explicit
+    protocol boundary.  Copying the known fact fields prevents a future debug
+    journal addition (or a malformed record) from turning an opt-in semantic
+    capture into an accidental raw-text channel.
+    """
+    # Keep the two nested envelopes out of this first projection.  If a
+    # malformed journal row supplied (for example) ``"input": "secret"``,
+    # copying the top-level allow-list before checking its type would turn the
+    # adapter into a raw-text passthrough.  Nested values are admitted below
+    # only after their fact type and bound are checked.
+    allowed = {
+        "seq",
+        "sequence",
+        "kind",
+        "key",
+        "action",
+        "classification",
+        "applied",
+        "text_bytes",
+        "text_redacted",
+        "focus_target",
+        "dropped",
+    }
+    result = {key: record[key] for key in allowed if key in record}
+    # Preserve the observer's nested redacted facts, but never accept an
+    # arbitrary nested object from the journal as a passthrough.
+    input_fields = {"kind", "key", "text_bytes", "text_redacted", "x", "y"}
+    fingerprint_fields = {
+        "focus_target",
+        "actual_focus_target",
+        "dialog_kind",
+        "dialog_prompt",
+        "dialog_prompt_bytes",
+        "dialog_prompt_cursor",
+        "dialog_prompt_cursor_chars",
+        "form",
+        "form_selected",
+        "form_tab",
+        "form_editing",
+        "form_cursor",
+        "form_cursor_chars",
+        "form_input_bytes",
+        "form_editor_bytes",
+        "form_error_bytes",
+        "form_selected_value_count",
+        "form_selected_value_bytes",
+        "composer_bytes",
+        "composer_cursor",
+    }
+    def bounded_int(value, maximum=32 * 1024):
+        if value is None:
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= maximum else None
+
+    def bounded_sequence(value, maximum=(1 << 64) - 1):
+        """Accept non-negative integer sequence facts, never booleans."""
+        return bounded_int(value, maximum)
+
+    def safe_key(value):
+        if not isinstance(value, str) or len(value) > 96:
+            return None
+        safe_names = {
+            "up", "down", "left", "right", "page-up", "page-down", "home", "end",
+            "alt-up", "alt-down", "alt-shift-up", "alt-shift-down", "tab-next",
+            "tab-previous", "agent-cycle", "tab-reopen", "shift-enter", "ctrl-j",
+            "alt-enter", "escape", "focus-gained", "focus-lost",
+        }
+        if value in safe_names:
+            return value
+        for prefix in ("byte:", "mouse:", "tab-slot:", "palette-reply:"):
+            if not value.startswith(prefix):
+                continue
+            suffix = value[len(prefix):]
+            if prefix == "mouse:":
+                parts = suffix.split(":")
+                if len(parts) == 2 and all(part.isdigit() for part in parts):
+                    return value
+            elif suffix and suffix.isdigit():
+                return value
+        return None
+
+    def safe_kind(value):
+        if not isinstance(value, str) or len(value) > 32:
+            return None
+        if value in {
+            "text", "control", "paste", "mouse", "key", "palette-reply",
+            "up", "down", "left", "right", "page-up", "page-down", "home", "end",
+            "alt-up", "alt-down", "alt-shift-up", "alt-shift-down", "tab-next",
+            "tab-previous", "agent-cycle", "tab-slot", "tab-reopen", "shift-enter",
+            "ctrl-j", "alt-enter", "escape", "focus-gained", "focus-lost",
+        }:
+            return value
+        return None
+
+    def safe_focus(value):
+        if not isinstance(value, str) or len(value) > 64:
+            return None
+        if value in {"composer", "none", "page", "pane.right", "overlay.help"}:
+            return value
+        if value in {
+            "dialog.setup", "dialog.form", "dialog.form.editor", "dialog.prompt.editor",
+            "dialog.permission", "dialog.question", "dialog.confirm", "dialog.error",
+            "dialog.select", "dialog.execute", "dialog.crash", "dialog.mcp",
+            "dialog.diffviewer", "dialog.sessions", "dialog.workspaces", "dialog.stash",
+            "dialog.integration",
+        }:
+            return value
+        return None
+
+    safe_actions = {
+        "focus.changed", "dialog.prompt.edit", "form.select", "form.edit",
+        "form.validation", "form.observe", "composer.edit", "input.unobserved",
+    }
+
+    if isinstance(record.get("input"), dict):
+        input_value = {}
+        for key in input_fields:
+            if key not in record["input"]:
+                continue
+            value = record["input"][key]
+            if key == "key":
+                value = None if value is None else safe_key(value)
+            elif key in {"text_bytes", "x", "y"}:
+                value = bounded_int(value, 65_535 if key in {"x", "y"} else 32 * 1024)
+            elif key in {"kind"}:
+                value = safe_kind(value)
+            elif key == "text_redacted":
+                value = value if isinstance(value, bool) else None
+            if value is not None or record["input"][key] is None:
+                input_value[key] = value
+        result["input"] = input_value
+    if isinstance(record.get("fingerprint"), dict):
+        fingerprint = {}
+        for key in fingerprint_fields:
+            if key not in record["fingerprint"]:
+                continue
+            value = record["fingerprint"][key]
+            if key in {"dialog_prompt", "form"}:
+                # Nested fact objects are normalized below.  Preserve an
+                # explicit null because it distinguishes an absent surface
+                # from a present surface with zero-length facts.
+                if value is None:
+                    fingerprint[key] = None
+                continue
+            if key in {"focus_target", "actual_focus_target"}:
+                value = safe_focus(value)
+            elif key in {
+                "dialog_prompt_bytes", "dialog_prompt_cursor", "dialog_prompt_cursor_chars",
+                "form_selected", "form_tab", "form_cursor", "form_cursor_chars",
+                "form_input_bytes", "form_editor_bytes", "form_error_bytes",
+                "form_selected_value_count", "form_selected_value_bytes",
+                "composer_bytes", "composer_cursor",
+            }:
+                value = bounded_int(value)
+            elif key in {"form_editing"}:
+                value = value if isinstance(value, bool) else None
+            elif key == "dialog_kind":
+                # Check the type before set membership.  A journal is a
+                # process boundary: hostile/malformed JSON such as a list or
+                # object must be discarded, not allowed to raise
+                # ``TypeError`` and abort an otherwise bounded capture.
+                value = value if value is None or (
+                    isinstance(value, str)
+                    and value in {
+                        "permission", "question", "confirm", "error", "select",
+                        "prompt", "execute", "crash", "mcp", "diffviewer",
+                        "sessions", "workspaces", "stash", "integration", "form",
+                    }
+                ) else None
+            if value is not None or record["fingerprint"][key] is None:
+                fingerprint[key] = value
+        for nested_name, nested_fields in (
+            ("dialog_prompt", {"bytes", "cursor", "cursor_chars"}),
+            (
+                "form",
+                {
+                    "selected",
+                    "tab",
+                    "editing",
+                    "cursor",
+                    "cursor_chars",
+                    "input_bytes",
+                    "editor_bytes",
+                    "error_bytes",
+                    "selected_value_count",
+                    "selected_value_bytes",
+                },
+            ),
+        ):
+            source = record["fingerprint"].get(nested_name)
+            if isinstance(source, dict):
+                nested = {}
+                for key in nested_fields:
+                    if key not in source:
+                        continue
+                    value = source[key]
+                    value = value if key == "editing" and isinstance(value, bool) else (None if key == "editing" else bounded_int(value))
+                    if value is not None or source[key] is None:
+                        nested[key] = value
+                fingerprint[nested_name] = nested
+        result["fingerprint"] = fingerprint
+    # A journal writer is trusted to emit these facts, but the adapter is the
+    # capture protocol boundary.  Do not let malformed values bypass the
+    # bounds merely because their field names were known.
+    for key in ("seq", "sequence", "dropped"):
+        if key in result:
+            value = bounded_sequence(result[key])
+            if value is None:
+                result.pop(key, None)
+            else:
+                result[key] = value
+    if "text_bytes" in result:
+        value = bounded_int(result["text_bytes"])
+        if value is None and result["text_bytes"] is not None:
+            result.pop("text_bytes", None)
+        else:
+            result["text_bytes"] = value
+    if "kind" in result:
+        kind = safe_kind(result["kind"])
+        if kind is None:
+            result.pop("kind", None)
+        else:
+            result["kind"] = kind
+    if "key" in result and result["key"] is not None:
+        key_value = safe_key(result["key"])
+        if key_value is None:
+            result.pop("key", None)
+        else:
+            result["key"] = key_value
+    for key in ("action", "classification"):
+        # Do not perform set membership on an untrusted JSON object/list:
+        # those values are unhashable in Python and must be treated as an
+        # invalid semantic label rather than escaping the redaction boundary.
+        if key in result and (
+            not isinstance(result[key], str) or result[key] not in safe_actions
+        ):
+            result.pop(key, None)
+    if "focus_target" in result:
+        focus = safe_focus(result["focus_target"])
+        if focus is None:
+            result.pop("focus_target", None)
+        else:
+            result["focus_target"] = focus
+    for key in ("applied", "text_redacted"):
+        if key in result and not isinstance(result[key], bool):
+            result.pop(key, None)
+    # A malformed journal row which contains no trusted fact is not an
+    # observation.  Returning an empty object keeps the boundary fail-closed;
+    # callers discard it rather than emitting a phantom semantic action.
+    return result
 
 
 def main() -> int:

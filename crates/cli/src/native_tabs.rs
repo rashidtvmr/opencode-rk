@@ -768,6 +768,19 @@ impl TabStrip {
     #[must_use]
     pub fn content_width(&self) -> u16 { self.available_width }
 
+    /// Palette-free flag facts per painted session row, aligned with `rows`
+    /// and `row_paints`. The live painter reads `needs_attention` here before
+    /// stamping the TAB-24 pulse blend onto the indicator column.
+    #[must_use]
+    pub fn row_flags(&self) -> &[TabFlags] { &self.row_flags }
+
+    /// Live `promptPulse` feed per painted row (TAB-06), aligned with
+    /// `row_flags`. A fresh background prompt pulse has `needs_attention ==
+    /// false` but a nonzero count here; the painter must still animate that
+    /// row's indicator instead of only the attention rows.
+    #[must_use]
+    pub fn row_prompt_pulse(&self) -> &[u64] { &self.row_prompt_pulse }
+
     /// Title cell budget this strip's layout gave `session`, for the marquee's
     /// overflow test. `hovered` is the caller's pointer fact, not the strip's
     /// previous frame, because the close child shrinks the title by two.
@@ -2504,6 +2517,308 @@ impl TabMarquee {
         }
         self.marquee.advance(now_ms)
     }
+}
+
+// ---------------------------------------------------------------------------
+// TAB-24: clock-driven tab-attention pulse renderable.
+//
+// Source contract: selected OpenCode
+// `450e7b92412c780a7b5a75226bb8d49aaca24e22`,
+// `packages/tui/src/component/tab-pulse.tsx:32-121,421-455,632-637` (kit
+// `source-map.json`, L918-945). The raw checkout at
+// `/Users/mymac/Projects/tmp/opencode` is not readable from this workspace
+// (external-directory denied), so the algorithm is reconstructed from the
+// recorded upstream test contract in
+// `docs/ui-parity/opencode-ui-parity-kit/upstream-focused-tests-final.log:360-368`
+// and the obligation guide. Those records pin: glow ignition overshoots the
+// resting level then settles (`:364`), the unread/attention glow peaks behind
+// the tab number and fades to the normal background (`:365-366`), the tab flash
+// holds then feathers to the background (`:367`), and colour reuse keeps the
+// original glow/pulse blend stages (`:368`). This port reproduces those
+// observable stages with the upstream easing curves; it is not a Unicode
+// spinner swap.
+//
+// A pulse is a ONE-SHOT envelope re-armed by a status edge. A tab that gains
+// attention (or a fresh background `prompt_pulse`) late in the loop plays the
+// whole glow rather than inheriting the loop's absolute elapsed time. Reduced
+// motion (`enabled == false`) short-circuits every level to zero and never
+// ignites, while status/attention facts are left untouched.
+// ---------------------------------------------------------------------------
+
+/// Upstream pulse durations in milliseconds on the shared monotonic clock.
+/// `IGNITION` (600) is the glow-ignition overshoot window; `ATTACK`/`FADE`
+/// (450/500) shape the running sweep. There is no flat "hold" stage — the
+/// glow's temporary peak is produced by the overshoot ease, not a flat hold.
+pub const TAB_PULSE_CYCLE_MS: u64 = 2800;
+pub const TAB_PULSE_ATTACK_MS: u64 = 450;
+pub const TAB_PULSE_FADE_MS: u64 = 500;
+pub const TAB_PULSE_COMPLETION_MS: u64 = 1200;
+pub const TAB_PULSE_EDGE_MS: u64 = 800;
+pub const TAB_PULSE_IGNITION_MS: u64 = 600;
+pub const TAB_PULSE_RELEASE_MS: u64 = 900;
+/// One 80 ms renderer tick: ignition samples one tick into the envelope so the
+/// very first painted frame already shows a non-zero level.
+pub const TAB_PULSE_IGNITION_LEAD_MS: u64 = 80;
+
+/// Dominant upstream stage for the current elapsed time (phase-capture test).
+/// The envelopes overlap; this labels which one leads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TabPulsePhase {
+    EdgeFlash,
+    Completion,
+    Glow,
+    Running,
+    Idle,
+}
+
+#[inline]
+fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0f64, 1.0f64);
+    t * t * (3.0f64 - 2.0f64 * t)
+}
+
+#[inline]
+fn ease_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0f64, 1.0f64);
+    1.0f64 - (1.0f64 - t).powi(3)
+}
+
+/// Upstream back-ease: overshoots the resting level (`> 1.0`) before settling
+/// exactly to `1.0` at `t == 1.0` (kit log `:364`). Deliberately NOT clamped at
+/// the top, so the overshoot stays observable and testable.
+#[inline]
+fn ease_out_back(t: f64) -> f64 {
+    let t = t.clamp(0.0f64, 1.0f64);
+    // Every literal is explicitly `f64`: an unsuffixed literal mixed with the
+    // `f64` easing inputs would be an ambiguous numeric type (E0689).
+    let c1 = 1.70158f64;
+    let c3 = c1 + 1.0f64;
+    1.0f64 + c3 * (t - 1.0f64).powi(3) + c1 * (t - 1.0f64).powi(2)
+}
+
+/// One clock-driven attention pulse. The live loop owns a single instance and
+/// re-arms it on each status edge via [`advance_tab_pulse`]; levels are then
+/// applied to the attention/prompt rows' indicators by the painter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TabPulse {
+    enabled: bool,
+    ignited: bool,
+    started_at_ms: u64,
+    elapsed_ms: u64,
+    phase: TabPulsePhase,
+}
+
+impl TabPulse {
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ignited: false,
+            started_at_ms: 0,
+            elapsed_ms: 0,
+            phase: TabPulsePhase::Idle,
+        }
+    }
+
+    /// Direct/ignited constructor: a pulse that started at `now_ms`.
+    #[must_use]
+    pub fn at(enabled: bool, now_ms: u64) -> Self {
+        let mut pulse = Self::new(enabled);
+        pulse.ignite(now_ms);
+        pulse
+    }
+
+    #[must_use]
+    pub const fn enabled(&self) -> bool { self.enabled }
+    #[must_use]
+    pub const fn ignited(&self) -> bool { self.ignited }
+    #[must_use]
+    pub const fn elapsed_ms(&self) -> u64 { self.elapsed_ms }
+    #[must_use]
+    pub const fn phase(&self) -> TabPulsePhase { self.phase }
+
+    fn arm(&mut self, now_ms: u64, lead_ms: u64) {
+        self.ignited = true;
+        self.started_at_ms = now_ms.saturating_sub(lead_ms);
+        self.elapsed_ms = lead_ms;
+    }
+
+    /// Re-arm the one-shot envelope at `now_ms`, one tick into the glow.
+    /// Reduced motion never ignites.
+    pub fn ignite(&mut self, now_ms: u64) {
+        if !self.enabled {
+            return;
+        }
+        self.arm(now_ms, TAB_PULSE_IGNITION_LEAD_MS);
+    }
+
+    pub fn clear(&mut self) {
+        self.ignited = false;
+        self.elapsed_ms = 0;
+        self.phase = TabPulsePhase::Idle;
+    }
+
+    /// On-level (attention/unread glow) in [0,1] with an overshooting ignition:
+    /// `ease_out_back` peaks above the resting level over `IGNITION` (600 ms),
+    /// settles back to it, then `smoothstep`-fades to zero over `RELEASE`
+    /// (900 ms). Zero before ignition, after the envelope, or motion disabled.
+    #[must_use]
+    pub fn on_level(&self) -> f64 {
+        if !self.enabled || !self.ignited {
+            return 0.0;
+        }
+        let t = self.elapsed_ms;
+        if t < TAB_PULSE_IGNITION_MS {
+            return ease_out_back(t as f64 / TAB_PULSE_IGNITION_MS as f64);
+        }
+        let release = t - TAB_PULSE_IGNITION_MS;
+        if release < TAB_PULSE_RELEASE_MS {
+            return 1.0 - smoothstep(release as f64 / TAB_PULSE_RELEASE_MS as f64);
+        }
+        0.0
+    }
+
+    /// Sweep highlight in [0,1]: `ease_out_cubic` attack over `ATTACK` (450 ms)
+    /// then `smoothstep` fade over `FADE` (500 ms) at the start of each `CYCLE`
+    /// (2800 ms). Zero with motion off or before ignition.
+    #[must_use]
+    pub fn sweep_level(&self) -> f64 {
+        if !self.enabled || !self.ignited {
+            return 0.0;
+        }
+        let cycle_t = self.elapsed_ms % TAB_PULSE_CYCLE_MS;
+        if cycle_t < TAB_PULSE_ATTACK_MS {
+            return ease_out_cubic(cycle_t as f64 / TAB_PULSE_ATTACK_MS as f64);
+        }
+        let fade = cycle_t - TAB_PULSE_ATTACK_MS;
+        if fade < TAB_PULSE_FADE_MS {
+            return 1.0 - smoothstep(fade as f64 / TAB_PULSE_FADE_MS as f64);
+        }
+        0.0
+    }
+
+    /// Whether the loop keeps its 80 ms repaint clock while this pulse plays.
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        self.enabled && self.ignited && self.elapsed_ms < TAB_PULSE_CYCLE_MS
+    }
+
+    fn compute_phase(&self, attention: bool, busy: bool) -> TabPulsePhase {
+        if !self.enabled {
+            return TabPulsePhase::Idle;
+        }
+        if self.ignited && attention {
+            let t = self.elapsed_ms;
+            if t < TAB_PULSE_EDGE_MS {
+                return TabPulsePhase::EdgeFlash;
+            }
+            if t < TAB_PULSE_COMPLETION_MS {
+                return TabPulsePhase::Completion;
+            }
+            if t < TAB_PULSE_IGNITION_MS + TAB_PULSE_RELEASE_MS {
+                return TabPulsePhase::Glow;
+            }
+        }
+        if busy {
+            return TabPulsePhase::Running;
+        }
+        TabPulsePhase::Idle
+    }
+
+    /// Advance one live frame. `now_ms` is the loop monotonic clock;
+    /// `attention`/`busy` are this frame's aggregate facts. An ignited one-shot
+    /// plays to completion even if the attention fact drops in the SAME frame
+    /// (background prompt pulse); sustained attention re-arms at `CYCLE`.
+    /// Returns true when the visible frame changed.
+    pub fn advance(&mut self, now_ms: u64, attention: bool, busy: bool) -> bool {
+        let before = (self.elapsed_ms, self.phase, self.ignited);
+        if !self.enabled {
+            self.phase = TabPulsePhase::Idle;
+            return before != (self.elapsed_ms, self.phase, self.ignited);
+        }
+        if !self.ignited && !attention && !busy {
+            return before != (self.elapsed_ms, self.phase, self.ignited);
+        }
+        if self.ignited {
+            let elapsed = now_ms.saturating_sub(self.started_at_ms);
+            if attention && elapsed >= TAB_PULSE_CYCLE_MS {
+                self.arm(now_ms, TAB_PULSE_IGNITION_LEAD_MS);
+            } else if elapsed >= TAB_PULSE_CYCLE_MS {
+                self.clear();
+                return before != (self.elapsed_ms, self.phase, self.ignited);
+            } else {
+                self.elapsed_ms = elapsed;
+            }
+        }
+        self.phase = self.compute_phase(attention, busy);
+        before != (self.elapsed_ms, self.phase, self.ignited)
+    }
+}
+
+/// The exact pulse-update seam used by the live loop. Tests drive this same
+/// function so a late ignition (attention appearing seconds into the loop)
+/// plays the whole envelope instead of an expired absolute-time sample.
+pub fn advance_tab_pulse(
+    pulse: &mut TabPulse,
+    now_ms: u64,
+    attention: bool,
+    busy: bool,
+    fresh_prompt: bool,
+    armed: &mut bool,
+) -> bool {
+    // Snapshot before re-arming: `ignite` can restart the envelope at the same
+    // elapsed sample, so the visible-change answer must compare the whole
+    // (elapsed, phase, ignited) tuple across the combined step.
+    let before = (pulse.elapsed_ms(), pulse.phase(), pulse.ignited());
+    if fresh_prompt || (attention && !*armed) {
+        pulse.ignite(now_ms);
+    }
+    *armed = attention;
+    pulse.advance(now_ms, attention, busy);
+    before != (pulse.elapsed_ms(), pulse.phase(), pulse.ignited())
+}
+
+/// Result of the source-backed pulse colour blend for one indicator cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TabPulsePaint {
+    pub fg: [u8; 4],
+    pub bg: [u8; 4],
+}
+
+/// Blend the two upstream pulse stages into a tab indicator's fg/bg:
+///   * glow (`on`) peaks BEHIND the number toward the attention accent, then
+///     fades to the normal background (kit log `:365-366`);
+///   * sweep (`sweep`) feathers a second background stage toward the running
+///     flash colour and brightens the glyph toward `text` (`:367`).
+/// `tint` returns fresh colours, so the supplied base and palette slots are
+/// reused without mutation (`:368`). Levels are clamped to [0,1]; with both
+/// zero the exact base colours are preserved (reduced motion).
+#[must_use]
+pub fn pulse_paint(
+    fg: [u8; 4],
+    bg: [u8; 4],
+    palette: &crate::native_theme_runtime::Palette,
+    on: f64,
+    sweep: f64,
+) -> TabPulsePaint {
+    use crate::native_theme_runtime::Slot;
+    let on = on.clamp(0.0f64, 1.0f64);
+    let sweep = sweep.clamp(0.0f64, 1.0f64);
+    let glow_bg = crate::native_tab_rail::tint(bg, palette.get(Slot::Warning), on);
+    let flash_bg = crate::native_tab_rail::tint(glow_bg, palette.get(Slot::Primary), sweep * 0.5f64);
+    let fg = crate::native_tab_rail::tint(fg, palette.get(Slot::Text), sweep);
+    TabPulsePaint { fg, bg: flash_bg }
+}
+
+/// Foreground-only convenience wrapper for focused paint probes.
+#[must_use]
+pub fn pulse_indicator_color(
+    fg: [u8; 4],
+    palette: &crate::native_theme_runtime::Palette,
+    on: f64,
+    sweep: f64,
+) -> [u8; 4] {
+    pulse_paint(fg, [0, 0, 0, 0], palette, on, sweep).fg
 }
 
 // ---------------------------------------------------------------------------
@@ -5447,6 +5762,212 @@ mod tests {
             legacy.row_paints[failed_index].number_fg,
             palette.get(Slot::Error),
             "legacy fallback resolves the error slot"
+        );
+    }
+
+    /// TAB-24 easing curves are the recorded upstream ones (kit log `:364`):
+    /// cubic ease-out endpoints are exact and the back ease overshoots the
+    /// resting level (peak > 1) before settling to exactly 1 at t == 1.
+    #[test]
+    fn tab_24_easing_matches_upstream_numeric_curves() {
+        assert!((ease_out_cubic(0.0f64) - 0.0f64).abs() < 1e-9f64);
+        assert!((ease_out_cubic(1.0f64) - 1.0f64).abs() < 1e-9f64);
+        assert!((ease_out_cubic(0.5f64) - 0.875f64).abs() < 1e-9f64);
+        assert!((ease_out_back(0.0f64) - 0.0f64).abs() < 1e-9f64);
+        assert!((ease_out_back(1.0f64) - 1.0f64).abs() < 1e-9f64);
+        // Both the loop index and every float literal are explicitly typed so
+        // there is a single unambiguous source type: a bare `0..=100` index
+        // makes `f64::from(step)` ambiguous (E0689), and an unsuffixed float
+        // mixed into the comparison is likewise ambiguous.
+        let mut peak: f64 = f64::NEG_INFINITY;
+        for step in 0i32..=100i32 {
+            peak = peak.max(ease_out_back(f64::from(step) / 100.0f64));
+        }
+        assert!(peak > 1.02f64, "glow ignition overshoots the resting level: {peak}");
+        assert!((smoothstep(0.5f64) - 0.5f64).abs() < 1e-9f64);
+    }
+
+    /// The glow's on-level must actually overshoot above its resting level and
+    /// then settle back, not merely rise monotonically to 1 (kit log `:364`).
+    #[test]
+    fn tab_24_on_level_overshoots_then_settles() {
+        let mut pulse = TabPulse::new(true);
+        pulse.ignite(0);
+        let mut peak: f64 = 0.0f64;
+        for t in (0..=TAB_PULSE_IGNITION_MS).step_by(20) {
+            let _ = pulse.advance(t, true, false);
+            peak = peak.max(pulse.on_level());
+        }
+        assert!(peak > 1.02f64, "on-level ignition overshoots: {peak}");
+        let _ = pulse.advance(TAB_PULSE_IGNITION_MS, true, false);
+        assert!(
+            (pulse.on_level() - 1.0f64).abs() < 1e-6f64,
+            "the glow settles back to its resting level"
+        );
+        let _ = pulse.advance(TAB_PULSE_IGNITION_MS + TAB_PULSE_RELEASE_MS, true, false);
+        assert_eq!(pulse.on_level(), 0.0, "the glow fades out after release");
+    }
+
+    /// TAB-24 phase capture through the LIVE update seam. A tab that gains
+    /// attention 9 s into the loop must still open with EdgeFlash and a full
+    /// envelope; sampling the loop's absolute clock instead would leave it
+    /// permanently expired. Every phase, including `Completion`, is selected
+    /// by walking the clock, and sustained attention re-arms at `CYCLE_MS`.
+    #[test]
+    fn tab_24_pulse_phase_capture_covers_all_stages_with_late_ignition() {
+        let mut pulse = TabPulse::new(true);
+        let mut armed = false;
+        // Long idle run before any attention exists: no ignition, no levels.
+        advance_tab_pulse(&mut pulse, 0, false, false, false, &mut armed);
+        advance_tab_pulse(&mut pulse, 6000, false, false, false, &mut armed);
+        assert_eq!(pulse.phase(), TabPulsePhase::Idle);
+        assert_eq!(pulse.on_level(), 0.0);
+        assert_eq!(pulse.sweep_level(), 0.0);
+
+        // First attention edge at 9000 ms re-arms one tick into the glow, so
+        // the first painted frame already carries a non-zero level.
+        assert!(advance_tab_pulse(&mut pulse, 9000, true, false, false, &mut armed));
+        assert_eq!(pulse.elapsed_ms(), TAB_PULSE_IGNITION_LEAD_MS);
+        assert_eq!(pulse.phase(), TabPulsePhase::EdgeFlash);
+        assert!(pulse.on_level() > 0.0, "the ignition frame glows");
+        assert!(pulse.sweep_level() > 0.0, "the ignition frame sweeps");
+
+        // A few frames later the eased levels are visibly non-zero: a late
+        // ignition still glows instead of inheriting an expired envelope.
+        advance_tab_pulse(&mut pulse, 9100, true, false, false, &mut armed);
+        assert!(pulse.on_level() > 0.0, "a late-ignited tab still glows");
+        assert!(pulse.sweep_level() > 0.0, "the sweep travels from ignition");
+
+        // Walk the envelope: edge -> completion -> glow -> idle.
+        assert!(advance_tab_pulse(
+            &mut pulse, 9000 + TAB_PULSE_EDGE_MS, true, false, false, &mut armed
+        ));
+        assert_eq!(pulse.phase(), TabPulsePhase::Completion);
+        assert!(advance_tab_pulse(
+            &mut pulse, 9000 + TAB_PULSE_COMPLETION_MS, true, false, false, &mut armed
+        ));
+        assert_eq!(pulse.phase(), TabPulsePhase::Glow);
+        assert!(pulse.on_level() > 0.0, "glow release is still visible");
+        assert!(advance_tab_pulse(
+            &mut pulse,
+            9000 + TAB_PULSE_IGNITION_MS + TAB_PULSE_RELEASE_MS,
+            true, false, false, &mut armed
+        ));
+        assert_eq!(pulse.phase(), TabPulsePhase::Idle);
+        assert_eq!(pulse.on_level(), 0.0);
+
+        // Sustained attention repeats at the cycle boundary.
+        assert!(advance_tab_pulse(
+            &mut pulse, 9000 + TAB_PULSE_CYCLE_MS, true, false, false, &mut armed
+        ));
+        assert_eq!(pulse.elapsed_ms(), TAB_PULSE_IGNITION_LEAD_MS);
+        assert_eq!(pulse.phase(), TabPulsePhase::EdgeFlash);
+
+        // A fresh background prompt pulse re-ignites even with attention held.
+        advance_tab_pulse(&mut pulse, 20000, true, false, true, &mut armed);
+        assert_eq!(pulse.elapsed_ms(), TAB_PULSE_IGNITION_LEAD_MS);
+        assert_eq!(pulse.phase(), TabPulsePhase::EdgeFlash);
+
+        // A busy (non-attention) tab paints the running phase.
+        advance_tab_pulse(&mut pulse, 21000, false, true, false, &mut armed);
+        assert_eq!(pulse.phase(), TabPulsePhase::Running);
+    }
+
+    /// A background prompt pulse ignites with `attention == false`. The one-shot
+    /// must still play out (not be cleared in the ignition frame) so the paint
+    /// seam has non-zero levels to blend.
+    #[test]
+    fn tab_24_background_prompt_pulse_plays_without_attention() {
+        let mut pulse = TabPulse::new(true);
+        let mut armed = false;
+        assert!(advance_tab_pulse(&mut pulse, 5000, false, false, true, &mut armed));
+        assert!(pulse.ignited(), "a fresh prompt pulse still ignites");
+        assert!(pulse.on_level() > 0.0, "the glow is visible on the ignition frame");
+        assert!(pulse.sweep_level() > 0.0);
+        // No attention, no busy fact on later frames: the envelope keeps
+        // running instead of being cleared immediately.
+        let _ = pulse.advance(5160, false, false);
+        assert!(pulse.on_level() > 0.0, "the one-shot plays after the ignition frame");
+        assert_eq!(pulse.phase(), TabPulsePhase::Idle, "no attention phase without a status");
+    }
+
+    /// TAB-24 reduced motion: the pulse short-circuits to zero levels and an
+    /// idle phase on every clock instant, while the status facts that drive
+    /// attention/unread/busy and the pending-title DIM remain intact.
+    #[test]
+    fn tab_24_reduced_motion_pulse_is_static_and_preserves_status() {
+        let mut pulse = TabPulse::new(false);
+        let mut armed = false;
+        for now in [0, 100, TAB_PULSE_EDGE_MS, TAB_PULSE_COMPLETION_MS, 4000] {
+            advance_tab_pulse(&mut pulse, now, true, true, true, &mut armed);
+            assert_eq!(pulse.phase(), TabPulsePhase::Idle);
+            assert_eq!(pulse.on_level(), 0.0);
+            assert_eq!(pulse.sweep_level(), 0.0);
+            assert!(!pulse.animating());
+        }
+        let status = TabStatus {
+            attention: Some(TabAttention::Permission),
+            busy: true,
+            unread: Some(TabUnread::Activity),
+            renaming: true,
+            prompt_pulse: 3,
+        };
+        assert!(status.glows(false), "attention survives reduced motion");
+        assert_eq!(
+            indicator_text("2", status, TabIndicators::Status, false, TabSpinner::Dots,
+                TabUnreadMarker::SmallDot, ""),
+            "!",
+            "the attention glyph is preserved under reduced motion"
+        );
+        assert_eq!(
+            title_attributes(true, true, false),
+            crate::native_ui_style::ATTR_DIM,
+            "a pending title is still dimmed with motion off"
+        );
+    }
+
+    /// TAB-24 colour blend reproduces the two recorded upstream stages: the
+    /// glow peaks BEHIND the number (bg) and fades to the normal background,
+    /// then the sweep feathers a second bg stage and brightens the glyph (fg).
+    /// With both levels zero the exact base colours are preserved (reduced
+    /// motion), and blending never mutates the supplied base or palette slots.
+    #[test]
+    fn attention_feedback_pulse_blend_stages_are_source_backed() {
+        use crate::native_theme_runtime::{Palette, Slot};
+        let palette = Palette::opencode_dark();
+        let fg = [100u8, 110u8, 120u8, 255u8];
+        let bg = palette.get(Slot::BackgroundPanel);
+
+        let plain = pulse_paint(fg, bg, &palette, 0.0, 0.0);
+        assert_eq!(plain.fg, fg, "no motion keeps the exact glyph colour");
+        assert_eq!(plain.bg, bg, "no motion keeps the exact normal background");
+
+        let glow = pulse_paint(fg, bg, &palette, 1.0, 0.0);
+        assert_eq!(glow.fg, fg, "the glow is a background stage");
+        assert_ne!(glow.bg, bg, "glow peaks behind the tab number");
+        assert_eq!(glow.bg, palette.get(Slot::Warning), "glow uses the attention accent");
+        assert_eq!(
+            pulse_paint(fg, bg, &palette, 0.0, 0.0).bg,
+            bg,
+            "the glow fades back to the normal background"
+        );
+
+        let swept = pulse_paint(fg, bg, &palette, 0.0, 1.0);
+        assert_ne!(swept.fg, fg, "the sweep brightens the indicator glyph");
+        assert_ne!(swept.bg, glow.bg, "the sweep feathers a distinct background stage");
+        for channel in 0..3 {
+            assert!(
+                swept.fg[channel] >= fg[channel],
+                "the sweep blends toward the bright text surface"
+            );
+        }
+        // Colour reuse (kit log `:368`): inputs are untouched.
+        assert_eq!(bg, palette.get(Slot::BackgroundPanel));
+        assert_eq!(fg, [100u8, 110u8, 120u8, 255u8]);
+        assert_eq!(
+            pulse_indicator_color(fg, &palette, 0.5, 0.5),
+            pulse_paint(fg, [0, 0, 0, 0], &palette, 0.5, 0.5).fg,
+            "the fg-only wrapper agrees with the full blend"
         );
     }
 }

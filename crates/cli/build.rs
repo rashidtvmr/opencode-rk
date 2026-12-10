@@ -70,11 +70,13 @@ fn stage_shared_library(libdir: &Path) {
     if !source.is_file() {
         return;
     }
-    // `OUT_DIR` is `<target>/<profile>/build/<pkg>-<hash>/out`.
+    // `OUT_DIR` is `<target>/<profile>/build/<pkg>/<hash>/out`. Cargo splits
+    // the package and the hash into two directories, so the profile is the
+    // fourth ancestor, not the third (that one is `build/`).
     let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         return;
     };
-    let Some(profile_dir) = out_dir.ancestors().nth(3).map(Path::to_path_buf) else {
+    let Some(profile_dir) = out_dir.ancestors().nth(4).map(Path::to_path_buf) else {
         return;
     };
     // A silent failure here is not recoverable by a later rebuild: cargo caches

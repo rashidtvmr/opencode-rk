@@ -9,6 +9,58 @@
   This is **not** captured-golden acceptance: no matched styled-cell/cursor
   captures were produced. Verdicts below are source-backed, not runtime-proven.
 
+## Task UI-PARITY-LAY13-RESIZE-PRODUCER-20261121 — live right-pane resize producer
+
+Base `5e12776e381c22c8f7644056cceb0a9979c4faff`; upstream pin
+`450e7b92412c780a7b5a75226bb8d49aaca24e22`. The LAY-13 model in
+`native_pane_resize.rs` (`PaneResize`, `frame_resize_handle`,
+`pane_resize_handle`) was already faithful and independently tested, but had
+**no live consumer**: `compose_shell`/`FrameDescriptor` were test-only, and the
+running render composed only the sidebar. This task wires that model into the
+two live seams for the one right pane oc2 actually has — the docked `/diff`
+panel (`RightPane::Panel`, LAY-11):
+
+- **Paint** (`native_view.rs::render_content`): while `diff_panel.open`, a
+  `ShellFrame` is composed from the real frame geometry (rail offset, tab strip,
+  committed pane width) and `frame_resize_handle(&frame, false,
+  HandleHighlight::Right)` places the handle. The 2-cell target is published as
+  `resize_handle_hit()` for the pointer loop; the 1-cell highlight is published
+  only while hovered/resizing (`paints_highlight`, `ui/pane-resize-handle.tsx:27-29`)
+  as a `Role::Action` region (raised background) with blank text, matching the
+  upstream handle box. `presentation()` now derives the dock width from the
+  committed width via `clamp_session_pane_width`, so the dock, the handle and
+  the hit band share one geometry source.
+- **Consume** (`tui_entry.rs` mouse loop): a live `PaneResize` owns the gesture
+  exactly like the adjacent vertical-rail resize. `on_mouse_down`
+  (`PaneMouseButton::Left`) starts a drag or consumes a double-click reset via
+  `double_click_armed`; `on_mouse_drag` clamps live; `on_mouse_drag_end` commits
+  once; hover drives `on_mouse_over`/`on_mouse_out`; other buttons cancel. The
+  committed width is installed into `NativeView` via `set_pane_resize`, so it
+  persists across frames and re-flows the dock/handle, and a display clamp on a
+  narrower frame does not overwrite the stored value.
+
+New tests: `lay13_clamp_and_fit_paints_two_cell_target_and_one_cell_highlight_live`
+and `lay13_drag_release_cancel_persists_committed_width_live` (`native_view.rs`).
+The existing frozen LAY-13 model tests are unchanged.
+
+**Remaining deviations (recorded, not hidden):**
+
+1. **On-disk persistence is not wired.** Upstream stores `layout.paneWidth`
+   (`session-frame.tsx:41`) so a committed width survives a process restart.
+   oc2 has no pane-width key in the CLI state/config: the `native_ui_preferences`
+   module is outside this task's write grant and exposes no pane-width writer.
+   The committed width is persisted in the live `PaneResize` state for the
+   session (survives frames/reflows) but not across a restart. Wiring that needs
+   a new `persist_pane_width`/load seam in the out-of-grant preferences module.
+2. **Only the `/diff` panel is a live right pane.** There is no live plugin
+   terminal pane (`terminal_selected` remains `false`, LAY-10's PTY/emulator
+   producer is still absent), so the handle is exercised for `RightPane::Panel`
+   only. `frame_resize_handle` already supports `RightPane::Terminal`; no extra
+   work is needed there when a terminal producer lands.
+
+No captured styled-cell/cursor goldens were produced; this remains source- and
+focused-test-backed, not rendered-capture acceptance.
+
 ## 2026-11-21 (re-verified 2026-11-22) — PAR-02 bridge inventory re-issued under the exact pin (PAR-24)
 
 Documentation-only task `UI-PARITY-PAR24-BRIDGE-INVENTORY-20261121` (base

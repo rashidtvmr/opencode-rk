@@ -24,6 +24,9 @@ include!("native_hover_rail_paint_tests.rs");
 #[path = "native_input_decoder.rs"]
 mod native_input_decoder;
 #[cfg(feature = "native")]
+#[path = "native_capture_semantics.rs"]
+mod native_capture_semantics;
+#[cfg(feature = "native")]
 #[path = "native_setup.rs"]
 mod native_setup;
 #[cfg(feature = "native")]
@@ -63,6 +66,12 @@ fn renderer_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(all(test, feature = "native"))]
 thread_local! {
     static COMPOSER_PAINT_FG: std::cell::RefCell<Option<Vec<(u32, u32, Rgba)>>> =
+        std::cell::RefCell::new(None);
+    /// TAB-24 frame probe: while armed, the tab indicator column records the
+    /// exact foreground AND background handed to the native renderer. This is
+    /// rendered-frame evidence for both source-backed blend stages, not just
+    /// paint-struct arithmetic.
+    static TAB_INDICATOR_PAINT: std::cell::RefCell<Option<Vec<(u32, u32, Rgba, Rgba)>>> =
         std::cell::RefCell::new(None);
 }
 
@@ -545,6 +554,29 @@ fn sync_focus_after_release(
     }
 }
 
+/// FFI-09 live drag-autoscroll direction from the last painted transcript
+/// viewport (audit [S1], `ScrollBox.ts:510-712`). A pointer held in the top
+/// edge band scrolls up (-1), the bottom edge band scrolls down (+1), the
+/// middle never autoscrolls (0). Geometry comes from the rendered scrollbar so
+/// the band matches the exact viewport the pointer is over; when the bar is
+/// hidden the content fits and there is nothing to autoscroll.
+#[cfg(feature = "native")]
+fn drag_autoscroll_direction(view: &crate::native_view::NativeView, y: u16) -> i32 {
+    const EDGE_ROWS: u16 = 3;
+    let Some(bar) = view.transcript_scrollbar() else {
+        return 0;
+    };
+    let top = bar.y;
+    let bottom = bar.y.saturating_add(bar.height);
+    if y >= top && y < top.saturating_add(EDGE_ROWS).min(bottom) {
+        -1
+    } else if y < bottom && y >= bottom.saturating_sub(EDGE_ROWS).max(top) {
+        1
+    } else {
+        0
+    }
+}
+
 /// LAY-11 / LAY-12 live-view tests against the pinned OpenCode
 /// `450e7b92412c780a7b5a75226bb8d49aaca24e22` right-pane precedence and focus
 /// guard model (`component/session-frame.tsx:86-120,287-318`). These drive a
@@ -864,6 +896,232 @@ mod cp28_live_keymap_tests {
         assert!(!keymap_action_enabled(&disabled, A::Complete));
         assert!(!keymap_action_enabled(&disabled, A::CycleAgent));
         assert!(!keymap_action_enabled(&disabled, A::Clear));
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod cp26_cp27_dock_producer_tests {
+    use super::{
+        apply_shell_projection, apply_terminal_projection, is_dock_list_key, is_terminal_list_key,
+        live_terminal_facts, native_input_decoder::InputEvent, shell_key_command,
+        shell_output_line, terminal_key_command,
+    };
+    use serde_json::json;
+
+    const SESSION: &str = "11111111-1111-1111-1111-111111111111";
+    const OTHER: &str = "22222222-2222-2222-2222-222222222222";
+
+    fn listing(rows: serde_json::Value, visible: Option<&str>) -> serde_json::Value {
+        let mut active = json!({"id": SESSION, "title": "active"});
+        active["terminals"] = rows;
+        if let Some(id) = visible {
+            active["visibleTerminalID"] = json!(id);
+        }
+        json!({"sessions": [active, {"id": OTHER, "title": "other"}]})
+    }
+
+    // CP-27: the producer reads only the active session's records, preserving
+    // foreground-process-over-title and the visible terminal identity.
+    #[test]
+    fn cp27_live_terminal_facts_projects_active_session_records() {
+        let value = listing(
+            json!([
+                {"id": "t1", "foregroundProcess": "vim", "title": "editor"},
+                {"id": "t2", "title": "build logs"}
+            ]),
+            Some("t2"),
+        );
+        let (entries, visible) =
+            live_terminal_facts(&value, SESSION).expect("terminal field was observed");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "t1");
+        assert_eq!(entries[0].label(), "vim", "foreground process beats title");
+        assert_eq!(entries[1].label(), "build logs", "title fallback");
+        assert_eq!(visible.as_deref(), Some("t2"));
+        // The other session's rows never leak into this session's dock.
+        assert!(live_terminal_facts(&value, OTHER).is_none());
+    }
+
+    // CP-27: presence of the field is the mount gate; an empty array still
+    // mounts the tab, while a missing field retracts it. Hostile control
+    // characters in an id are refused rather than painted.
+    #[test]
+    fn cp27_live_terminal_facts_gate_and_sanitization() {
+        let empty = listing(json!([]), None);
+        let (entries, visible) = live_terminal_facts(&empty, SESSION).expect("empty array is truthy");
+        assert!(entries.is_empty());
+        assert_eq!(visible, None);
+
+        let no_field = json!({"sessions": [{"id": SESSION, "title": "active"}]});
+        assert!(live_terminal_facts(&no_field, SESSION).is_none());
+
+        let hostile = listing(
+            json!([
+                {"id": "ok", "title": "safe"},
+                {"id": "bad\nid", "title": "unsafe"},
+                {"title": "no id"}
+            ]),
+            Some("bad\nid"),
+        );
+        let (entries, visible) = live_terminal_facts(&hostile, SESSION).expect("observed");
+        assert_eq!(entries.len(), 1, "only the safe record survives");
+        assert_eq!(entries[0].id, "ok");
+        assert_eq!(visible, None, "control chars cannot become a visible id");
+    }
+
+    // CP-27: JS `??` semantics for label fields. An empty `foregroundProcess`
+    // is a real value and must not fall through to `title`; only ids reject
+    // the empty string (there is no terminal with an empty identity to focus).
+    #[test]
+    fn cp27_live_terminal_facts_preserves_empty_foreground_process() {
+        let value = listing(
+            json!([{"id": "t1", "foregroundProcess": "", "title": "editor"}]),
+            Some("t1"),
+        );
+        let (entries, visible) = live_terminal_facts(&value, SESSION).expect("observed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label(), "", "empty string is a real ?? value");
+        assert_eq!(visible.as_deref(), Some("t1"));
+    }
+
+    // CP-27: drive the EXACT projection the live loop applies to a parsed
+    // listing body. This exercises mount/unmount and the feed of `set_entries`
+    // + `activate` through the production helper, not just the pure parser or
+    // direct view setters.
+    #[test]
+    fn cp27_apply_terminal_projection_drives_live_view_and_unmounts() {
+        use crate::native_dock::{DockKey, DockKeyOutcome, DockTabId};
+        use crate::native_view::NativeView;
+
+        let body = format!(
+            r#"{{"sessions":[{{"id":"{SESSION}","title":"active","terminals":[
+                {{"id":"t1","foregroundProcess":"vim","title":"editor"}},
+                {{"id":"t2","title":"build logs"}}
+            ],"visibleTerminalID":"t2"}}]}}"#
+        );
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        apply_terminal_projection(&mut view, &body, SESSION);
+
+        assert!(view.dock_registered_tabs().contains(&DockTabId::Terminals));
+        assert_eq!(view.visible_terminal_id(), Some("t2"));
+        assert_eq!(view.terminal_selected(), Some(1));
+
+        view.toggle_dock();
+        assert_eq!(view.dock_key(DockKey::Right, None), DockKeyOutcome::Switched(DockTabId::Shell));
+        assert_eq!(view.dock_key(DockKey::Right, None), DockKeyOutcome::Switched(DockTabId::Terminals));
+        let painted = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(painted.contains("vim"), "live projection paints the record: {painted}");
+        assert!(painted.contains("build logs"), "live projection paints fallback: {painted}");
+        assert!(painted.contains(crate::native_dock::NEW_TERMINAL_LABEL), "{painted}");
+
+        // A listing that stops advertising terminals retracts the guarded tab.
+        let no_field = format!(r#"{{"sessions":[{{"id":"{SESSION}","title":"active"}}]}}"#);
+        apply_terminal_projection(&mut view, &no_field, SESSION);
+        assert!(!view.dock_registered_tabs().contains(&DockTabId::Terminals));
+    }
+
+    // CP-26: drive the EXACT projection the live loop applies to a parsed
+    // listing body. The same running-only entries reach both the painted view
+    // and the action model, and the action model emits the output/kill effects
+    // that the live key dispatch consumes.
+    #[test]
+    fn cp26_apply_shell_projection_drives_running_only_action_model() {
+        use crate::native_dock::DockTabId;
+        use crate::native_shell::{SessionDock, ShellAction};
+        use crate::native_view::NativeView;
+
+        let value = json!({"shells": [
+            {"id": "s1", "command": "cargo test\nverbose", "status": "running"},
+            {"id": "s2", "command": "finished job", "status": "completed"}
+        ]});
+        let mut view = NativeView::new(120, 32);
+        let mut dock = SessionDock::new();
+        apply_shell_projection(&mut view, &mut dock, &value, &[]);
+
+        assert_eq!(view.live_shell_rows().len(), 2, "view keeps the full listing");
+        assert_eq!(dock.shells().entries().len(), 1, "only running shells are actionable");
+        assert_eq!(dock.shells().entries()[0].id, "s1");
+
+        dock.open(Some(DockTabId::Shell));
+        assert_eq!(dock.command("composer.shell.select"), ShellAction::Output("s1".into()));
+        assert_eq!(dock.command("composer.shell.kill"), ShellAction::Kill("s1".into()));
+    }
+
+    // CP-26: the live projection mirrors the action model's focused shell into
+    // the view, so the painted row and the select/kill effects agree about
+    // which running shell is selected. A focus move re-mirrors the same id and
+    // an unchanged re-poll must not undo it.
+    #[test]
+    fn cp26_dock_projection_keeps_painted_shell_selection_in_sync() {
+        use crate::native_dock::DockTabId;
+        use crate::native_shell::{SessionDock, ShellAction};
+        use crate::native_view::NativeView;
+
+        let value = json!({"shells": [
+            {"id": "s1", "command": "alpha", "status": "running"},
+            {"id": "s2", "command": "beta", "status": "running"},
+            {"id": "s3", "command": "done", "status": "completed"}
+        ]});
+        let mut view = NativeView::new(120, 32);
+        let mut dock = SessionDock::new();
+        apply_shell_projection(&mut view, &mut dock, &value, &[]);
+
+        // set_shells clamps the default focus to the first running shell.
+        assert_eq!(view.live_shell_selected(), Some("s1"));
+        assert_eq!(dock.shells().selected(), 0);
+
+        // Move the model focus, then mirror it exactly as the live key dispatch
+        // does; the view must report that same focused shell id.
+        dock.open(Some(DockTabId::Shell));
+        assert_eq!(dock.command("composer.shell.down"), ShellAction::Selected(1));
+        let focused = dock.shells().selected_entry().map(|entry| entry.id.clone());
+        view.set_live_shell_selected(focused.as_deref());
+        assert_eq!(view.live_shell_selected(), Some("s2"));
+
+        // An unchanged re-poll preserves the operator's focus.
+        apply_shell_projection(&mut view, &mut dock, &value, &[]);
+        assert_eq!(view.live_shell_selected(), Some("s2"));
+
+        // Retracting the focused shell clamps the model and clears the stale
+        // painted highlight to the surviving running shell.
+        let shrunk = json!({"shells": [
+            {"id": "s1", "command": "alpha", "status": "running"}
+        ]});
+        apply_shell_projection(&mut view, &mut dock, &shrunk, &[]);
+        assert_eq!(view.live_shell_selected(), Some("s1"));
+    }
+
+    // CP-26 / CP-27: the exact key -> composer.* command mapping used by the
+    // live dispatch. ctrl+a is a Subagents chord and never reaches either tab.
+    #[test]
+    fn dock_list_keys_map_to_composer_shell_and_terminal_commands() {
+        assert_eq!(shell_key_command(&InputEvent::ArrowUp), "composer.shell.up");
+        assert_eq!(shell_key_command(&InputEvent::ArrowDown), "composer.shell.down");
+        assert_eq!(shell_key_command(&InputEvent::Byte(13)), "composer.shell.select");
+        assert_eq!(shell_key_command(&InputEvent::Byte(4)), "composer.shell.kill");
+
+        assert_eq!(terminal_key_command(&InputEvent::ArrowUp), "composer.terminal.up");
+        assert_eq!(terminal_key_command(&InputEvent::ArrowDown), "composer.terminal.down");
+        assert_eq!(terminal_key_command(&InputEvent::Byte(10)), "composer.terminal.select");
+
+        assert!(is_dock_list_key(&InputEvent::ArrowUp));
+        assert!(is_dock_list_key(&InputEvent::Byte(4)));
+        assert!(!is_dock_list_key(&InputEvent::Byte(1)), "ctrl+a is Subagents-only");
+        assert!(is_terminal_list_key(&InputEvent::Byte(13)));
+        assert!(!is_terminal_list_key(&InputEvent::Byte(4)), "ctrl+d is shell kill");
+    }
+
+    // CP-26: a streaming/collapsed background shell reports `Some("")` output;
+    // the output action must not append a blank `shell id: ` transcript line.
+    #[test]
+    fn cp26_shell_output_line_skips_blank_output() {
+        assert_eq!(shell_output_line("s1", ""), None);
+        assert_eq!(shell_output_line("s1", "  \n\t"), None);
+        assert_eq!(
+            shell_output_line("s1", "hello").as_deref(),
+            Some("shell s1: hello")
+        );
     }
 }
 
@@ -1424,6 +1682,12 @@ struct LiveSnapshot {
     session_idle_at: Option<i64>,
     #[cfg(feature = "native")]
     session_viewed_at: Option<i64>,
+    /// STATE-003: a REAL retry deadline from the server's `message.retry`
+    /// wire fact (`target["retry"]`), projected by
+    /// [`crate::native_status::retry_from_wire`]. `None` when the server sends
+    /// no retry — no deadline is ever fabricated from an ordinary error.
+    #[cfg(feature = "native")]
+    session_retry: Option<crate::native_progress::RetryState>,
 }
 
 /// TAB-10 producer: derive VCS facts for a session's working directory by
@@ -2232,6 +2496,18 @@ fn snapshot_from_listing(
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
+    // STATE-003: project the server's REAL `message.retry` wire fact. No
+    // retry object on the wire => None, never a countdown derived from the
+    // ordinary error line. `at` (absolute Unix ms) is authoritative; a real
+    // `retryAfterMs` is added to the observation time by the producer.
+    #[cfg(feature = "native")]
+    let session_retry = {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0);
+        crate::native_status::retry_from_wire(target.get("retry"), now_ms)
+    };
     Ok(LiveSnapshot {
         origin: origin.to_owned(),
         session_id: id,
@@ -2271,6 +2547,8 @@ fn snapshot_from_listing(
         session_idle_at: crate::native_assistant_facts::created_at_ms(target, "/idle_at"),
         #[cfg(feature = "native")]
         session_viewed_at: crate::native_assistant_facts::created_at_ms(target, "/viewed_at"),
+        #[cfg(feature = "native")]
+        session_retry,
     })
 }
 
@@ -3052,6 +3330,10 @@ struct PaintCtx {
     /// `config.animations` resolved to the upstream default `true` when unset
     /// (`config/index.tsx:250`). Gates the reduced-motion title DIM (TAB-24).
     animations: bool,
+    /// TAB-24 live tab-attention pulse snapshot. Its `on_level`/`sweep_level`
+    /// are blended into the attention rows' indicator fg/bg; `None` or a
+    /// disabled pulse keeps the plain paint (reduced motion / legacy callers).
+    tab_pulse: Option<crate::native_tabs::TabPulse>,
     /// Caller's per-session title-pending fact (`data.session.title.pending`,
     /// `context/data.tsx:22-47`); `None` keeps the plain selected-BOLD paint.
     title_renaming: Option<Box<dyn Fn(&crate::native_navigation::SessionRef) -> bool>>,
@@ -3589,6 +3871,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -3660,6 +3943,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -3760,6 +4044,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -3839,6 +4124,7 @@ mod surface_paint_regressions {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: Some(tooltip.clone()),
@@ -4331,7 +4617,7 @@ mod surface_paint_regressions {
                 // LAY-10: the painter receives the tab shell only while tabs
                 // are visible, exactly as `native_loop` supplies it.
                 tabs: if tabs_visible { Some(strip) } else { None },
-                animations: true, title_renaming: None,
+                animations: true, tab_pulse: None, title_renaming: None,
                 vertical_rail: if tabs_visible { Some(rail) } else { None },
                 compact_tooltip: None, context_menu: None,
                 chrome: Vec::new(), toast: None,
@@ -4759,6 +5045,7 @@ mod dialog19_chrome_paint_tests {
                 logo: None,
                 tabs: None,
                 animations: true,
+                tab_pulse: None,
                 title_renaming: None,
                 vertical_rail: None,
                 compact_tooltip: None,
@@ -4995,6 +5282,7 @@ mod chat_surface_inset_tests {
                 logo: None,
                 tabs: None,
                 animations: true,
+                tab_pulse: None,
                 title_renaming: None,
                 vertical_rail: None,
                 compact_tooltip: None,
@@ -8057,6 +8345,27 @@ fn native_paint(
                     ctx.animations,
                 );
             }
+            // TAB-24: the pulse stamps both source-backed blend stages onto a
+            // pulsing session row while its envelope plays — the glow behind
+            // the number (bg) and the sweep on the glyph (fg). It is gated on
+            // the live LEVELS, not on `needs_attention`, so a fresh background
+            // prompt pulse is visible too. Reduced motion has zero levels and
+            // therefore keeps the exact plain paint.
+            let pulsing_row = matches!(row.kind, crate::native_tab_rail::RailRowKind::Session(_))
+                && (row.flags.needs_attention || row.unread);
+            if pulsing_row {
+                if let Some(pulse) = ctx.tab_pulse.as_ref() {
+                    let on = pulse.on_level();
+                    let sweep = pulse.sweep_level();
+                    if on > 0.0 || sweep > 0.0 {
+                        let blended = crate::native_tabs::pulse_paint(
+                            paint.title_fg, paint.background, &ctx.palette, on, sweep,
+                        );
+                        paint.title_fg = blended.fg;
+                        paint.background = blended.bg;
+                    }
+                }
+            }
             // Modal body cells were painted by the general row pass above.
             // Exclude their whole rectangle, not just the later border pass.
             paint_styled_rail_row(renderer, row, modal, paint, base_alpha)?;
@@ -8089,8 +8398,49 @@ fn native_paint(
             let number = crate::native_view_layout::slice_cells(row, 0, indicator);
             let title = crate::native_view_layout::slice_cells(row, indicator, width - indicator);
             if indicator > 0 {
+                let mut number_fg: [u8; 4] = paint.map_or(
+                    [accent.r, accent.g, accent.b, accent.a],
+                    |p| p.number_fg,
+                );
+                let mut number_bg: [u8; 4] = paint.map_or(
+                    [background.r, background.g, background.b, background.a],
+                    |p| p.background,
+                );
+                // TAB-24: stamp both source-backed pulse stages onto a pulsing
+                // row's indicator: the glow behind the number (bg) and the
+                // sweep on the glyph (fg). Eligibility includes a fresh
+                // background `promptPulse` (not just `needs_attention`), so a
+                // background prompt actually paints. Gating on the live LEVELS
+                // (not on a status bool) keeps reduced motion on the plain
+                // paint. `row_flags`/`row_prompt_pulse` are aligned with rows.
+                let pulsing = tabs.row_flags().get(index).is_some_and(|f| f.needs_attention)
+                    || tabs.row_prompt_pulse().get(index).copied().unwrap_or(0) > 0;
+                if pulsing {
+                    if let Some(pulse) = ctx.tab_pulse.as_ref() {
+                        let on = pulse.on_level();
+                        let sweep = pulse.sweep_level();
+                        if on > 0.0 || sweep > 0.0 {
+                            let blended = crate::native_tabs::pulse_paint(
+                                number_fg, number_bg, &ctx.palette, on, sweep,
+                            );
+                            number_fg = blended.fg;
+                            number_bg = blended.bg;
+                        }
+                    }
+                }
+                let number_rgba = dim_tab(number_fg, base_alpha);
+                let number_bg_rgba = dim_tab(number_bg, base_alpha);
+                #[cfg(all(test, feature = "native"))]
+                TAB_INDICATOR_PAINT.with(|slot| {
+                    if let Some(capture) = slot.borrow_mut().as_mut() {
+                        for (offset, _) in number.chars().enumerate() {
+                            capture.push((u32::from(rect.x) + offset as u32, u32::from(rect.y),
+                                number_rgba, number_bg_rgba));
+                        }
+                    }
+                });
                 paint_tab_segment(renderer, (rect.x, rect.y, indicator, rect.height), &number, modal,
-                    paint.map_or(fallback_fg, |p| dim_tab(p.number_fg, base_alpha)), row_bg, 0)?;
+                    number_rgba, number_bg_rgba, 0)?;
             }
             if width > indicator {
                 let title_rect = (rect.x.saturating_add(indicator), rect.y, width - indicator, rect.height);
@@ -9092,6 +9442,7 @@ mod cp09_composer_reveal_tests {
             logo: None,
             tabs: None,
             animations: true,
+            tab_pulse: None,
             title_renaming: None,
             vertical_rail: None,
             compact_tooltip: None,
@@ -9434,6 +9785,127 @@ mod cp09_composer_reveal_tests {
         let snapshot = renderer.snapshot_text().expect("native text snapshot");
         let painted = snapshot.lines().nth(metadata_row).expect("painted metadata row");
         assert_eq!(painted.chars().nth(usize::from(left)), Some('┃'));
+    }
+
+    /// TAB-24 rendered-frame evidence: both source-backed pulse stages reach
+    /// the exact fg AND bg handed to the native renderer for an indicator cell
+    /// (glow behind the number, sweep on the glyph), reduced motion renders the
+    /// plain colours, and a fresh background `promptPulse` (no attention) is
+    /// animated too. This walks the real `native_paint` loop, not just the
+    /// colour helper arithmetic.
+    #[test]
+    fn tab_24_rendered_indicator_animates_and_reduced_motion_stays_static() {
+        use crate::native_navigation::SessionRef;
+        use crate::native_tabs::{
+            TabAttention, TabFlags, TabIndicators, TabInput, TabOrientation, TabPulse, TabStrip,
+        };
+
+        let palette = Palette::opencode_dark();
+        let make_input = |needs_attention: bool, prompt_pulse: u64| TabInput {
+            session: SessionRef("a".into()),
+            title: "attention".to_owned(),
+            flags: TabFlags { needs_attention, ..TabFlags::default() },
+            attention: if needs_attention { Some(TabAttention::Permission) } else { None },
+            unread: false,
+            unread_error: false,
+            marquee_offset: 0,
+            indicators: TabIndicators::Status,
+            number: "1".to_owned(),
+            prompt_pulse,
+            spinner_frame: None,
+        };
+        let strip = TabStrip::render_with_hover(
+            &[make_input(true, 0)], TabOrientation::Horizontal, 40, 1, 0, None,
+        ).with_row_colors(&palette);
+        let bg_strip = TabStrip::render_with_hover(
+            &[make_input(false, 1)], TabOrientation::Horizontal, 40, 1, 0, None,
+        ).with_row_colors(&palette);
+        let plain_fg = strip.row_paints[0].number_fg;
+        let plain_bg = strip.row_paints[0].background;
+
+        let paint_indicator =
+            |pulse: Option<TabPulse>, strip: &TabStrip| -> Vec<(u32, u32, Rgba, Rgba)> {
+                let mut view = crate::native_view::NativeView::new(80, 24);
+                view.set_session_route(true);
+                let composer = view.composer_region("draft").unwrap_or((0, 20, 80, 3));
+                let mut ctx = ctx_for(&view, composer, None);
+                ctx.tabs = Some(strip.clone());
+                ctx.tab_pulse = pulse;
+                ctx.sidebar_backdrop_alpha = 0;
+                let _lock = super::renderer_test_lock();
+                let mut renderer = NativeRenderer::create_memory(80, 24).expect("memory renderer");
+                super::TAB_INDICATOR_PAINT.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+                let blank = vec![String::new(); 24];
+                native_paint(&mut renderer, &blank, ctx).expect("paint native frame");
+                super::TAB_INDICATOR_PAINT
+                    .with(|slot| slot.borrow_mut().take())
+                    .expect("probe armed")
+            };
+
+        let lit = |now: u64| {
+            let mut pulse = TabPulse::new(true);
+            pulse.ignite(0);
+            let _ = pulse.advance(now, true, false);
+            pulse
+        };
+
+        let idle = paint_indicator(Some(TabPulse::new(true)), &strip);
+        assert!(!idle.is_empty(), "the attention indicator cell is painted");
+        let (idle_fg, idle_bg) = (idle[0].2, idle[0].3);
+        assert_eq!(
+            [idle_fg.r, idle_fg.g, idle_fg.b, idle_fg.a], plain_fg,
+            "an un-ignited pulse keeps the plain attention fg"
+        );
+        assert_eq!(
+            [idle_bg.r, idle_bg.g, idle_bg.b, idle_bg.a], plain_bg,
+            "an un-ignited pulse keeps the plain normal background"
+        );
+
+        // 100 ms into the envelope both eased levels are non-zero.
+        let active = paint_indicator(Some(lit(100)), &strip);
+        assert!(!active.is_empty());
+        let (active_fg, active_bg) = (active[0].2, active[0].3);
+        assert_ne!(
+            (active_fg.r, active_fg.g, active_fg.b), (idle_fg.r, idle_fg.g, idle_fg.b),
+            "the sweep brightens the rendered indicator fg"
+        );
+        assert_ne!(
+            (active_bg.r, active_bg.g, active_bg.b), (idle_bg.r, idle_bg.g, idle_bg.b),
+            "the glow peaks behind the rendered number"
+        );
+
+        let mut reduced_pulse = TabPulse::new(false);
+        reduced_pulse.ignite(0);
+        let _ = reduced_pulse.advance(100, true, false);
+        let reduced = paint_indicator(Some(reduced_pulse), &strip);
+        assert!(!reduced.is_empty());
+        let (reduced_fg, reduced_bg) = (reduced[0].2, reduced[0].3);
+        assert_eq!(
+            (reduced_fg.r, reduced_fg.g, reduced_fg.b),
+            (idle_fg.r, idle_fg.g, idle_fg.b),
+            "reduced motion renders the plain attention fg"
+        );
+        assert_eq!(
+            (reduced_bg.r, reduced_bg.g, reduced_bg.b),
+            (idle_bg.r, idle_bg.g, idle_bg.b),
+            "reduced motion renders the plain normal background"
+        );
+
+        // Wiring-gap regression: a fresh background prompt pulse has NO
+        // attention, yet the animated pulse must still tint its indicator.
+        let bg_idle = paint_indicator(Some(TabPulse::new(true)), &bg_strip);
+        let bg_active = paint_indicator(Some(lit(100)), &bg_strip);
+        assert!(!bg_idle.is_empty() && !bg_active.is_empty());
+        assert_ne!(
+            (bg_active[0].2.r, bg_active[0].2.g, bg_active[0].2.b),
+            (bg_idle[0].2.r, bg_idle[0].2.g, bg_idle[0].2.b),
+            "a background prompt pulse animates the indicator fg without attention"
+        );
+        assert_ne!(
+            (bg_active[0].3.r, bg_active[0].3.g, bg_active[0].3.b),
+            (bg_idle[0].3.r, bg_idle[0].3.g, bg_idle[0].3.b),
+            "a background prompt pulse animates the indicator bg without attention"
+        );
     }
 }
 
@@ -11493,6 +11965,161 @@ fn subagent_key_command(event: &native_input_decoder::InputEvent) -> &'static st
     }
 }
 
+/// CP-26: map a composer-layer shell-tab key to its `composer.shell.*` command
+/// id (`shell-tab.tsx:70-109`). Kept next to the live dispatch so the command
+/// authority is shared with its regression test and cannot silently drift.
+#[cfg(feature = "native")]
+fn shell_key_command(event: &native_input_decoder::InputEvent) -> &'static str {
+    use native_input_decoder::InputEvent;
+    match event {
+        InputEvent::ArrowUp => "composer.shell.up",
+        InputEvent::ArrowDown => "composer.shell.down",
+        InputEvent::Byte(4) => "composer.shell.kill",
+        _ => "composer.shell.select",
+    }
+}
+
+/// CP-27: map a composer-layer terminals-tab key to its `composer.terminal.*`
+/// command id (`terminals-tab.tsx:51,57,30`).
+#[cfg(feature = "native")]
+fn terminal_key_command(event: &native_input_decoder::InputEvent) -> &'static str {
+    use native_input_decoder::InputEvent;
+    match event {
+        InputEvent::ArrowUp => crate::native_view::TERMINAL_UP_COMMAND,
+        InputEvent::ArrowDown => crate::native_view::TERMINAL_DOWN_COMMAND,
+        _ => crate::native_view::TERMINAL_SELECT_COMMAND,
+    }
+}
+
+/// CP-26: the transcript line produced by a `composer.shell.select` output
+/// action. `BackgroundShell::output_text` is `Some("")` for a streaming or
+/// collapsed background shell; that must not become a blank `shell id: `
+/// line. Upstream opens a shell-output dialog (`:29-32`); this port has no
+/// such surface, so non-empty output is surfaced on the transcript instead.
+#[cfg(feature = "native")]
+fn shell_output_line(id: &str, output: &str) -> Option<String> {
+    (!output.trim().is_empty()).then(|| format!("shell {id}: {output}"))
+}
+
+/// Whether a decoded key is one of the dock list keys shared by the shell and
+/// terminals tabs (up/down/enter/ctrl+d). `ctrl+a` belongs to the Subagents
+/// toggle and must never reach either list model.
+#[cfg(feature = "native")]
+fn is_dock_list_key(event: &native_input_decoder::InputEvent) -> bool {
+    use native_input_decoder::InputEvent;
+    matches!(
+        event,
+        InputEvent::ArrowUp
+            | InputEvent::ArrowDown
+            | InputEvent::Byte(13 | 10 | 4)
+    )
+}
+
+/// The terminals tab owns only up/down/enter (`terminals-tab.tsx:51,57,30`);
+/// ctrl+d is the shell kill chord and must not create a terminal.
+#[cfg(feature = "native")]
+fn is_terminal_list_key(event: &native_input_decoder::InputEvent) -> bool {
+    use native_input_decoder::InputEvent;
+    matches!(event, InputEvent::ArrowUp | InputEvent::ArrowDown | InputEvent::Byte(13 | 10))
+}
+
+/// CP-27 producer: project the ACTIVE session's terminal records out of an
+/// authenticated listing body. `None` means the field was not observed (the
+/// tab stays unmounted); `Some` with an empty vector still mounts the tab,
+/// matching upstream's truthy empty-array gate. Each row is copied from real
+/// fields only — `foregroundProcess` wins over `title`, and control characters
+/// are refused so a hostile listing cannot inject paint escapes.
+///
+/// NOTE: this native daemon's `SessionSummary` has no terminals field, so a
+/// real listing leaves the tab unmounted. The producer is wired so the feature
+/// becomes live the moment the daemon publishes terminal records; no rows are
+/// fabricated when the field is absent.
+#[cfg(feature = "native")]
+fn live_terminal_facts(
+    value: &serde_json::Value,
+    session_id: &str,
+) -> Option<(Vec<crate::native_dock::TerminalEntry>, Option<String>)> {
+    use crate::native_dock::TerminalEntry;
+    let target = value.get("sessions")?.as_array()?.iter().find(|row| {
+        row.get("id").and_then(serde_json::Value::as_str) == Some(session_id)
+    })?;
+    let rows = target.get("terminals")?.as_array()?;
+    // An id must be a real, selectable identity: an empty string is never a
+    // terminal the daemon can focus, and control bytes cannot be painted.
+    let safe_id = |field: &str, row: &serde_json::Value| -> Option<String> {
+        row.get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    // Labels follow JS `??` semantics exactly (`TerminalEntry::label`,
+    // `terminals-tab.tsx:105`): an empty string is a real value and must NOT
+    // fall through to `title`. Only paint-escaping control bytes are refused.
+    let safe_label = |field: &str, row: &serde_json::Value| -> Option<String> {
+        row.get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.chars().any(char::is_control))
+            .map(str::to_owned)
+    };
+    let entries = rows
+        .iter()
+        .filter_map(|row| {
+            let id = safe_id("id", row)?;
+            let foreground_process = safe_label("foregroundProcess", row);
+            let title = safe_label("title", row);
+            Some(TerminalEntry::new(id, foreground_process, title))
+        })
+        .collect();
+    let visible = target
+        .get("visibleTerminalID")
+        .or_else(|| target.get("visible_terminal_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty() && !id.chars().any(char::is_control))
+        .map(str::to_owned);
+    Some((entries, visible))
+}
+
+/// CP-27: the exact view update the live loop performs for one parsed listing
+/// body. Extracted so the production producer sequence (mount gate, then
+/// entries/activation) is driven by tests with a fixture daemon body rather
+/// than only by direct setter calls.
+#[cfg(feature = "native")]
+fn apply_terminal_projection(
+    view: &mut crate::native_view::NativeView,
+    body: &str,
+    session_id: &str,
+) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return; };
+    match live_terminal_facts(&value, session_id) {
+        Some((entries, visible)) => {
+            view.set_terminals_available(true);
+            view.set_terminals(entries, visible.as_deref());
+        }
+        None => view.set_terminals_available(false),
+    }
+}
+
+/// CP-26: the exact view/model update the live loop performs for one parsed
+/// listing body. The SAME running entries feed the painted view and the
+/// running-only action model, so `composer.shell.select`/`kill` can never
+/// disagree with the rendered dock about which shells exist.
+#[cfg(feature = "native")]
+fn apply_shell_projection(
+    view: &mut crate::native_view::NativeView,
+    shell_dock: &mut crate::native_shell::SessionDock,
+    value: &serde_json::Value,
+    live_shells: &[crate::native_shell::BackgroundShell],
+) {
+    let Ok(entries) = crate::native_shell::parse_live_shell_entries(value) else { return; };
+    shell_dock.set_shells(entries.clone());
+    view.set_live_shell_rows(entries, live_shells);
+    // CP-26: the SAME focus drives the painted row and the action model.
+    // `SessionDock::set_shells` clamps `ShellTab::selected`, so this is always
+    // a currently-running shell id (or None when none are running).
+    let selected = shell_dock.shells().selected_entry().map(|entry| entry.id.clone());
+    view.set_live_shell_selected(selected.as_deref());
+}
+
 /// CP-28: the live footer shortcut hints (`prompt/footer.tsx:99-120`). Both
 /// chords ARE dispatched live: `command.palette.show` on the hardcoded Ctrl-P
 /// byte (`16 =>` in the input loop) and `agent.cycle` on
@@ -11707,6 +12334,14 @@ fn native_loop(
     // route is durable before the user changes anything.
     let mut saved_tabs = crate::native_navigation::PersistedTabs::default();
     let mut selection = crate::native_text_selection::TextSelection::default();
+    // FFI-09 live: one shared scroll model routes every transcript wheel delta
+    // and drag-autoscroll step (fraction retention, capped acceleration,
+    // shift-axis swap, bounded time-based autoscroll). Clocks gate the per-
+    // gesture idle reset and the drag frame delta against the frame clock.
+    let mut scroll_model = crate::native_view_chat::LiveScrollController::new();
+    const WHEEL_IDLE_MS: u64 = 400;
+    let mut last_wheel_ms: u64 = 0;
+    let mut last_drag_ms: u64 = 0;
     // Setup is an action from Home, not a mandatory startup modal. In
     // particular, custom-provider discovery must never steal composer input.
     let mut dialog = native_setup::Dialog::None;
@@ -11891,9 +12526,17 @@ fn native_loop(
     let mut worker: Option<crate::native_view::OwnedWorker<native_turn::TurnWorker>> = None;
     let mut compact_worker: Option<NativeCompactWorker> = None;
     let mut shell_scan_at_ms = 0u64;
+    // CP-27: the terminal-list producer is driven from inside the event loop
+    // below, so a terminal created or re-focused mid-session is observed. It
+    // shares the shell scan cadence but owns its timer.
+    let mut terminal_scan_at_ms = 0u64;
     // TOOL-006 live consumer: the collected background shells held across
     // frames (accumulated output + drain state survive between scans).
     let mut live_shells = Vec::<crate::native_shell::BackgroundShell>::new();
+    // CP-26: the running-only shell list model that produces the live
+    // `composer.shell.*` actions. It is fed alongside the view's paint rows by
+    // the same listing scan in the loop.
+    let mut shell_dock = crate::native_shell::SessionDock::new();
     // CP-13: the live `session.interrupt` arm (`prompt/index.tsx:500-531`),
     // held across frames so the arming window and 0.22 s flash advance on the
     // monotonic clock rather than resetting each paint.
@@ -11991,6 +12634,12 @@ fn native_loop(
     let mut delta_stream = LiveDeltaStream::default();
     let mut utf8 = NativeUtf8Decoder::default();
     let mut input = native_input_decoder::TerminalInputDecoder::default();
+    // The semantic channel is deliberately process-local and opt-in.  Keep
+    // only the decoded event between turns; the fingerprint is sampled at the
+    // start of the next turn, after every early-returning dispatch arm has
+    // applied its mutation.  Disabled mode does not allocate an input record.
+    let mut semantic_observer = native_capture_semantics::SemanticObserver::from_environment();
+    let mut semantic_pending: Option<native_capture_semantics::SemanticInput> = None;
     let mut observed_size = (cols, rows);
     // TAB-21: last observed terminal focus report. Startup assumes focused
     // (`Some(true)`) like the upstream renderer's initial focus state.
@@ -12154,10 +12803,13 @@ fn native_loop(
     // 40 ms scanner accrues delta only across consecutive frames.
     let mut footer_frame_id: u64 = 0;
     let mut footer_last_ms: u64 = 0;
-    // STATE-003: the live retry deadline (`message.retry`). The Rust server
-    // emits no retry event, so this stays `None` unless a REAL retry state
-    // arrives; no countdown is ever fabricated from an ordinary error.
+    // STATE-003: the live retry deadline (`message.retry`). This stays `None`
+    // unless a REAL retry state arrives from the server session fact; no
+    // countdown is ever fabricated from an ordinary error.
     let mut footer_retry: Option<crate::native_progress::RetryState> = None;
+    // STATE-003: the live turn-token diagnostic steps feeding
+    // `ShellFooter::set_tokens` only when `debug.turn_tokens` is enabled.
+    let mut footer_token_steps: Vec<crate::native_progress::TokenStep> = Vec::new();
     // STATE-004: stable start time per running-shell subject id. Set once when
     // a shell is first observed running and cleared when it completes, so the
     // 3 s hint delay counts from the real start, not the frame clock.
@@ -12190,6 +12842,16 @@ fn native_loop(
     for diagnostic in &preferences.diagnostics {
         append_transcript(&mut transcript, format!("error: {diagnostic}"));
     }
+    // STATE-003: `debug.turn_tokens` diagnostics flag, read from the bounded
+    // CLI config. Off (token row hidden) unless the config opts in; a missing
+    // or malformed config never shows an unsolicited counter.
+    let footer_turn_tokens = config_paths.iter().any(|path| {
+        let mut budget = crate::native_ui_budget::ReadBudget::default();
+        matches!(
+            budget.read(path, 64 * 1024, "CLI config"),
+            Ok(Some(text)) if crate::native_status::turn_tokens_enabled(Some(&text))
+        )
+    });
     // TAB-23: the live `session.tab.*` chord table resolved from the raw
     // config `keybinds` object (`config/index.tsx:78`), held owned and
     // re-borrowed as `(&str, &str)` rows for `resolve_tab_shortcut`. With no
@@ -12222,6 +12884,15 @@ fn native_loop(
     // `config.animations ?? true` (`config/index.tsx:250`): the resolved
     // reduced-motion flag. Tab hover/title paint and the marquee gate on it.
     let animations = preferences.animations.unwrap_or(true);
+    // TAB-24: one re-armable attention pulse for the tab indicator column.
+    // `tab_pulse_armed` remembers the previous frame's attention fact so a NEW
+    // attention edge (or a fresh background prompt pulse) re-ignites the
+    // envelope at the current monotonic clock instead of sampling the loop's
+    // absolute elapsed time. Declared here (not beside the marquee) so the
+    // resolved `config.animations` flag exists when the pulse is constructed:
+    // reduced motion (`enabled == false`) must short-circuit every level.
+    let mut tab_pulse = crate::native_tabs::TabPulse::new(animations);
+    let mut tab_pulse_armed = false;
     let cli_path = native_cli_config_path();
     let inline_cli = env::var("OPENCODE_CLI_CONFIG_CONTENT").ok();
     let (configured_markdown, markdown_diagnostics) = crate::native_ui_preferences::UiPreferences::markdown_mode(cli_path.as_deref(), inline_cli.as_deref());
@@ -12250,6 +12921,17 @@ fn native_loop(
         preferences.vertical_tabs_width.unwrap_or(TabReservation::VERTICAL_WIDTH),
         TabReservation::VERTICAL_WIDTH,
         cols.min(u32::from(u16::MAX)) as u16,
+    );
+    // LAY-13: live right-pane resize state for the docked `/diff` panel. The
+    // clamp basis is the available width; `from_mouse` maps pointer cells from
+    // the terminal width. There is no on-disk `layout.paneWidth` key yet, so
+    // the committed width starts at the upstream default and is persisted in
+    // this live state (installed into `NativeView` on every commit).
+    let pane_cols = cols.min(u32::from(u16::MAX)) as u16;
+    let mut pane_resize = crate::native_pane_resize::PaneResize::new(
+        pane_cols,
+        pane_cols,
+        Some(crate::native_view_layout::default_pane_width(pane_cols)),
     );
     let (cli_theme, cli_theme_diagnostics) =
         crate::native_ui_preferences::UiPreferences::cli_theme(
@@ -12553,6 +13235,50 @@ fn native_loop(
     // cannot spin the loop on repeated panics.
     let mut crash_paint_catches = 0usize;
     loop {
+        // Sample the post-dispatch state for the previous decoded event.  This
+        // sits before rendering and before the next input dispatch, so dialog
+        // edits, form selection and focus transitions are observed from the
+        // same live view that the painter uses.  Keeping this at the loop
+        // boundary also covers all of the many modal/page `continue` arms.
+        if let Some(semantic_input) = semantic_pending.take() {
+            let semantic_page_open = !matches!(view.page(), crate::native_view_pages::Page::Chat);
+            let semantic_intercepted = view.dialogs.intercepts_input()
+                || help_open
+                || dialog != native_setup::Dialog::None
+                || semantic_page_open;
+            if view.dialogs.intercepts_input() != prompt_focus_intercepted {
+                if view.dialogs.intercepts_input() {
+                    prompt_focus.open_dialog("modal");
+                    prompt_focus_dialogs.insert("modal");
+                } else {
+                    prompt_focus.close_dialog("modal");
+                    prompt_focus_dialogs.remove("modal");
+                }
+                prompt_focus_intercepted = view.dialogs.intercepts_input();
+            }
+            if dialog != native_setup::Dialog::None {
+                prompt_focus.open_dialog("setup");
+                prompt_focus_dialogs.insert("setup");
+            } else if prompt_focus_dialogs.contains("setup") {
+                prompt_focus.close_dialog("setup");
+                prompt_focus_dialogs.remove("setup");
+            }
+            prompt_focus.remount();
+            prompt_focus.sync(true, semantic_intercepted);
+            semantic_observer.observe(
+                semantic_input,
+                native_capture_semantics::fingerprint(
+                    &view,
+                    &draft,
+                    draft_cursor,
+                    &prompt_focus,
+                    semantic_page_open,
+                    help_open,
+                    dialog != native_setup::Dialog::None,
+                ),
+            );
+            semantic_observer.flush_to_journal();
+        }
         // MSG-002 review fix: the active session id keys live group
         // disclosure, and `live` is reassigned inside this loop on a session
         // switch (child-route commit). Refresh it every frame from the current
@@ -12658,12 +13384,28 @@ fn native_loop(
                             }
                         }
                         // The painted seam: the dock's Shell tab reads the
-                        // live rows (command + status + output tail) that this
-                        // scan just advanced.
-                        if let Ok(entries) = crate::native_shell::parse_live_shell_entries(&value) {
-                            view.set_live_shell_rows(entries, &live_shells);
-                        }
+                        // live rows that this scan just advanced. The SAME
+                        // entries also feed the running-only action model, so
+                        // `composer.shell.select`/`kill` and the painted list
+                        // can never disagree about which shells exist. This is
+                        // [`apply_shell_projection`], shared with the producer
+                        // regression test so the live call path is exercised.
+                        apply_shell_projection(&mut view, &mut shell_dock, &value, &live_shells);
                     }
+                }
+            }
+            // CP-27: the terminal producer runs INSIDE the event loop. Re-read
+            // the authenticated session listing on each cadence tick, so a
+            // terminal created, closed or re-focused after boot is reflected
+            // without restarting the client. A failed/unparseable listing is
+            // not turned into fabricated rows: the last honest projection is
+            // kept and the tab is not newly mounted from a failed observation.
+            // The projection itself is [`apply_terminal_projection`], shared
+            // with the producer regression test.
+            if shell_now >= terminal_scan_at_ms {
+                terminal_scan_at_ms = shell_now.saturating_add(crate::native_shell::SHELL_POLL_INTERVAL_MS);
+                if let Ok(body) = http_request(&snapshot.origin, "GET", "/api/sessions", None, auth) {
+                    apply_terminal_projection(&mut view, &body, &snapshot.session_id);
                 }
             }
             view_ack.observe(
@@ -13352,6 +14094,30 @@ fn native_loop(
                                     .and_then(|model| model.cost)
                                     .and_then(|cost| cost.price(input, output)),
                             );
+                            // STATE-003: accumulate this producer round's REAL usage
+                            // for the optional `debug.turn_tokens` footer diagnostics.
+                            // Wire `input` is inclusive of cached, so split the
+                            // non-cached input out to avoid double counting; the
+                            // producer's own provider/model identity travels with it
+                            // (absent identity stays empty, never the selected UI one).
+                            let cache_read = cached.unwrap_or(0);
+                            let provider = model.as_ref().map(|m| m.provider_id.clone()).unwrap_or_default();
+                            let model_id = model.as_ref().map(|m| m.model_id.clone()).unwrap_or_default();
+                            footer_token_steps.push(crate::native_progress::TokenStep {
+                                usage: crate::native_progress::TokenUsage {
+                                    input: input.saturating_sub(cache_read),
+                                    output,
+                                    reasoning: 0,
+                                    cache_read,
+                                    cache_write: 0,
+                                },
+                                provider,
+                                model: model_id,
+                            });
+                            const MAX_FOOTER_TOKEN_STEPS: usize = 512;
+                            if footer_token_steps.len() > MAX_FOOTER_TOKEN_STEPS {
+                                footer_token_steps.remove(0);
+                            }
                         }
                         native_turn::Event::ToolCall {
                             call_id,
@@ -14032,6 +14798,26 @@ fn native_loop(
         if tab_marquee.advance(marquee_now) {
             needs_paint = true;
         }
+        // TAB-24: advance the attention pulse on the same monotonic clock,
+        // re-arming only on a status edge. `attention_dialog_kind` mirrors the
+        // per-session attention feed built below; a fresh enqueue pulse in the
+        // map (drained after the status feed) is the other ignition source.
+        let tab_attention_now = view.dialogs.attention_dialog_kind().is_some()
+            && navigation.active().is_some();
+        let tab_prompt_fresh = tab_prompt_pulses
+            .values()
+            .any(|status| status.prompt_pulse > 0);
+        let pulse_now_ms = animation_start.now_ms();
+        if crate::native_tabs::advance_tab_pulse(
+            &mut tab_pulse,
+            pulse_now_ms,
+            tab_attention_now,
+            crate::native_tabs::any_running(&navigation),
+            tab_prompt_fresh,
+            &mut tab_pulse_armed,
+        ) {
+            needs_paint = true;
+        }
         // The caller's own pending-title fact keeps the frame clock live
         // exactly as upstream `component/title-shimmer.tsx:50-55` reports
         // `live = animating` while a rename is pending and motion is on.
@@ -14042,6 +14828,9 @@ fn native_loop(
         let busy_animation = worker.is_some() || model_load.is_some() || title_animation
             || toast.current().is_some()
             || tab_spinner_animation
+            // TAB-24: one-shot attention pulse envelopes need the 80 ms tick
+            // even when no tab is busy, so the glow/sweep actually animate.
+            || tab_pulse.animating()
             // CP-09: keep the frame clock ticking while the composer's one-shot
             // metadata reveal is in flight so the border/metadata tint advances.
             || composer_reveal_active;
@@ -14710,10 +15499,24 @@ fn native_loop(
         let footer_delta_ms = footer_now_ms.saturating_sub(footer_last_ms);
         footer_last_ms = footer_now_ms;
         {
+            // STATE-003: the server's REAL `message.retry` fact (if any) is
+            // authoritative for this frame. The local edge is cleared on a
+            // settled turn; re-reading the snapshot keeps the countdown tied
+            // to the server's deadline and never fabricates one.
+            if let Some(snapshot) = live.as_ref() {
+                footer_retry = snapshot.session_retry.clone();
+            }
             let footer = view.shell_footer_mut();
             footer.set_running(busy_now);
             footer.set_animations(animations);
             footer.set_retry(footer_retry.clone());
+            // STATE-003: the turn-token diagnostics row is fed from the live
+            // `debug.turn_tokens` flag and the real producer rounds observed
+            // this turn. Disabled (or no steps) => None, so no row is shown.
+            footer.set_tokens(crate::native_progress::token_diagnostics(
+                &footer_token_steps,
+                footer_turn_tokens,
+            ));
             // Resolved `session.background` shortcut (`keybind.ts:129` default
             // `ctrl+b`); same hardcoded-default convention as the rail
             // shortcuts above. An empty value hides the hint.
@@ -15184,6 +15987,7 @@ fn native_loop(
             tabs: if tabs_visible { Some(frame_tabs.clone()) } else { None },
             semantic: theme.semantic.clone(),
             animations,
+            tab_pulse: Some(tab_pulse.clone()),
             title_renaming: Some(Box::new({
                 let inflight = rename_inflight.clone();
                 move |session: &crate::native_navigation::SessionRef| {
@@ -15251,7 +16055,13 @@ fn native_loop(
         }
         let _released_syntax_styles = syntax_style_arena.end_frame();
         let now = Instant::now();
-        input.expire(now);
+        // Expire only when the terminal has nothing further to read. A paint
+        // can outlast ESCAPE_GRACE while the remainder of a frame is already
+        // buffered; expiring then emits a bare ESC and leaks the rest of the
+        // sequence (a bracketed-paste marker becomes literal draft text).
+        if !renderer.input_ready(Some(Duration::ZERO))? {
+            input.expire(now);
+        }
         let worker_deadline =
             (worker.is_some() || compact_worker.is_some() || model_load.is_some()).then(|| now + Duration::from_millis(20));
         // The marquee's delay expiry (600 ms) and 80 ms steps do not align with
@@ -15333,6 +16143,9 @@ fn native_loop(
             input.push(byte[0], Instant::now());
         }
         let Some(mut event) = input.pop() else { continue };
+        if semantic_observer.enabled() {
+            semantic_pending = Some(native_capture_semantics::SemanticInput::from_event(&event));
+        }
         // DIALOG-03: the modal layer snapshots the currently focused shell
         // target on first open.  Keep that snapshot meaningful while the
         // shell is visible, and consume the one-shot refocus timer after a
@@ -15933,7 +16746,153 @@ fn native_loop(
                             needs_paint = true;
                             continue;
                         }
-                        None => {}
+                        None => {
+                            // CP-26: while the Shell tab owns the dock, the
+                            // same up/down/enter/ctrl+d list keys drive the
+                            // running-only action model. The dock's open/active
+                            // gate is mirrored before dispatch so an inactive
+                            // model can never emit a shell effect.
+                            if view.dock_active_tab() == Some(crate::native_dock::DockTabId::Shell)
+                                && is_dock_list_key(&event)
+                            {
+                                if view.dock_open() {
+                                    shell_dock.open(Some(crate::native_dock::DockTabId::Shell));
+                                } else {
+                                    shell_dock.close();
+                                }
+                                match shell_dock.command(shell_key_command(&event)) {
+                                    crate::native_shell::ShellAction::Output(id) => {
+                                        let output = live_shells
+                                            .iter()
+                                            .find(|shell| shell.shell_id() == Some(id.as_str()))
+                                            .and_then(crate::native_shell::BackgroundShell::output_text)
+                                            .unwrap_or_default();
+                                        // See [`shell_output_line`]: a blank
+                                        // streaming/collapsed shell never
+                                        // becomes a blank transcript line.
+                                        if let Some(line) = shell_output_line(&id, &output) {
+                                            append_transcript(&mut transcript, line);
+                                        }
+                                        crate::native_debug::event(
+                                            "composer.shell.select",
+                                            serde_json::json!({"id": id}),
+                                        );
+                                    }
+                                    crate::native_shell::ShellAction::Kill(id) => {
+                                        // This daemon registers `/api/shell/{id}`
+                                        // as GET-only (`server/src/lib.rs:247`)
+                                        // and has no per-shell remove route.
+                                        // Cancelling the whole session turn would
+                                        // be a destructive blast radius for a
+                                        // one-shell kill, so surface the honest
+                                        // limitation instead of POSTing an
+                                        // unrelated interrupt (`composer.shell.kill`
+                                        // is still dispatched and recorded).
+                                        crate::native_debug::event(
+                                            "composer.shell.kill",
+                                            serde_json::json!({"id": id, "unsupported": true}),
+                                        );
+                                        toast.show(crate::native_toast::ToastOptions::new(
+                                            crate::native_toast::ToastVariant::Error,
+                                            format!(
+                                                "Unable to kill shell {id}: daemon has no per-shell remove route"
+                                            ),
+                                        ));
+                                    }
+                                    crate::native_shell::ShellAction::CloseComposer => view.toggle_dock(),
+                                    crate::native_shell::ShellAction::Selected(_) => {
+                                        // CP-26: keep the painted dock in lockstep
+                                        // with the action model's focus so the
+                                        // selected row is actually visible
+                                        // (`ShellActive` + bold), not merely
+                                        // tracked inside `SessionDock`.
+                                        let selected = shell_dock
+                                            .shells()
+                                            .selected_entry()
+                                            .map(|entry| entry.id.clone());
+                                        view.set_live_shell_selected(selected.as_deref());
+                                    }
+                                    crate::native_shell::ShellAction::None => {}
+                                }
+                                needs_paint = true;
+                                continue;
+                            }
+                            // CP-27: while the Terminals tab owns the dock, the
+                            // same list keys drive `composer.terminal.*`. Select
+                            // closes the composer first (the model does that),
+                            // then the effect is performed against the daemon;
+                            // a rejected select/create surfaces the exact
+                            // upstream toast on the live toast surface.
+                            if view.dock_active_tab() == Some(crate::native_dock::DockTabId::Terminals)
+                                && is_terminal_list_key(&event)
+                            {
+                                if let Some(selection) =
+                                    view.dock_terminal_command(terminal_key_command(&event))
+                                {
+                                    match selection.effect {
+                                        crate::native_dock::TerminalEffect::Select(id) => {
+                                            if let Some(snapshot) = live.as_ref() {
+                                                let path = format!(
+                                                    "/api/session/{}/terminal/select",
+                                                    snapshot.session_id
+                                                );
+                                                let body = serde_json::json!({ "id": id }).to_string();
+                                                match http_request(
+                                                    &snapshot.origin,
+                                                    "POST",
+                                                    &path,
+                                                    Some(&body),
+                                                    auth,
+                                                ) {
+                                                    Ok(_) => view.set_visible_terminal(Some(&id)),
+                                                    Err(_) => view.terminal_failure(),
+                                                }
+                                            } else {
+                                                view.terminal_failure();
+                                            }
+                                            crate::native_debug::event(
+                                                "composer.terminal.select",
+                                                serde_json::json!({"id": id}),
+                                            );
+                                        }
+                                        crate::native_dock::TerminalEffect::Create => {
+                                            if let Some(snapshot) = live.as_ref() {
+                                                let path = format!(
+                                                    "/api/session/{}/terminal",
+                                                    snapshot.session_id
+                                                );
+                                                if http_request(
+                                                    &snapshot.origin,
+                                                    "POST",
+                                                    &path,
+                                                    Some("{}"),
+                                                    auth,
+                                                )
+                                                .is_err()
+                                                {
+                                                    view.terminal_failure();
+                                                }
+                                            } else {
+                                                view.terminal_failure();
+                                            }
+                                            crate::native_debug::event(
+                                                "composer.terminal.create",
+                                                serde_json::json!({}),
+                                            );
+                                        }
+                                        crate::native_dock::TerminalEffect::Noop => {}
+                                    }
+                                    if let Some(message) = view.take_terminal_toast() {
+                                        toast.show(crate::native_toast::ToastOptions::new(
+                                            crate::native_toast::ToastVariant::Error,
+                                            message,
+                                        ));
+                                    }
+                                    needs_paint = true;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -16704,6 +17663,7 @@ fn native_loop(
                     && import_dialog.as_ref().is_none_or(|import| !import.is_open());
                 if !resize_allowed || modifiers != 0 {
                     rail_resize.cancel();
+                    pane_resize.cancel();
                 } else {
                     let now_ms = animation_start.now_ms();
                     let mut resize_consumed = false;
@@ -16735,6 +17695,65 @@ fn native_loop(
                                 append_transcript(&mut transcript, format!("error: tab rail width: {error}"));
                             }
                         }
+                        needs_paint = true;
+                        continue;
+                    }
+                    // LAY-13: live right-pane resize handle (docked `/diff`
+                    // panel). The painted 2-cell target is the only grab band;
+                    // drag clamps live, release commits once, and the committed
+                    // width is installed into the view for the next frame so
+                    // the dock and the handle follow it. This mirrors the
+                    // rail-resize ownership above (`pane-resize.ts:49-76`).
+                    let mut pane_consumed = false;
+                    let mut pane_commit: Option<u16> = None;
+                    if pane_resize.resizing() {
+                        match kind {
+                            1 => { pane_resize.on_mouse_drag(x); pane_consumed = true; }
+                            2 => {
+                                pane_resize.on_mouse_drag_end(x, now_ms);
+                                pane_commit = pane_resize.last_commit();
+                                pane_consumed = true;
+                            }
+                            7 => { pane_resize.on_mouse_over(); pane_consumed = true; }
+                            _ => pane_resize.cancel(),
+                        }
+                    } else if let Some((hx, hy, hw, hh)) = view.resize_handle_hit() {
+                        let in_handle = x >= hx
+                            && x < hx.saturating_add(hw)
+                            && y >= hy
+                            && y < hy.saturating_add(hh);
+                        if kind == 0 && in_handle {
+                            // The 300 ms latch is consulted on the press, before
+                            // `on_mouse_down` consumes it (`pane-resize.ts:52,63-64`).
+                            let reset_armed = pane_resize.double_click_armed(now_ms);
+                            pane_resize.on_mouse_down(
+                                crate::native_pane_resize::PaneMouseButton::Left,
+                                now_ms,
+                            );
+                            pane_consumed = true;
+                            if reset_armed {
+                                // Double-click reset commits immediately without
+                                // starting a drag; the latch is consumed once.
+                                pane_commit =
+                                    pane_resize.last_commit().or(Some(pane_resize.preferred()));
+                            }
+                        } else if kind == 7 && in_handle {
+                            pane_resize.on_mouse_over();
+                            pane_consumed = true;
+                        } else if kind == 7 && pane_resize.hovered() {
+                            pane_resize.on_mouse_out();
+                            pane_consumed = true;
+                        }
+                    }
+                    if pane_consumed {
+                        let width = pane_commit.unwrap_or_else(|| pane_resize.size());
+                        let active = pane_resize.resizing() || pane_resize.hovered();
+                        view.set_pane_resize(width, active);
+                        tab_press = None;
+                        add_press = None;
+                        home_press = None;
+                        rail_search_press = None;
+                        tab_hovered = None;
                         needs_paint = true;
                         continue;
                     }
@@ -17892,9 +18911,30 @@ fn native_loop(
                 }
                 match kind {
                     0 => {
+                        scroll_model.idle();
+                        last_drag_ms = animation_start.now_ms();
                         selection.press(u32::from(x), u32::from(y));
                     }
-                    1 => selection.drag(u32::from(x), u32::from(y)),
+                    1 => {
+                        selection.drag(u32::from(x), u32::from(y));
+                        // FFI-09 live: a drag held in a transcript edge band
+                        // autoscrolls on the shared time-based, bounded model.
+                        let now = animation_start.now_ms();
+                        let elapsed = now.saturating_sub(last_drag_ms);
+                        last_drag_ms = now;
+                        let direction = drag_autoscroll_direction(&view, y);
+                        let rows = scroll_model.autoscroll(
+                            u32::try_from(elapsed).unwrap_or(u32::MAX),
+                            direction,
+                        );
+                        if rows > 0 {
+                            if direction < 0 {
+                                view.scroll_up(rows as usize);
+                            } else {
+                                view.scroll_down(rows as usize);
+                            }
+                        }
+                    }
                     2 => selection.release(),
                     3 if !view.dialogs.is_open()
                         && !view.command_palette_open()
@@ -17902,7 +18942,16 @@ fn native_loop(
                         && !help_open =>
                      {
                          selection.clear();
-                         view.scroll_up(3);
+                         let now = animation_start.now_ms();
+                          if now.saturating_sub(last_wheel_ms) > WHEEL_IDLE_MS {
+                              scroll_model.idle();
+                          }
+                          last_wheel_ms = now;
+                          let (up, _down) = scroll_model
+                              .wheel_scroll_steps(-1.0, 0.0, modifiers & 4 != 0);
+                          if up > 0 {
+                              view.scroll_up(up);
+                          }
                          history_browsing = true;
                          history_navigation_revision = history_navigation_revision.wrapping_add(1);
                          blocked_history_scroll = None;
@@ -17918,7 +18967,16 @@ fn native_loop(
                  history_navigation_request = None;
                  let gesture_blocked = view.chat_at_tail();
                          let gesture_blocked = view.chat_at_tail();
-                         // A cached page changes the tail-relative coordinate
+                         // FFI-09 live: one wheel-down delta per event, reused across the optional
+                          // cached-page rebase below (no double acceleration).
+                          let now = animation_start.now_ms();
+                          if now.saturating_sub(last_wheel_ms) > WHEEL_IDLE_MS {
+                              scroll_model.idle();
+                          }
+                          last_wheel_ms = now;
+                          let (_up, down) = scroll_model
+                              .wheel_scroll_steps(1.0, 0.0, modifiers & 4 != 0);
+                          // A cached page changes the tail-relative coordinate
                          // system. Capture the pre-gesture rendered identity,
                          // commit the page, restore it, then apply this wheel
                          // delta exactly once.
@@ -17927,7 +18985,7 @@ fn native_loop(
                              view.chat_rendered_anchor(&entries)
                          });
                          let mut cached_advance = false;
-                         view.scroll_down(3);
+                         view.scroll_down(down);
                          if view.chat_at_tail() {
                              if let Some(window) = history_window.as_mut() {
                                  let previous_window = window.clone();
@@ -17956,12 +19014,12 @@ fn native_loop(
                                      }
                                      // Re-apply the user's gesture after the
                                      // coordinate-preserving page transition.
-                                     view.scroll_down(3);
+                                     view.scroll_down(down);
                                      cached_advance = true;
                                   } else if history_browsing && window.begin_newer_recovery().is_ok() {
                                        history_navigation_request = Some(HistoryRequestKind::Newer);
                                        if gesture_blocked {
-                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: 3 });
+                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: down });
                                        }
                                  }
                              }
@@ -20695,7 +21753,20 @@ fn native_loop(
                         .as_ref()
                         .ok_or_else(|| "daemon unavailable".to_owned())
                         .and_then(|snapshot| {
-                            let body = serde_json::json!({ "title": "Chat" }).to_string();
+                            // Upstream defaults a new session's location to
+                            // the client's working directory
+                            // (`handlers/session.ts:110`). Send it explicitly
+                            // when the client has one: a session with no
+                            // directory paints SessionLocationMissing over the
+                            // composer and can never submit. An unreadable cwd
+                            // omits the field instead of sending a placeholder
+                            // the daemon would reject.
+                            let mut body = serde_json::json!({ "title": "Chat" });
+                            if let Ok(directory) = std::env::current_dir() {
+                                body["directory"] =
+                                    serde_json::Value::from(directory.to_string_lossy());
+                            }
+                            let body = body.to_string();
                             http_request(
                                 &snapshot.origin,
                                 "POST",
@@ -21516,6 +22587,31 @@ fn native_loop(
                 utf8.reset();
             }
         }
+    }
+    // A terminal-exit event can end the loop before the next iteration reaches
+    // the post-dispatch sampling boundary.  Preserve that final observation
+    // without changing the ordinary exit path.
+    if let Some(semantic_input) = semantic_pending.take() {
+        let semantic_page_open = !matches!(view.page(), crate::native_view_pages::Page::Chat);
+        let semantic_intercepted = view.dialogs.intercepts_input()
+            || help_open
+            || dialog != native_setup::Dialog::None
+            || semantic_page_open;
+        prompt_focus.remount();
+        prompt_focus.sync(true, semantic_intercepted);
+        semantic_observer.observe(
+            semantic_input,
+            native_capture_semantics::fingerprint(
+                &view,
+                &draft,
+                draft_cursor,
+                &prompt_focus,
+                semantic_page_open,
+                help_open,
+                dialog != native_setup::Dialog::None,
+            ),
+        );
+        semantic_observer.flush_to_journal();
     }
     if let Some(load) = completion_load { load.abort(); }
     let _ = renderer.disable_kitty_keyboard();
@@ -22754,7 +23850,7 @@ mod tab_binding_tests {
         let mut completion = crate::native_completion::Completion::default();
         let models = vec![native_setup::Model { id: "child".into(), name: "Child".into(), provider_id: "fixture".into(), context_window: None, free: false, cost: None, variants: Vec::new(), provider_name: None, provider_registry_name: None }];
         let mut selected = None;
-        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None };
+        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None, session_retry: None };
         commit_child_route(snapshot, "child draft".into(), 2, 8, 13, Some("fixture/child".into()), &models, &mut selected, &mut view, &mut live, &mut history, &mut generation, &mut draft, &mut cursor, &mut route, &mut completion, None);
         assert_eq!(draft, "child draft");
         assert_eq!(cursor, 8);
@@ -22772,7 +23868,7 @@ mod tab_binding_tests {
         let mut route = true;
         let mut completion = crate::native_completion::Completion::default();
         let mut selected = None;
-        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None };
+        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None, session_retry: None };
         commit_child_route(snapshot, "child draft".into(), 2, 8, 13, Some("fixture/child".into()), &models, &mut selected, &mut view, &mut live, &mut history, &mut generation, &mut draft, &mut cursor, &mut route, &mut completion, Some("build"));
         let frame = view.render_typed("child draft", &[], false, &[]).join("\n");
         assert!(frame.contains("Build · Child fixture"), "agent persists across the child restore: {frame}");
@@ -23585,6 +24681,7 @@ mod command_consumption_tests {
             session_revert_boundary: None,
             session_idle_at: None,
             session_viewed_at: None,
+            session_retry: None,
         });
         let mut history_window = live.as_ref().map(|snapshot| crate::native_chat_projection::NativeHistoryWindow::new(
             &snapshot.raw_history,
@@ -23643,6 +24740,7 @@ mod command_consumption_tests {
             session_revert_boundary: None,
             session_idle_at: None,
             session_viewed_at: None,
+            session_retry: None,
         });
         let mut history = None;
         let mut generation = 7;

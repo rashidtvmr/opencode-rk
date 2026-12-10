@@ -143,6 +143,12 @@ def validate_screen(screen, where: str = "screen") -> None:
                 raise ValueError(f"{where}: hit_target.{key} must be an integer")
         if not isinstance(target.get("action"), str):
             raise ValueError(f"{where}: hit_target.action must be a string")
+    semantic_actions = screen.get("semantic_actions")
+    if semantic_actions is not None:
+        if not isinstance(semantic_actions, list):
+            raise ValueError(f"{where}: semantic_actions must be a list when present")
+        if not all(isinstance(action, dict) for action in semantic_actions):
+            raise ValueError(f"{where}: semantic_actions entries must be objects")
     rows = screen.get("rows")
     if not isinstance(rows, list) or len(rows) != viewport["rows"]:
         raise ValueError(
@@ -358,6 +364,22 @@ def compare_screens(expected, actual, fixture, pins, options) -> tuple:
                 expected=exp_actions,
                 actual=act_actions,
             )
+        # The replay trace above is the historical `actions` member.  The
+        # opt-in semantic channel is a separate member and must not be
+        # accidentally treated as the replay trace: dialog/form edits can be
+        # semantically applied even when their physical input is not enough to
+        # identify a protocol action.  Keep the historical action comparison
+        # intact, then compare the optional redacted observer records when a
+        # renderer supplies them.
+        exp_semantic = expected.get("semantic_actions")
+        act_semantic = actual.get("semantic_actions")
+        if exp_semantic is not None or act_semantic is not None:
+            if exp_semantic != act_semantic:
+                diffs.add(
+                    "semantic_action_trace",
+                    expected=exp_semantic or [],
+                    actual=act_semantic or [],
+                )
 
     if "styled_cells" in compare or "layout_and_clipping" in compare:
         exp_rows = expected.get("rows") or []
@@ -565,7 +587,7 @@ def run_renderer(profile, command, request, timeout):
 
 def golden_from_screen(fixture, screen, pins, profile):
     environment = screen.get("environment") or {}
-    return {
+    golden = {
         "schema": SCHEMA_GOLDEN,
         "fixture_id": fixture["id"],
         "class": fixture.get("class") or "baseline",
@@ -588,6 +610,13 @@ def golden_from_screen(fixture, screen, pins, profile):
         "rows": screen.get("rows"),
         "actions": screen.get("actions") or [],
     }
+    # Optional and intentionally absent from ordinary captures.  An opt-in
+    # semantic fixture records the redacted channel verbatim so a later check
+    # compares the exact observed facts rather than silently dropping them
+    # during golden creation.
+    if "semantic_actions" in screen:
+        golden["semantic_actions"] = screen["semantic_actions"]
+    return golden
 
 
 def golden_path(args, fixture_id):

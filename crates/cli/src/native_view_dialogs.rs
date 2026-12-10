@@ -129,38 +129,155 @@ const MAX_BLOCK_LINES: usize = 16;
 const MAX_EXECUTE_BODY_ROWS: usize = 400;
 
 /// TOOL-011: the execute dialog's body rows (`dialog-execute.tsx:222-282`):
-/// gutter-numbered code rows and JSON-highlighted output as [`Role::Item`],
-/// the `Warnings:`/`Logs:` tail as [`Role::Description`]. Bounded by
-/// [`MAX_EXECUTE_BODY_ROWS`].
+/// a bold `Code` heading, gutter-numbered syntax-token code rows, a bold
+/// `Output` heading, JSON-highlighted output as [`Role::Item`] and the
+/// `Warnings:`/`Logs:` tail as [`Role::Description`]. Empty blocks show the
+/// upstream fallbacks. Bounded by [`MAX_EXECUTE_BODY_ROWS`].
 fn execute_body_rows(
     width: usize,
     execute: &crate::tui_entry::native_turn::native_tool_rows::ExecuteDialog,
 ) -> Vec<(String, crate::native_ui_style::Role)> {
-    use crate::native_ui_style::Role;
-    let mut rows: Vec<(String, Role)> = crate::tui_entry::native_turn::native_tool_rows::execute_dialog_rows(
-        &execute.code,
-        execute.output_json.as_deref(),
-        None,
-        width,
-        execute.digits,
-        MAX_EXECUTE_BODY_ROWS,
-    )
-    .into_iter()
-    .map(|row| (row, Role::Item))
-    .collect();
-    if let Some(rest) = execute.output_rest.as_deref() {
-        for row in crate::tui_entry::native_turn::native_tool_rows::execute_dialog_rows(
-            "",
+    execute_styled_body_rows(width, execute)
+        .into_iter()
+        .map(|(line, _)| (line.text, line.role))
+        .collect()
+}
+
+/// TOOL-011: the syntax-classified counterpart of [`execute_body_rows`]. It
+/// returns each painted row alongside the per-cell token spans, so a painter
+/// can colour TypeScript/JSON tokens instead of painting flat text. Row text,
+/// gutters, wrapping and roles are identical to the plain renderer.
+pub fn execute_styled_body_rows(
+    width: usize,
+    execute: &crate::tui_entry::native_turn::native_tool_rows::ExecuteDialog,
+) -> Vec<(crate::native_ui_style::Line, Vec<crate::native_ui_style::LineSpan>)> {
+    use crate::native_ui_style::{Line, LineSpan, Role};
+    use crate::tui_entry::native_turn::native_tool_rows::execute_dialog_rows_styled;
+
+    let mut out: Vec<(Line, Vec<LineSpan>)> = Vec::new();
+    let heading = |text: &str| -> (Line, Vec<LineSpan>) {
+        (Line::new(text, Role::Heading), Vec::new())
+    };
+    let plain = |text: &str, role: Role| -> (Line, Vec<LineSpan>) {
+        (Line::new(text, role), Vec::new())
+    };
+
+    // `Code` heading and code block.
+    out.push(heading("Code"));
+    if execute.code.is_empty() {
+        out.push(plain("Waiting for code...", Role::Description));
+    } else {
+        let remaining = MAX_EXECUTE_BODY_ROWS.saturating_sub(out.len());
+        for row in execute_dialog_rows_styled(
+            &execute.code,
             None,
-            Some(rest),
+            None,
             width,
-            1,
-            MAX_EXECUTE_BODY_ROWS.saturating_sub(rows.len()),
+            execute.digits,
+            remaining,
         ) {
-            rows.push((row, Role::Description));
+            out.push((Line::new(row.text, Role::Item), token_line_spans(&row.spans)));
         }
     }
-    rows
+
+    // `Output` heading and the shared-gutter JSON/JSON-tail blocks.
+    out.push(heading("Output"));
+    if out.len() >= MAX_EXECUTE_BODY_ROWS {
+        return out;
+    }
+    let has_json = execute
+        .output_json
+        .as_deref()
+        .is_some_and(|json| !json.is_empty());
+    let has_rest = execute
+        .output_rest
+        .as_deref()
+        .is_some_and(|rest| !rest.is_empty());
+    if !has_json && !has_rest {
+        // Running/pending parts have no output yet; a completed part with an
+        // explicitly empty result reports "No output" instead of inventing one.
+        match execute.output.as_deref() {
+            None => {
+                let waiting = execute.status.starts_with("Running")
+                    || execute.status.starts_with("Receiving");
+                out.push(plain(
+                    if waiting { "Waiting for output..." } else { "No output" },
+                    Role::Description,
+                ));
+            }
+            Some(text) if text.trim().is_empty() => out.push(plain("No output", Role::Description)),
+            Some(text) => {
+                // Plain (non-JSON) output still renders verbatim, wrapped to
+                // the body width without a gutter.
+                let remaining = MAX_EXECUTE_BODY_ROWS.saturating_sub(out.len());
+                for row in execute_dialog_rows_styled("", None, Some(text), width, 1, remaining) {
+                    out.push((Line::new(row.text, Role::Description), Vec::new()));
+                }
+            }
+        }
+        return out;
+    }
+    if has_json {
+        let remaining = MAX_EXECUTE_BODY_ROWS.saturating_sub(out.len());
+        for row in execute_dialog_rows_styled(
+            "",
+            execute.output_json.as_deref(),
+            None,
+            width,
+            execute.digits,
+            remaining,
+        ) {
+            out.push((Line::new(row.text, Role::Item), token_line_spans(&row.spans)));
+        }
+    }
+    if has_rest && out.len() < MAX_EXECUTE_BODY_ROWS {
+        let remaining = MAX_EXECUTE_BODY_ROWS.saturating_sub(out.len());
+        for row in execute_dialog_rows_styled(
+            "",
+            None,
+            execute.output_rest.as_deref(),
+            width,
+            1,
+            remaining,
+        ) {
+            out.push((Line::new(row.text, Role::Description), Vec::new()));
+        }
+    }
+    out
+}
+
+/// Map the closed `SYN_*` capture classes onto theme slots. Only colour is
+/// overridden; attributes stay neutral so a token never inherits bold/dim from
+/// a neighbouring role. Unknown flags are dropped rather than guessed.
+fn token_slot(flags: u32) -> Option<crate::native_theme_runtime::Slot> {
+    use crate::markdown_runs::{
+        SYN_COMMENT, SYN_CONSTANT, SYN_FUNCTION, SYN_KEYWORD, SYN_NUMBER, SYN_PROPERTY,
+        SYN_STRING, SYN_TYPE,
+    };
+    use crate::native_theme_runtime::Slot;
+    match flags {
+        SYN_COMMENT => Some(Slot::TextMuted),
+        SYN_KEYWORD => Some(Slot::Primary),
+        SYN_STRING => Some(Slot::Success),
+        SYN_NUMBER | SYN_CONSTANT => Some(Slot::Warning),
+        SYN_FUNCTION | SYN_TYPE | SYN_PROPERTY => Some(Slot::Text),
+        _ => None,
+    }
+}
+
+fn token_line_spans(spans: &[(usize, usize, u32)]) -> Vec<crate::native_ui_style::LineSpan> {
+    spans
+        .iter()
+        .filter_map(|(start, end, flags)| {
+            let slot = token_slot(*flags)?;
+            Some(crate::native_ui_style::LineSpan::new(
+                *start,
+                end.saturating_sub(*start),
+                slot,
+                crate::native_ui_style::ATTR_NONE,
+            ))
+        })
+        .collect()
 }
 
 /// Which overlay is shown. Each kind has its own answer/cancel rules; see
@@ -2688,6 +2805,34 @@ impl DialogView {
         (dialog.execute_scroll.min(max.saturating_add(1)).min(max), max)
     }
 
+    /// TOOL-011: per-body-row syntax spans of the open execute dialog under
+    /// `width`, in the same row order as [`Self::render_styled`]'s body rows.
+    ///
+    /// [`DialogFrame::rows`] carries only `Line { text, role, detail_from }`,
+    /// so a per-cell colour override cannot travel inside the frame. This
+    /// accessor is the side channel: a painter queries it for the rows it is
+    /// about to paint and applies each [`crate::native_ui_style::LineSpan`] as
+    /// a foreground override over the row's role color. Empty when no execute
+    /// dialog is open. Derived from the same `execute_styled_body_rows` that
+    /// produces the frame text, so gutters and wrapping stay identical.
+    #[must_use]
+    pub fn execute_body_spans(
+        &self,
+        width: usize,
+    ) -> Vec<(String, Vec<crate::native_ui_style::LineSpan>)> {
+        self.dialog
+            .as_ref()
+            .filter(|dialog| dialog.kind == DialogKind::Execute)
+            .and_then(|dialog| dialog.execute.as_ref())
+            .map(|execute| {
+                execute_styled_body_rows(width, execute)
+                    .into_iter()
+                    .map(|(line, spans)| (line.text, spans))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// TOOL-011: move the execute body window the way upstream
     /// `scroll?.scrollBy` does; clamped by the caller against
     /// [`DialogView::execute_scroll_state`].
@@ -2823,6 +2968,20 @@ impl DialogView {
             .as_ref()
             .and_then(|dialog| dialog.prompt.as_ref())
             .map(crate::native_palette::select::PromptState::value)
+    }
+
+    /// The live prompt editor currently appends at its end.  Expose that
+    /// editor-owned position as a bounded observation fact without exposing
+    /// the value itself to the semantic capture channel.
+    #[must_use]
+    pub fn prompt_cursor(&self) -> Option<usize> {
+        self.prompt_value().map(str::len)
+    }
+
+    /// Scalar counterpart to [`Self::prompt_cursor`].
+    #[must_use]
+    pub fn prompt_cursor_chars(&self) -> Option<usize> {
+        self.prompt_value().map(|value| value.chars().count())
     }
 
     /// DIALOG-10: append one character to the live prompt. Returns whether the
@@ -5303,6 +5462,14 @@ pub mod form_overlay {
             self.editing
         }
 
+        /// Whether the live form owns an editor-like focus surface. Textual
+        /// fields are focused as editors even before their first character;
+        /// custom option rows become editors only after they are opened.
+        #[must_use]
+        pub fn editor_focused(&self) -> bool {
+            self.editing || self.textual()
+        }
+
         #[must_use]
         pub fn error(&self) -> &str {
             &self.error
@@ -6136,6 +6303,46 @@ pub mod form_overlay {
             self.input()
         }
 
+        /// Return bounded, redacted editor facts for semantic observers.
+        ///
+        /// The renderer needs [`Self::editor_text`] as an owned display value,
+        /// but an opt-in observation must not clone or scan an unbounded form
+        /// answer merely to report lengths and a cursor. The first two values
+        /// are lengths only; no text leaves the form model.
+        #[must_use]
+        pub fn editor_facts(&self, max_bytes: usize) -> (usize, usize, usize, usize) {
+            let input = self.input_text();
+            let (editor_bytes, cursor_bytes, cursor_chars) = if self.textual() && input.is_empty() {
+                match self
+                    .answer_field()
+                    .and_then(|field| self.answers.get(&field.key))
+                {
+                    Some(FormValue::Text(text)) => bounded_editor_facts(text, self.cursor, max_bytes),
+                    Some(FormValue::Number(number)) => {
+                        let display = num(*number);
+                        bounded_editor_facts(&display, self.cursor, max_bytes)
+                    }
+                    _ => bounded_editor_facts("", self.cursor, max_bytes),
+                }
+            } else {
+                bounded_editor_facts(input, self.cursor, max_bytes)
+            };
+            (
+                input.len().min(max_bytes),
+                editor_bytes,
+                cursor_bytes,
+                cursor_chars,
+            )
+        }
+
+        /// Borrow the transient editor value without cloning it. The public
+        /// `input()` method predates semantic capture and intentionally
+        /// returns an owned value for callers that need to retain it.
+        fn input_text(&self) -> &str {
+            let key = self.answer_field().map(|field| field.key.as_str()).unwrap_or("");
+            self.custom.get(key).map(String::as_str).unwrap_or("")
+        }
+
         /// Leave the overlay. Upstream stashes a draft whenever the form is
         /// still listed after unmount (terminal/stale/revalidation failure)
         /// and restores composer focus (`form.tsx:211-228`).
@@ -6425,6 +6632,39 @@ pub mod form_overlay {
             rows.push(clip(&footer.join(" ")));
             rows
         }
+    }
+
+    /// Bounded measurement of an editor string. `cursor` is the model's
+    /// Unicode-scalar position; the returned byte offset is always a UTF-8
+    /// boundary and is clamped to `max_bytes`.
+    fn bounded_editor_facts(text: &str, cursor: usize, max_bytes: usize) -> (usize, usize, usize) {
+        // A byte length is a count rather than an offset. Keep the exact
+        // bounded count even when the cap falls between UTF-8 scalars; only
+        // cursor offsets must remain on a valid boundary.
+        let length_bytes = text.len().min(max_bytes);
+        let mut bytes = 0usize;
+        let mut chars = 0usize;
+        let mut cursor_bytes = 0usize;
+        let mut cursor_chars = 0usize;
+        let mut cursor_recorded = cursor == 0;
+        for character in text.chars() {
+            let width = character.len_utf8();
+            if bytes.saturating_add(width) > max_bytes {
+                break;
+            }
+            bytes += width;
+            chars += 1;
+            if !cursor_recorded && chars >= cursor {
+                cursor_bytes = bytes;
+                cursor_chars = chars;
+                cursor_recorded = true;
+            }
+        }
+        if !cursor_recorded {
+            cursor_bytes = bytes;
+            cursor_chars = chars;
+        }
+        (length_bytes, cursor_bytes, cursor_chars)
     }
 
     /// Keys routed into [`FormPrompt::handle_key`].
@@ -12295,6 +12535,56 @@ mod tool011_tests {
         view.close();
         assert_eq!(view.execute_copy_text(true), None);
         assert_eq!(view.execute_copy_text(false), None);
+    }
+
+    /// `dialog-execute.tsx`: both blocks carry a bold heading, empty blocks
+    /// show the waiting/no-output fallbacks, and code/JSON rows carry syntax
+    /// token spans past the shared gutter instead of flat text.
+    #[test]
+    fn execute_dialog_bold_headings_fallbacks_and_syntax_spans() {
+        use crate::native_ui_style::Role;
+
+        let mut view = DialogView::new();
+        view.open_execute(execute_dialog("running", "{}", "", false, None))
+            .expect("opens");
+        let rendered = view.render_styled(80, 20);
+        let code_heading = rendered.iter().find(|line| line.text == "Code").expect("Code heading");
+        assert_eq!(code_heading.role, Role::Heading, "Code is bold");
+        let output_heading = rendered.iter().find(|line| line.text == "Output").expect("Output heading");
+        assert_eq!(output_heading.role, Role::Heading, "Output is bold");
+        assert!(rendered.iter().any(|line| line.text == "Waiting for code..."), "{:?}", texts(&rendered));
+        assert!(rendered.iter().any(|line| line.text == "Waiting for output..."), "{:?}", texts(&rendered));
+        view.close();
+
+        // A completed part whose result is explicitly empty reports "No output".
+        let empty = ExecuteDialog {
+            output: Some(String::new()),
+            ..execute_dialog("completed", "{}", "", false, None)
+        };
+        view.open_execute(empty).expect("opens");
+        assert!(view.render_styled(80, 20).iter().any(|line| line.text == "No output"));
+        view.close();
+
+        // Code and JSON rows carry token spans through the *production dialog
+        // API* — `render_styled` (text/roles) plus the `execute_body_spans`
+        // side channel a painter queries — not just the pure helper. The
+        // side-channel rows are the exact body rows the layout paints, with
+        // spans starting after the gutter.
+        let mut view = DialogView::new();
+        view.open_execute(model()).expect("opens");
+        let painted = texts(&view.render_styled(80, 20));
+        let spans = view.execute_body_spans(80);
+        let code = spans.iter().find(|(text, _)| text == "1 const a = 1").expect("code row");
+        assert!(painted.iter().any(|text| text == "1 const a = 1"), "code row is painted");
+        assert!(!code.1.is_empty(), "code row carries syntax spans: {:?}", code.1);
+        assert!(code.1.iter().all(|span| span.start_cell >= 2), "spans start past the gutter: {:?}", code.1);
+        let json = spans.iter().find(|(text, _)| text == "1 {\"ok\":true}").expect("json row");
+        assert!(painted.iter().any(|text| text == "1 {\"ok\":true}"), "json row is painted");
+        assert!(!json.1.is_empty(), "json row carries syntax spans: {:?}", json.1);
+        // Headings and fallbacks carry no spans (plain role text).
+        let code_heading = spans.iter().find(|(text, _)| text == "Code").expect("heading");
+        assert!(code_heading.1.is_empty(), "heading has no token spans");
+        assert!(spans.iter().all(|(text, s)| text == "Code" || !s.iter().any(|span| span.start_cell < 2)), "no span before a gutter");
     }
 }
 

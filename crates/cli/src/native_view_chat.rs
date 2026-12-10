@@ -733,6 +733,86 @@ impl ChatView {
     }
 }
 
+/// FFI-09 live wheel + drag-autoscroll delta engine (see
+/// `opentui_bridge::scroll::ScrollBox`, audit [S1]
+/// `packages/core/src/renderables/ScrollBox.ts:510-712`).
+///
+/// The live transcript keeps its own tail-relative scroll offset
+/// ([`ChatView::scroll_offset`], [`MAX_SCROLL_ROWS`]). This controller is the
+/// *delta engine* the event loop runs each wheel/drag event through, so live
+/// behaviour is the same audited model the `ffi09_*` bridge tests pin:
+/// Shift-wheel axis swapping, capped per-burst wheel acceleration, fractional
+/// deltas retained until whole cells accumulate, and time-based bounded drag
+/// autoscroll. Wrapping the bridge controller (rather than re-deriving those
+/// rules) keeps one source of truth and lets the live path be asserted against
+/// the exact same expectations.
+///
+/// A large synthetic content extent keeps the bridge's own clamp from
+/// truncating an interactive delta; the controller never reads the bridge's
+/// absolute offset, only the whole-cell movement it reports.
+#[derive(Clone, Debug)]
+pub struct LiveScrollController {
+    inner: opencode_rk_opentui_bridge::scroll::ScrollBox,
+}
+
+impl Default for LiveScrollController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveScrollController {
+    /// Synthetic extent, parked mid-range so up and down gestures both have
+    /// headroom; no interactive delta can reach either clamp.
+    const EXTENT: u32 = opencode_rk_opentui_bridge::scroll::MAX_SCROLL_EXTENT;
+
+    #[must_use]
+    pub fn new() -> Self {
+        use opencode_rk_opentui_bridge::layout::Rect;
+        let mut inner = opencode_rk_opentui_bridge::scroll::ScrollBox::new(Rect::new(0, 0, 1, 1));
+        inner.set_content_size(Self::EXTENT, Self::EXTENT);
+        inner.scroll_to_y(Self::EXTENT / 2);
+        inner.scroll_to_x(Self::EXTENT / 2);
+        inner.idle();
+        Self { inner }
+    }
+
+    /// Apply one wheel event. `dy`/`dx` are fractional cell deltas (positive =
+    /// down / right); `shift` swaps the axes. Returns `(moved_x, moved_y)` in
+    /// whole cells — exactly `ScrollBox::wheel`'s contract that the
+    /// `ffi09_wheel_*` tests assert.
+    pub fn wheel(&mut self, dy: f32, dx: f32, shift: bool) -> (i32, i32) {
+        self.inner.wheel(dy, dx, shift)
+    }
+
+    /// Convert a live wheel event into `(up_rows, down_rows)` for the
+    /// tail-relative view scroll. A positive model delta moves toward the tail
+    /// (down); a negative one moves away (up). Horizontal movement is dropped:
+    /// the transcript viewport has no horizontal scroll. The caller applies
+    /// the result through `scroll_up` / `scroll_down`.
+    pub fn wheel_scroll_steps(&mut self, dy: f32, dx: f32, shift: bool) -> (usize, usize) {
+        let (_moved_x, moved_y) = self.wheel(dy, dx, shift);
+        if moved_y > 0 {
+            (0, moved_y as usize)
+        } else {
+            (moved_y.unsigned_abs() as usize, 0)
+        }
+    }
+
+    /// Reset acceleration and retained fractions (a fresh gesture / idle
+    /// timeout). Mirrors `ScrollBox::idle`.
+    pub fn idle(&mut self) {
+        self.inner.idle();
+    }
+
+    /// Time-based drag-autoscroll step: `elapsed_ms` since the previous frame
+    /// and `direction` -1 (up) / 1 (down). Returns the bounded row step with
+    /// the same speed and per-frame cap the `ffi09_autoscroll_*` test pins.
+    pub fn autoscroll(&mut self, elapsed_ms: u32, direction: i32) -> u32 {
+        self.inner.autoscroll(elapsed_ms, direction)
+    }
+}
+
 /// Bounded composer input: the first `take_rows` line slices of an
 /// ALREADY byte-bounded draft (at most the composer budget + 1 — the +1
 /// is the overflow-sentinel witness) plus the EXACT line count of that
@@ -4696,6 +4776,58 @@ mod diff_wiring_v2_regressions {
     }
 
     #[test]
+    fn compaction_part_live_statuses_render_queued_running_failed_cancelled() {
+        // STATE-002: the live server producer now emits queued/running/failed/
+        // cancelled markers (with a partial summary). The existing painter
+        // must render each truthfully: the status label, the recorded
+        // `· cancelled` mark only for an aborted failure, the partial summary
+        // line, and never a fabricated usage/context-size claim while running.
+        let message = |status: &str, summary: &str, cancelled: bool| ChatMessage {
+            role: ChatRole::Assistant,
+            parts: vec![ChatPart::Compaction {
+                reason: summary.into(),
+                status: status.into(),
+                provider_native: false,
+                cancelled,
+                usage: None,
+            }],
+            agent: None,
+            model: None,
+            assistant_facts: None,
+            message_id: None,
+            files: Vec::new(),
+            skills: Vec::new(),
+        };
+        for status in ["queued", "running", "failed", "cancelled"] {
+            let rows = typed_message_rows(100, &message(status, "kept the last turns", false), false);
+            assert!(
+                rows.iter().any(|(row, _)| row.contains("[Compaction]")),
+                "{status} must render a compaction header: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|(row, _)| row.contains("kept the last turns")),
+                "{status} must show the partial summary: {rows:?}"
+            );
+            assert!(
+                rows.iter().all(|(row, _)| !row.contains(" in · ")),
+                "{status} never fabricates usage: {rows:?}"
+            );
+        }
+        // Only the recorded abort mark paints `· cancelled`, never a bare
+        // "cancelled" status string (which is not upstream's cancelled()).
+        let rows = typed_message_rows(100, &message("cancelled", "", true), false);
+        assert!(
+            rows.iter().any(|(row, _)| row.contains("[Compaction] · cancelled")),
+            "{rows:?}"
+        );
+        let rows = typed_message_rows(100, &message("failed", "", false), false);
+        assert!(
+            rows.iter().all(|(row, _)| !row.contains("· cancelled")),
+            "a plain failure is not marked cancelled: {rows:?}"
+        );
+    }
+
+    #[test]
     fn status_survives_full_message_budget_and_is_truthful() {
         // One header plus a valid hunk exceeding the render budget.
         let valid = format!("@@ -1,{} +1,{} @@\n{}", MAX_MESSAGE_ROWS + 4, MAX_MESSAGE_ROWS + 4,
@@ -7055,6 +7187,109 @@ fn truncate_width(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FFI-09 live parity: the live wheel delta engine retains fractional
+    /// cells until a whole cell accumulates — the exact `ffi09_wheel_retains_
+    /// fractional_delta` bridge expectation, asserted on the live controller.
+    #[test]
+    fn ffi09_live_wheel_retains_fractional_delta() {
+        let mut scroll = LiveScrollController::new();
+        scroll.inner.accel = opencode_rk_opentui_bridge::scroll::Acceleration {
+            step: 1.0,
+            max: 1.0,
+        };
+        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
+        scroll.idle();
+        assert_eq!(scroll.wheel(0.4, 0.0, false).1, 0);
+        assert_eq!(scroll.wheel(0.4, 0.0, false).1, 0);
+        assert_eq!(scroll.wheel(0.4, 0.0, false).1, 1);
+        scroll.idle();
+        assert_eq!(scroll.wheel(-0.6, 0.0, false).1, 0);
+        assert_eq!(scroll.wheel(-0.6, 0.0, false).1, -1);
+    }
+
+    /// FFI-09 live parity: acceleration builds on a burst, is hard-capped, and
+    /// `idle` resets it — the `ffi09_wheel_acceleration_is_capped` expectation.
+    #[test]
+    fn ffi09_live_wheel_acceleration_is_capped() {
+        let mut scroll = LiveScrollController::new();
+        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
+        scroll.idle();
+        let first = scroll.wheel(1.0, 0.0, false).1;
+        let second = scroll.wheel(1.0, 0.0, false).1;
+        let third = scroll.wheel(1.0, 0.0, false).1;
+        assert_eq!(first, 1, "first event is unaccelerated");
+        assert!(second > first, "acceleration applies on a burst");
+        assert!(third >= second);
+        for _ in 0..40 {
+            let moved = scroll.wheel(1.0, 0.0, false).1;
+            assert!(
+                moved <= opencode_rk_opentui_bridge::scroll::ACCEL_MAX as i32,
+                "moved {moved} exceeds cap"
+            );
+        }
+        scroll.idle();
+        assert_eq!(scroll.wheel(1.0, 0.0, false).1, 1, "idle resets the factor");
+    }
+
+    /// FFI-09 live parity: shift swaps the wheel axis — the
+    /// `ffi09_shift_wheel_swaps_axis` expectation.
+    #[test]
+    fn ffi09_live_shift_wheel_swaps_axis() {
+        let mut scroll = LiveScrollController::new();
+        scroll.inner.accel = opencode_rk_opentui_bridge::scroll::Acceleration {
+            step: 1.0,
+            max: 1.0,
+        };
+        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
+        scroll.inner.scroll_to_x(scroll.inner.max_offset_x() / 2);
+        scroll.idle();
+        assert_eq!(scroll.wheel(2.0, 0.0, false), (0, 2), "plain wheel moves rows");
+        let before_y = scroll.inner.offset().1;
+        assert_eq!(scroll.wheel(3.0, 0.0, true), (3, 0), "shift moves columns");
+        assert_eq!(scroll.inner.offset().1, before_y, "shift leaves the row offset alone");
+    }
+
+    /// FFI-09 live parity: drag autoscroll is time-based and bounded — the
+    /// `ffi09_autoscroll_is_time_based_and_bounded` expectation.
+    #[test]
+    fn ffi09_live_autoscroll_is_time_based_and_bounded() {
+        let cap = opencode_rk_opentui_bridge::scroll::AUTOSCROLL_MAX_STEP;
+        let mut scroll = LiveScrollController::new();
+        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
+        assert_eq!(scroll.autoscroll(10, 1), 0);
+        let before = scroll.inner.offset().1;
+        assert_eq!(scroll.autoscroll(500, 1), cap);
+        assert_eq!(scroll.inner.offset().1, before + cap);
+        assert_eq!(scroll.autoscroll(100, -1), 2);
+        assert_eq!(scroll.autoscroll(100, 0), 0);
+    }
+
+    /// FFI-09 live parity: non-finite wheel deltas are ignored — the
+    /// `ffi09_wheel_ignores_non_finite_deltas` expectation.
+    #[test]
+    fn ffi09_live_wheel_ignores_non_finite_deltas() {
+        let mut scroll = LiveScrollController::new();
+        let before = scroll.inner.offset();
+        assert_eq!(scroll.wheel(f32::NAN, 0.0, false).1, 0);
+        assert_eq!(scroll.wheel(f32::INFINITY, 0.0, false).1, 0);
+        assert_eq!(scroll.inner.offset(), before);
+    }
+
+    /// The live wheel seam maps the model's signed row delta onto the
+    /// tail-relative view: positive (down) -> scroll_down, negative (up) ->
+    /// scroll_up; shift only swaps the model's axis.
+    #[test]
+    fn ffi09_live_wheel_steps_map_to_tail_relative_scroll() {
+        let mut scroll = LiveScrollController::new();
+        scroll.idle();
+        assert_eq!(scroll.wheel_scroll_steps(1.0, 0.0, false), (0, 1));
+        scroll.idle();
+        assert_eq!(scroll.wheel_scroll_steps(-1.0, 0.0, false), (1, 0));
+        scroll.idle();
+        // Shift swaps the vertical tick onto the (dropped) horizontal axis.
+        assert_eq!(scroll.wheel_scroll_steps(1.0, 0.0, true), (0, 0));
+    }
 
     #[test]
     fn msg002_live_disclosure_collapses_and_expands_and_persists_per_session() {

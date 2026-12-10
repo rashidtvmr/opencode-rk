@@ -407,6 +407,20 @@ impl PaneResize {
         self.resizing
     }
 
+    /// Abort an in-progress drag without committing. A modal or a modified
+    /// pointer takes the event, so the live preferred size returns to the last
+    /// requested width (`ui/pane-resize.ts` drag ownership).
+    pub fn cancel(&mut self) {
+        if self.resizing {
+            if let Some(requested) = self.requested {
+                self.preferred = requested;
+            }
+        }
+        self.resizing = false;
+        self.hovered = false;
+        self.moved = false;
+    }
+
     #[must_use]
     pub const fn moved(&self) -> bool {
         self.moved
