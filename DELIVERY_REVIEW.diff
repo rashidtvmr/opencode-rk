@@ -1,0 +1,342 @@
+diff --git a/crates/cli/src/native_view_chat.rs b/crates/cli/src/native_view_chat.rs
+index feb8683e..3428c5ba 100644
+--- a/crates/cli/src/native_view_chat.rs
++++ b/crates/cli/src/native_view_chat.rs
+@@ -733,6 +733,86 @@ impl ChatView {
+     }
+ }
+ 
++/// FFI-09 live wheel + drag-autoscroll delta engine (see
++/// `opentui_bridge::scroll::ScrollBox`, audit [S1]
++/// `packages/core/src/renderables/ScrollBox.ts:510-712`).
++///
++/// The live transcript keeps its own tail-relative scroll offset
++/// ([`ChatView::scroll_offset`], [`MAX_SCROLL_ROWS`]). This controller is the
++/// *delta engine* the event loop runs each wheel/drag event through, so live
++/// behaviour is the same audited model the `ffi09_*` bridge tests pin:
++/// Shift-wheel axis swapping, capped per-burst wheel acceleration, fractional
++/// deltas retained until whole cells accumulate, and time-based bounded drag
++/// autoscroll. Wrapping the bridge controller (rather than re-deriving those
++/// rules) keeps one source of truth and lets the live path be asserted against
++/// the exact same expectations.
++///
++/// A large synthetic content extent keeps the bridge's own clamp from
++/// truncating an interactive delta; the controller never reads the bridge's
++/// absolute offset, only the whole-cell movement it reports.
++#[derive(Clone, Debug)]
++pub struct LiveScrollController {
++    inner: opencode_rk_opentui_bridge::scroll::ScrollBox,
++}
++
++impl Default for LiveScrollController {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl LiveScrollController {
++    /// Synthetic extent, parked mid-range so up and down gestures both have
++    /// headroom; no interactive delta can reach either clamp.
++    const EXTENT: u32 = opencode_rk_opentui_bridge::scroll::MAX_SCROLL_EXTENT;
++
++    #[must_use]
++    pub fn new() -> Self {
++        use opencode_rk_opentui_bridge::layout::Rect;
++        let mut inner = opencode_rk_opentui_bridge::scroll::ScrollBox::new(Rect::new(0, 0, 1, 1));
++        inner.set_content_size(Self::EXTENT, Self::EXTENT);
++        inner.scroll_to_y(Self::EXTENT / 2);
++        inner.scroll_to_x(Self::EXTENT / 2);
++        inner.idle();
++        Self { inner }
++    }
++
++    /// Apply one wheel event. `dy`/`dx` are fractional cell deltas (positive =
++    /// down / right); `shift` swaps the axes. Returns `(moved_x, moved_y)` in
++    /// whole cells — exactly `ScrollBox::wheel`'s contract that the
++    /// `ffi09_wheel_*` tests assert.
++    pub fn wheel(&mut self, dy: f32, dx: f32, shift: bool) -> (i32, i32) {
++        self.inner.wheel(dy, dx, shift)
++    }
++
++    /// Convert a live wheel event into `(up_rows, down_rows)` for the
++    /// tail-relative view scroll. A positive model delta moves toward the tail
++    /// (down); a negative one moves away (up). Horizontal movement is dropped:
++    /// the transcript viewport has no horizontal scroll. The caller applies
++    /// the result through `scroll_up` / `scroll_down`.
++    pub fn wheel_scroll_steps(&mut self, dy: f32, dx: f32, shift: bool) -> (usize, usize) {
++        let (_moved_x, moved_y) = self.wheel(dy, dx, shift);
++        if moved_y > 0 {
++            (0, moved_y as usize)
++        } else {
++            (moved_y.unsigned_abs() as usize, 0)
++        }
++    }
++
++    /// Reset acceleration and retained fractions (a fresh gesture / idle
++    /// timeout). Mirrors `ScrollBox::idle`.
++    pub fn idle(&mut self) {
++        self.inner.idle();
++    }
++
++    /// Time-based drag-autoscroll step: `elapsed_ms` since the previous frame
++    /// and `direction` -1 (up) / 1 (down). Returns the bounded row step with
++    /// the same speed and per-frame cap the `ffi09_autoscroll_*` test pins.
++    pub fn autoscroll(&mut self, elapsed_ms: u32, direction: i32) -> u32 {
++        self.inner.autoscroll(elapsed_ms, direction)
++    }
++}
++
+ /// Bounded composer input: the first `take_rows` line slices of an
+ /// ALREADY byte-bounded draft (at most the composer budget + 1 — the +1
+ /// is the overflow-sentinel witness) plus the EXACT line count of that
+@@ -7056,6 +7136,109 @@ fn truncate_width(text: &str, width: usize) -> String {
+ mod tests {
+     use super::*;
+ 
++    /// FFI-09 live parity: the live wheel delta engine retains fractional
++    /// cells until a whole cell accumulates — the exact `ffi09_wheel_retains_
++    /// fractional_delta` bridge expectation, asserted on the live controller.
++    #[test]
++    fn ffi09_live_wheel_retains_fractional_delta() {
++        let mut scroll = LiveScrollController::new();
++        scroll.inner.accel = opencode_rk_opentui_bridge::scroll::Acceleration {
++            step: 1.0,
++            max: 1.0,
++        };
++        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
++        scroll.idle();
++        assert_eq!(scroll.wheel(0.4, 0.0, false).1, 0);
++        assert_eq!(scroll.wheel(0.4, 0.0, false).1, 0);
++        assert_eq!(scroll.wheel(0.4, 0.0, false).1, 1);
++        scroll.idle();
++        assert_eq!(scroll.wheel(-0.6, 0.0, false).1, 0);
++        assert_eq!(scroll.wheel(-0.6, 0.0, false).1, -1);
++    }
++
++    /// FFI-09 live parity: acceleration builds on a burst, is hard-capped, and
++    /// `idle` resets it — the `ffi09_wheel_acceleration_is_capped` expectation.
++    #[test]
++    fn ffi09_live_wheel_acceleration_is_capped() {
++        let mut scroll = LiveScrollController::new();
++        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
++        scroll.idle();
++        let first = scroll.wheel(1.0, 0.0, false).1;
++        let second = scroll.wheel(1.0, 0.0, false).1;
++        let third = scroll.wheel(1.0, 0.0, false).1;
++        assert_eq!(first, 1, "first event is unaccelerated");
++        assert!(second > first, "acceleration applies on a burst");
++        assert!(third >= second);
++        for _ in 0..40 {
++            let moved = scroll.wheel(1.0, 0.0, false).1;
++            assert!(
++                moved <= opencode_rk_opentui_bridge::scroll::ACCEL_MAX as i32,
++                "moved {moved} exceeds cap"
++            );
++        }
++        scroll.idle();
++        assert_eq!(scroll.wheel(1.0, 0.0, false).1, 1, "idle resets the factor");
++    }
++
++    /// FFI-09 live parity: shift swaps the wheel axis — the
++    /// `ffi09_shift_wheel_swaps_axis` expectation.
++    #[test]
++    fn ffi09_live_shift_wheel_swaps_axis() {
++        let mut scroll = LiveScrollController::new();
++        scroll.inner.accel = opencode_rk_opentui_bridge::scroll::Acceleration {
++            step: 1.0,
++            max: 1.0,
++        };
++        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
++        scroll.inner.scroll_to_x(scroll.inner.max_offset_x() / 2);
++        scroll.idle();
++        assert_eq!(scroll.wheel(2.0, 0.0, false), (0, 2), "plain wheel moves rows");
++        let before_y = scroll.inner.offset().1;
++        assert_eq!(scroll.wheel(3.0, 0.0, true), (3, 0), "shift moves columns");
++        assert_eq!(scroll.inner.offset().1, before_y, "shift leaves the row offset alone");
++    }
++
++    /// FFI-09 live parity: drag autoscroll is time-based and bounded — the
++    /// `ffi09_autoscroll_is_time_based_and_bounded` expectation.
++    #[test]
++    fn ffi09_live_autoscroll_is_time_based_and_bounded() {
++        let cap = opencode_rk_opentui_bridge::scroll::AUTOSCROLL_MAX_STEP;
++        let mut scroll = LiveScrollController::new();
++        scroll.inner.scroll_to_y(scroll.inner.max_offset_y() / 2);
++        assert_eq!(scroll.autoscroll(10, 1), 0);
++        let before = scroll.inner.offset().1;
++        assert_eq!(scroll.autoscroll(500, 1), cap);
++        assert_eq!(scroll.inner.offset().1, before + cap);
++        assert_eq!(scroll.autoscroll(100, -1), 2);
++        assert_eq!(scroll.autoscroll(100, 0), 0);
++    }
++
++    /// FFI-09 live parity: non-finite wheel deltas are ignored — the
++    /// `ffi09_wheel_ignores_non_finite_deltas` expectation.
++    #[test]
++    fn ffi09_live_wheel_ignores_non_finite_deltas() {
++        let mut scroll = LiveScrollController::new();
++        let before = scroll.inner.offset();
++        assert_eq!(scroll.wheel(f32::NAN, 0.0, false).1, 0);
++        assert_eq!(scroll.wheel(f32::INFINITY, 0.0, false).1, 0);
++        assert_eq!(scroll.inner.offset(), before);
++    }
++
++    /// The live wheel seam maps the model's signed row delta onto the
++    /// tail-relative view: positive (down) -> scroll_down, negative (up) ->
++    /// scroll_up; shift only swaps the model's axis.
++    #[test]
++    fn ffi09_live_wheel_steps_map_to_tail_relative_scroll() {
++        let mut scroll = LiveScrollController::new();
++        scroll.idle();
++        assert_eq!(scroll.wheel_scroll_steps(1.0, 0.0, false), (0, 1));
++        scroll.idle();
++        assert_eq!(scroll.wheel_scroll_steps(-1.0, 0.0, false), (1, 0));
++        scroll.idle();
++        // Shift swaps the vertical tick onto the (dropped) horizontal axis.
++        assert_eq!(scroll.wheel_scroll_steps(1.0, 0.0, true), (0, 0));
++    }
++
+     #[test]
+     fn msg002_live_disclosure_collapses_and_expands_and_persists_per_session() {
+         let view = ChatView::new();
+diff --git a/crates/cli/src/tui_entry.rs b/crates/cli/src/tui_entry.rs
+index b5ee3b12..1d26b5f2 100644
+--- a/crates/cli/src/tui_entry.rs
++++ b/crates/cli/src/tui_entry.rs
+@@ -545,6 +545,29 @@ fn sync_focus_after_release(
+     }
+ }
+ 
++/// FFI-09 live drag-autoscroll direction from the last painted transcript
++/// viewport (audit [S1], `ScrollBox.ts:510-712`). A pointer held in the top
++/// edge band scrolls up (-1), the bottom edge band scrolls down (+1), the
++/// middle never autoscrolls (0). Geometry comes from the rendered scrollbar so
++/// the band matches the exact viewport the pointer is over; when the bar is
++/// hidden the content fits and there is nothing to autoscroll.
++#[cfg(feature = "native")]
++fn drag_autoscroll_direction(view: &crate::native_view::NativeView, y: u16) -> i32 {
++    const EDGE_ROWS: u16 = 3;
++    let Some(bar) = view.transcript_scrollbar() else {
++        return 0;
++    };
++    let top = bar.y;
++    let bottom = bar.y.saturating_add(bar.height);
++    if y >= top && y < top.saturating_add(EDGE_ROWS).min(bottom) {
++        -1
++    } else if y < bottom && y >= bottom.saturating_sub(EDGE_ROWS).max(top) {
++        1
++    } else {
++        0
++    }
++}
++
+ /// LAY-11 / LAY-12 live-view tests against the pinned OpenCode
+ /// `450e7b92412c780a7b5a75226bb8d49aaca24e22` right-pane precedence and focus
+ /// guard model (`component/session-frame.tsx:86-120,287-318`). These drive a
+@@ -11707,6 +11730,14 @@ fn native_loop(
+     // route is durable before the user changes anything.
+     let mut saved_tabs = crate::native_navigation::PersistedTabs::default();
+     let mut selection = crate::native_text_selection::TextSelection::default();
++    // FFI-09 live: one shared scroll model routes every transcript wheel delta
++    // and drag-autoscroll step (fraction retention, capped acceleration,
++    // shift-axis swap, bounded time-based autoscroll). Clocks gate the per-
++    // gesture idle reset and the drag frame delta against the frame clock.
++    let mut scroll_model = crate::native_view_chat::LiveScrollController::new();
++    const WHEEL_IDLE_MS: u64 = 400;
++    let mut last_wheel_ms: u64 = 0;
++    let mut last_drag_ms: u64 = 0;
+     // Setup is an action from Home, not a mandatory startup modal. In
+     // particular, custom-provider discovery must never steal composer input.
+     let mut dialog = native_setup::Dialog::None;
+@@ -17892,9 +17923,30 @@ fn native_loop(
+                 }
+                 match kind {
+                     0 => {
++                        scroll_model.idle();
++                        last_drag_ms = animation_start.now_ms();
+                         selection.press(u32::from(x), u32::from(y));
+                     }
+-                    1 => selection.drag(u32::from(x), u32::from(y)),
++                    1 => {
++                        selection.drag(u32::from(x), u32::from(y));
++                        // FFI-09 live: a drag held in a transcript edge band
++                        // autoscrolls on the shared time-based, bounded model.
++                        let now = animation_start.now_ms();
++                        let elapsed = now.saturating_sub(last_drag_ms);
++                        last_drag_ms = now;
++                        let direction = drag_autoscroll_direction(&view, y);
++                        let rows = scroll_model.autoscroll(
++                            u32::try_from(elapsed).unwrap_or(u32::MAX),
++                            direction,
++                        );
++                        if rows > 0 {
++                            if direction < 0 {
++                                view.scroll_up(rows as usize);
++                            } else {
++                                view.scroll_down(rows as usize);
++                            }
++                        }
++                    }
+                     2 => selection.release(),
+                     3 if !view.dialogs.is_open()
+                         && !view.command_palette_open()
+@@ -17902,7 +17954,16 @@ fn native_loop(
+                         && !help_open =>
+                      {
+                          selection.clear();
+-                         view.scroll_up(3);
++                         let now = animation_start.now_ms();
++                          if now.saturating_sub(last_wheel_ms) > WHEEL_IDLE_MS {
++                              scroll_model.idle();
++                          }
++                          last_wheel_ms = now;
++                          let (up, _down) = scroll_model
++                              .wheel_scroll_steps(-1.0, 0.0, modifiers & 4 != 0);
++                          if up > 0 {
++                              view.scroll_up(up);
++                          }
+                          history_browsing = true;
+                          history_navigation_revision = history_navigation_revision.wrapping_add(1);
+                          blocked_history_scroll = None;
+@@ -17918,7 +17979,16 @@ fn native_loop(
+                  history_navigation_request = None;
+                  let gesture_blocked = view.chat_at_tail();
+                          let gesture_blocked = view.chat_at_tail();
+-                         // A cached page changes the tail-relative coordinate
++                         // FFI-09 live: one wheel-down delta per event, reused across the optional
++                          // cached-page rebase below (no double acceleration).
++                          let now = animation_start.now_ms();
++                          if now.saturating_sub(last_wheel_ms) > WHEEL_IDLE_MS {
++                              scroll_model.idle();
++                          }
++                          last_wheel_ms = now;
++                          let (_up, down) = scroll_model
++                              .wheel_scroll_steps(1.0, 0.0, modifiers & 4 != 0);
++                          // A cached page changes the tail-relative coordinate
+                          // system. Capture the pre-gesture rendered identity,
+                          // commit the page, restore it, then apply this wheel
+                          // delta exactly once.
+@@ -17927,7 +17997,7 @@ fn native_loop(
+                              view.chat_rendered_anchor(&entries)
+                          });
+                          let mut cached_advance = false;
+-                         view.scroll_down(3);
++                         view.scroll_down(down);
+                          if view.chat_at_tail() {
+                              if let Some(window) = history_window.as_mut() {
+                                  let previous_window = window.clone();
+@@ -17956,12 +18026,12 @@ fn native_loop(
+                                      }
+                                      // Re-apply the user's gesture after the
+                                      // coordinate-preserving page transition.
+-                                     view.scroll_down(3);
++                                     view.scroll_down(down);
+                                      cached_advance = true;
+                                   } else if history_browsing && window.begin_newer_recovery().is_ok() {
+                                        history_navigation_request = Some(HistoryRequestKind::Newer);
+                                        if gesture_blocked {
+-                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: 3 });
++                                           blocked_history_scroll = Some(BlockedHistoryScroll { revision: history_navigation_revision, rows: down });
+                                        }
+                                  }
+                              }
