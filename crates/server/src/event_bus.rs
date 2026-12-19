@@ -1,5 +1,5 @@
 //! Bounded fan-out event bus for the server daemon.
-use opencode_rk_contracts::{Delivery, FormId, FormInfo, InboxItem, MessageId, SessionId};
+use opencode_rk_contracts::{Delivery, FormId, FormInfo, FormOwner, InboxItem, MessageId, SessionId};
 use std::{
     fmt,
     sync::{
@@ -312,6 +312,8 @@ mod tests {
         let form = FormInfo { id: FormId::new("frm_a").unwrap(), session_id: "ses_a".into(), title: "t".into(), metadata: None, fields: vec![] };
         assert_eq!(ServerEvent::FormCreated { form }.kind(), EventKind::FormCreated);
         assert_eq!(ServerEvent::FormCancelled { id: FormId::new("frm_a").unwrap(), session_id: "ses_a".into() }.kind(), EventKind::FormCancelled);
+        let global = form.with_owner(FormOwner::Location { location: "/projects/alpha".into() });
+        assert_eq!(ServerEvent::FormCreated { form: global }.kind(), EventKind::FormCreated);
     }
     #[tokio::test]
     async fn publish_and_receive() {

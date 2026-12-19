@@ -96,6 +96,9 @@ pub(crate) enum InputEvent {
     CtrlJ,
     /// Kitty Alt+Return (CSI 13;3u). The upstream keymap treats it as newline.
     AltEnter,
+    /// Kitty Cmd/Super+Return (CSI 13;9u). Forms use this as the explicit
+    /// submit chord; it must never leak into the composer as text/newline.
+    CmdEnter,
     Paste(String),
     Mouse { x: u16, y: u16, kind: u8, modifiers: u8 },
     /// CSI I (`\x1b[I`) - terminal focus gained. The upstream parser
@@ -242,6 +245,13 @@ impl TerminalInputDecoder {
                 b']' => self.begin_control_string(true, now),
                 b'P' | b'_' | b'^' | b'X' => self.begin_control_string(false, now),
                 0x1b => self.deadline = Some(now + ESCAPE_GRACE),
+                // Legacy terminals encode Cmd/Meta+Return as ESC + CR. Keep
+                // it distinct so a form submits instead of seeing Escape and
+                // cancelling before the Return half is dispatched.
+                0x0d => {
+                    self.emit(InputEvent::CmdEnter);
+                    self.reset();
+                }
                 _ => {
                     self.emit(InputEvent::Escape);
                     self.reset();
@@ -631,6 +641,7 @@ impl TerminalInputDecoder {
         const SHIFT: u32 = 0b001;
         const ALT: u32 = 0b010;
         const CTRL: u32 = 0b100;
+        const SUPER: u32 = 0b1000;
         // A single combined value, NOT an or-pattern: inside a tuple pattern
         // `CTRL | SHIFT` parses as alternatives (which the compiler flags as an
         // unreachable pattern), so Ctrl+Shift never matched.
@@ -675,13 +686,14 @@ impl TerminalInputDecoder {
             }
         }
         if codepoint == 0x0d
-            && modifier_bits & !(SHIFT | ALT | CTRL | CAPS_LOCK | NUM_LOCK) == 0
+            && modifier_bits & !(SHIFT | ALT | CTRL | SUPER | CAPS_LOCK | NUM_LOCK) == 0
         {
-            match modifier_bits & (SHIFT | ALT | CTRL) {
+            match modifier_bits & (SHIFT | ALT | CTRL | SUPER) {
                 0 => self.emit(InputEvent::Byte(0x0d)),
                 SHIFT => self.emit(InputEvent::ShiftEnter),
                 ALT => self.emit(InputEvent::AltEnter),
                 CTRL => self.emit(InputEvent::CtrlJ),
+                SUPER => self.emit(InputEvent::CmdEnter),
                 _ => return,
             }
             return;
@@ -1217,6 +1229,8 @@ mod kitty_printable_regressions {
         assert_eq!(decode(b"\x1b[13;2u"), vec![InputEvent::ShiftEnter]);
         assert_eq!(decode(b"\x1b[13;3u"), vec![InputEvent::AltEnter]);
         assert_eq!(decode(b"\x1b[13;5u"), vec![InputEvent::CtrlJ]);
+        assert_eq!(decode(b"\x1b[13;9u"), vec![InputEvent::CmdEnter]);
+        assert_eq!(decode(b"\x1b\r"), vec![InputEvent::CmdEnter]);
     }
 
     #[test]

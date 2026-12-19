@@ -514,15 +514,177 @@ pub struct FormField {
     #[serde(flatten)]
     pub properties: BTreeMap<String, Value>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Explicit ownership of a pending form. Session forms belong to one session;
+/// location forms are global to exactly one project location (the upstream
+/// elicitation store's location-scoped `"global"` bucket, without inventing a
+/// fake session id).
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum FormOwner {
+    Session {
+        #[serde(rename = "sessionID")]
+        session_id: String,
+    },
+    Location {
+        location: String,
+    },
+}
+
+const FORM_OWNER_METADATA_KEY: &str = "$owner";
+
+/// User-facing form field, matching the server-produced OpenCode Form.Field schema.
+#[derive(Clone, Debug, PartialEq)]
 pub struct FormInfo {
     pub id: FormId,
+    /// Compatibility storage for session-owned forms. Location-owned forms
+    /// leave this empty and carry their real location in [`FormOwner`].
     pub session_id: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, Value>>,
     pub fields: Vec<FormField>,
+}
+
+impl FormInfo {
+    /// Typed owner projected from the explicit wire owner. The reserved
+    /// metadata copy only exists so existing in-repo struct literals remain
+    /// source compatible; it is never serialized as metadata.
+    #[must_use]
+    pub fn owner(&self) -> FormOwner {
+        self.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(FORM_OWNER_METADATA_KEY))
+            .and_then(|value| serde_json::from_value::<FormOwner>(value.clone()).ok())
+            .unwrap_or_else(|| FormOwner::Session {
+                session_id: self.session_id.clone(),
+            })
+    }
+
+    /// Attach explicit ownership without changing the public struct shape used
+    /// by existing session producers.
+    #[must_use]
+    pub fn with_owner(mut self, owner: FormOwner) -> Self {
+        match &owner {
+            FormOwner::Session { session_id } => {
+                self.session_id = session_id.clone();
+                if let Some(metadata) = self.metadata.as_mut() {
+                    metadata.remove(FORM_OWNER_METADATA_KEY);
+                }
+            }
+            FormOwner::Location { .. } => {
+                self.session_id.clear();
+                let mut metadata = self.metadata.unwrap_or_default();
+                metadata.insert(
+                    FORM_OWNER_METADATA_KEY.to_owned(),
+                    serde_json::to_value(&owner).expect("form owner is JSON serializable"),
+                );
+                self.metadata = Some(metadata);
+            }
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn is_location_global(&self) -> bool {
+        matches!(self.owner(), FormOwner::Location { .. })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FormInfoWire<'a> {
+    id: &'a FormId,
+    owner: FormOwner,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<BTreeMap<String, Value>>,
+    fields: &'a [FormField],
+}
+
+impl Serialize for FormInfo {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let owner = self.owner();
+        let session_id = match &owner {
+            FormOwner::Session { .. } => Some(self.session_id.as_str()),
+            FormOwner::Location { .. } => None,
+        };
+        let mut metadata = self.metadata.clone();
+        if let Some(metadata) = metadata.as_mut() {
+            metadata.remove(FORM_OWNER_METADATA_KEY);
+        }
+        FormInfoWire {
+            id: &self.id,
+            owner,
+            session_id,
+            title: &self.title,
+            metadata,
+            fields: &self.fields,
+        }
+        .serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormInfoInput {
+    id: FormId,
+    #[serde(default)]
+    owner: Option<FormOwner>,
+    #[serde(rename = "sessionID", alias = "sessionId", default)]
+    session_id: Option<String>,
+    title: String,
+    #[serde(default)]
+    metadata: Option<BTreeMap<String, Value>>,
+    fields: Vec<FormField>,
+}
+
+impl<'de> Deserialize<'de> for FormInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = FormInfoInput::deserialize(deserializer)?;
+        let owner = match (input.owner, input.session_id) {
+            (Some(owner @ FormOwner::Session { .. }), Some(session_id)) => {
+                let FormOwner::Session { session_id: owner_session } = &owner;
+                if owner_session != &session_id {
+                    return Err(serde::de::Error::custom("form owner/sessionID mismatch"));
+                }
+                owner
+            }
+            (Some(owner @ FormOwner::Session { .. }), None) => owner,
+            (Some(owner @ FormOwner::Location { .. }), Some(session_id))
+                if !session_id.is_empty() =>
+            {
+                return Err(serde::de::Error::custom(
+                    "location-owned form must not carry a sessionID",
+                ));
+            }
+            (Some(owner @ FormOwner::Location { .. }), _) => owner,
+            (None, Some(session_id)) => FormOwner::Session { session_id },
+            (None, None) => {
+                return Err(serde::de::Error::custom(
+                    "form requires an owner or sessionID",
+                ));
+            }
+        };
+        let mut form = FormInfo {
+            id: input.id,
+            session_id: String::new(),
+            title: input.title,
+            metadata: input.metadata,
+            fields: input.fields,
+        };
+        match owner {
+            FormOwner::Session { session_id } => form.session_id = session_id,
+            owner @ FormOwner::Location { .. } => form = form.with_owner(owner),
+        }
+        Ok(form)
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -602,6 +764,20 @@ mod tests {
         assert_eq!(form, decoded);
         assert!(FormId::new("invalid").is_err());
         assert_eq!(serde_json::to_value(FormStatus::Pending).unwrap(), "pending");
+        assert_eq!(
+            serde_json::to_value(&form).unwrap()["owner"],
+            serde_json::json!({"type":"session","sessionID":"ses_test"})
+        );
+        let global = form.clone().with_owner(FormOwner::Location {
+            location: "/projects/alpha".into(),
+        });
+        let wire = serde_json::to_value(&global).unwrap();
+        assert_eq!(wire["owner"], serde_json::json!({"type":"location","location":"/projects/alpha"}));
+        assert!(wire.get("sessionID").is_none(), "global ownership is not a fake session id");
+        assert!(wire["metadata"].get("$owner").is_none(), "internal owner storage is not exposed");
+        let decoded: FormInfo = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, global);
+        assert!(decoded.is_location_global());
     }
     #[test]
     fn additive_unknown_fields_survive_round_trip() {

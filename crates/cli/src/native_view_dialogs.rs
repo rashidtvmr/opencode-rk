@@ -105,6 +105,7 @@ use crate::native_modal_layer::{
     ModalLayer, ModalRoute, PanelRelease,
 };
 use crate::native_modal_layer::ChromeLayer;
+use opencode_rk_contracts::FormOwner;
 
 
 /// Upper bound on choices in one dialog (UTF-8 bytes per choice text is
@@ -631,6 +632,9 @@ pub struct DialogView {
     /// request presentation. Empty for save-ineligible requests and every
     /// non-Permission dialog.
     permission_save: Vec<String>,
+    /// Typed owner for the open form. Kept beside (not inside) the reusable
+    /// prompt model so every existing session constructor remains unchanged.
+    form_owner: Option<FormOwner>,
     /// Dialog stack, focus guard, dismissal order and paint geometry
     /// (`ui/dialog.tsx:306-439`). The stack is the single "is a dialog
     /// visible" authority; `phase` only carries the decision lifecycle.
@@ -852,6 +856,7 @@ impl DialogView {
             pending_attempt: 0,
             reject_stage: None,
             permission_save: Vec::new(),
+            form_owner: None,
             modal: ModalLayer::new(),
             open_sequence: 0,
             focus: ModalFocus::new(0),
@@ -2409,8 +2414,40 @@ impl DialogView {
         fields: Vec<form_overlay::FormField>,
     ) -> Result<(), DialogError> {
         self.open_form_prompt(
-            session_id.into(),
+            FormOwner::Session { session_id: session_id.into() },
             form_overlay::FormPrompt::new(id, title, message, fields),
+        )
+    }
+
+    /// Open a location-global MCP elicitation in the same real form model. The
+    /// owner is explicit; no `"global"` session sentinel is introduced.
+    pub fn open_global_form(
+        &mut self,
+        id: impl Into<String>,
+        location: impl Into<String>,
+        title: impl Into<String>,
+        message: Option<String>,
+        fields: Vec<form_overlay::FormField>,
+    ) -> Result<(), DialogError> {
+        self.open_form_prompt(
+            FormOwner::Location { location: location.into() },
+            form_overlay::FormPrompt::new(id, title, message, fields),
+        )
+    }
+
+    /// Restore a location-global form draft after a transient remount.
+    pub fn open_global_form_restored(
+        &mut self,
+        id: impl Into<String>,
+        location: impl Into<String>,
+        title: impl Into<String>,
+        message: Option<String>,
+        fields: Vec<form_overlay::FormField>,
+        draft: form_overlay::FormDraft,
+    ) -> Result<(), DialogError> {
+        self.open_form_prompt(
+            FormOwner::Location { location: location.into() },
+            form_overlay::FormPrompt::restore(id, title, message, fields, draft),
         )
     }
 
@@ -2427,14 +2464,14 @@ impl DialogView {
         draft: form_overlay::FormDraft,
     ) -> Result<(), DialogError> {
         self.open_form_prompt(
-            session_id.into(),
+            FormOwner::Session { session_id: session_id.into() },
             form_overlay::FormPrompt::restore(id, title, message, fields, draft),
         )
     }
 
     fn open_form_prompt(
         &mut self,
-        session_id: String,
+        owner: FormOwner,
         form: form_overlay::FormPrompt,
     ) -> Result<(), DialogError> {
         if self.is_open() {
@@ -2448,6 +2485,16 @@ impl DialogView {
         if title.len() > MAX_TITLE_LEN {
             return Err(DialogError::TitleTooLong);
         }
+        let session_id = match &owner {
+            FormOwner::Session { session_id } => session_id.clone(),
+            FormOwner::Location { location } => {
+                if location.is_empty() || location.len() > 4096 || location.chars().any(char::is_control) {
+                    return Err(DialogError::IdTooLong);
+                }
+                String::new()
+            }
+        };
+        self.form_owner = Some(owner);
         self.dialog = Some(OpenDialog {
             id,
             session_id,
@@ -2508,6 +2555,28 @@ impl DialogView {
             .as_ref()
             .filter(|dialog| dialog.kind == DialogKind::Form)
             .map(|dialog| dialog.session_id.as_str())
+    }
+
+    /// Explicit session/location owner of the open form.
+    #[must_use]
+    pub fn form_owner(&self) -> Option<&FormOwner> {
+        self.dialog
+            .as_ref()
+            .filter(|dialog| dialog.kind == DialogKind::Form)
+            .and_then(|_| self.form_owner.as_ref())
+    }
+
+    #[must_use]
+    pub fn form_is_global(&self) -> bool {
+        matches!(self.form_owner(), Some(FormOwner::Location { .. }))
+    }
+
+    #[must_use]
+    pub fn form_location(&self) -> Option<&str> {
+        match self.form_owner()? {
+            FormOwner::Location { location } => Some(location),
+            FormOwner::Session { .. } => None,
+        }
     }
 
     /// FORM-003..FORM-008: route one key into the live form model
@@ -4459,6 +4528,7 @@ impl DialogView {
         self.pending_attempt = 0;
         self.reject_stage = None;
         self.permission_save = Vec::new();
+        self.form_owner = None;
     }
 
     fn reconcile_closed_route(&mut self, route: ModalRoute) -> ModalRoute {
@@ -6214,6 +6284,13 @@ pub mod form_overlay {
                     }
                     true
                 }
+                FormKey::Submit => {
+                    // Cmd/Ctrl+Enter is the explicit form submit chord. It
+                    // runs the same validation/review path as Enter on the
+                    // confirmation tab, even while a text editor is focused.
+                    let _ = self.submit();
+                    true
+                }
                 FormKey::Enter => {
                     if self.confirm() {
                         let _ = self.submit();
@@ -6432,6 +6509,8 @@ pub mod form_overlay {
     pub enum FormKey {
         Char(char),
         Space,
+        /// Explicit Cmd/Ctrl+Enter submit from any field/editor state.
+        Submit,
         Up { visual_row: usize },
         Down,
         Left,

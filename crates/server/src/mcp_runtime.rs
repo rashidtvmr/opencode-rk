@@ -1,15 +1,20 @@
-//! Real bounded local MCP stdio lifecycle.
+//! Real bounded local MCP stdio lifecycle, including server elicitation.
 //!
-//! This module owns one argv-direct child per configured server.  It performs
-//! the MCP initialize/tools/list handshake before exposing `connected` and
-//! keeps the discovered schemas private to the daemon.  The HTTP projection
-//! may expose bounded tool metadata, but never command arguments or env.
+//! One argv-direct child belongs to one configured server. The daemon captures
+//! bounded `elicitation/create` requests, projects them into the real
+//! location-global `FormService`, and answers/rejects the original JSON-RPC id
+//! exactly once after the form reaches a terminal state.
 #![forbid(unsafe_code)]
 
+use crate::{
+    event_bus::{EventBus, ServerEvent},
+    form_http::{FormCompletion, FormService, MAX_FIELDS, MAX_FORM_BYTES},
+};
+use opencode_rk_contracts::{FormField, FormId, FormInfo, FormOwner, FormStatus};
 use opencode_rk_security::{Decision, OperationIntent, PermissionBroker, SecurityPolicy};
 use serde_json::{Value, json};
-use std::{collections::HashMap, fmt, path::PathBuf, process::Stdio, sync::{Arc, atomic::{AtomicBool, Ordering}}};
-use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::{Child, ChildStdin, ChildStdout, Command}, sync::{Mutex, Semaphore}, time::{Duration, timeout}};
+use std::{collections::{BTreeMap, HashMap}, fmt, future::Future, path::PathBuf, process::Stdio, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use tokio::{io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::{Child, ChildStdin, ChildStdout, Command}, sync::{Mutex, Semaphore}, time::{timeout, Instant}};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_TOOLS: usize = 128;
@@ -18,6 +23,9 @@ pub const MAX_NOTIFICATIONS_SKIPPED: usize = 32;
 pub const MAX_TOOL_NAME_CHARS: usize = 128;
 /// Cap on captured, still-unanswered server→client requests.
 pub const MAX_PENDING_REQUESTS: usize = 8;
+/// The tool wait covers the form's complete bounded lifetime plus transport
+/// slack; individual stdio writes/reads still retain `IO_TIMEOUT` at callers.
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(305);
 
 #[derive(Clone, Debug)]
 pub struct LocalConfig {
@@ -33,12 +41,40 @@ pub struct DiscoveredTool {
     pub input_schema: Value,
 }
 
-/// One server→client JSON-RPC request captured while waiting for an
-/// outbound response (e.g. an MCP `elicitation/create` ask). Keeping the
-/// id and params bounded makes the request answerable instead of fatal.
+/// JSON-RPC request ids are echoed byte-for-byte at the value level. MCP
+/// permits both numbers and strings; reducing them to `u64` would answer a
+/// different request.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum RequestId {
+    Number(u64),
+    String(String),
+}
+
+impl RequestId {
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Number(id) => json!(id),
+            Self::String(id) => Value::String(id.clone()),
+        }
+    }
+}
+
+impl From<u64> for RequestId {
+    fn from(value: u64) -> Self { Self::Number(value) }
+}
+
+impl PartialEq<u64> for RequestId {
+    fn eq(&self, other: &u64) -> bool {
+        matches!(self, Self::Number(id) if id == other)
+    }
+}
+
+/// One bounded server→client request captured while an outbound response is in
+/// flight. The original id and params remain private to the daemon until the
+/// form broker resolves them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingRequest {
-    pub id: u64,
+    pub id: RequestId,
     pub method: String,
     pub params: Value,
 }
@@ -48,9 +84,7 @@ pub enum RuntimeError {
     Denied(String),
     Process(String),
     Protocol(String),
-    /// The peer rejected the handshake because credentials are required.
     NeedsAuth(String),
-    /// The peer requires OAuth dynamic client registration before login.
     NeedsClientRegistration(String),
     Timeout,
 }
@@ -70,6 +104,83 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+/// Per-connect bridge to the owning router. It is propagated through a Tokio
+/// task-local by `server::connect_mcp_with_form_bridge`, never through a
+/// process-global static, so independent routers/locations cannot leak forms.
+#[derive(Clone)]
+pub(crate) struct FormBridge {
+    forms: FormService,
+    events: EventBus,
+    location: String,
+}
+
+tokio::task_local! {
+    static FORM_BRIDGE: Option<FormBridge>;
+}
+
+impl FormBridge {
+    pub(crate) fn new(forms: FormService, events: EventBus, location: String) -> Result<Self, crate::ApiFailure> {
+        crate::form_http::validate_location(&location)?;
+        Ok(Self { forms, events, location })
+    }
+
+    async fn capture(&self, runtime: McpRuntime, request: PendingRequest) -> Result<(), RuntimeError> {
+        let form = match elicitation_form(&request.params, &self.location) {
+            Ok(form) => form,
+            Err(_) => {
+                runtime.reject_request(request.id, -32602, "invalid elicitation/create params").await?;
+                return Ok(());
+            }
+        };
+        let form_id = form.id.clone();
+        let request_id = request.id.clone();
+        let response_runtime = runtime.clone();
+        let completion: FormCompletion = Arc::new(move |detail: opencode_rk_contracts::FormDetail| {
+            let runtime = response_runtime.clone();
+            tokio::spawn(async move {
+                match detail.state.status {
+                    FormStatus::Answered => {
+                        let content = detail.state.answer.unwrap_or_default();
+                        let _ = runtime.answer_request(
+                            request_id.clone(),
+                            json!({"action":"accept","content":content}),
+                        ).await;
+                    }
+                    FormStatus::Cancelled => {
+                        let message = detail.state.message.unwrap_or_else(|| "cancelled".into());
+                        let _ = runtime.reject_request(request_id.clone(), -32800, &message).await;
+                    }
+                    FormStatus::Pending => {}
+                }
+            });
+        });
+        match self.forms.create_global(form, completion) {
+            Ok(detail) => {
+                let _ = self.events.publish(ServerEvent::FormCreated { form: detail.form });
+                Ok(())
+            }
+            Err(error) => {
+                let message = if error.status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+                    "form capacity reached"
+                } else {
+                    "unable to create elicitation form"
+                };
+                runtime.reject_request(request.id, -32603, message).await?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Scope one MCP connect attempt to its router-owned form service. The scope
+/// is read by `McpRuntime::connect` before the runtime escapes the request.
+pub(crate) async fn with_form_bridge<F>(bridge: Option<FormBridge>, future: F) -> F::Output
+where
+    F: Future,
+{
+    FORM_BRIDGE.scope(bridge, future).await
+}
+
 struct Connection {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
@@ -78,6 +189,7 @@ struct Connection {
     next_id: Mutex<u64>,
     pending: Mutex<Vec<PendingRequest>>,
     active: AtomicBool,
+    form_bridge: Option<FormBridge>,
 }
 
 impl Drop for Connection {
@@ -111,7 +223,15 @@ impl McpRuntime {
         let mut child = command.spawn().map_err(|e| RuntimeError::Process(e.to_string()))?;
         let stdin = child.stdin.take().ok_or_else(|| RuntimeError::Process("missing MCP stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| RuntimeError::Process("missing MCP stdout".into()))?;
-        let runtime = Self { connection: Arc::new(Connection { child: Mutex::new(child), stdin: Mutex::new(stdin), stdout: Mutex::new(BufReader::new(stdout)), serial: Semaphore::new(1), next_id: Mutex::new(0), pending: Mutex::new(Vec::new()), active: AtomicBool::new(true) }), tools: Arc::new(Vec::new()) };
+        let form_bridge = FORM_BRIDGE.try_with(|bridge| (*bridge).clone()).ok().flatten();
+        let runtime = Self {
+            connection: Arc::new(Connection {
+                child: Mutex::new(child), stdin: Mutex::new(stdin), stdout: Mutex::new(BufReader::new(stdout)),
+                serial: Semaphore::new(1), next_id: Mutex::new(0), pending: Mutex::new(Vec::new()),
+                active: AtomicBool::new(true), form_bridge,
+            }),
+            tools: Arc::new(Vec::new()),
+        };
         runtime.handshake().await
     }
 
@@ -126,7 +246,9 @@ impl McpRuntime {
                 return Err(classify_handshake_error(error));
             }
         };
-        if init_result.get("protocolVersion").and_then(Value::as_str).is_none() || init_result.get("capabilities").and_then(Value::as_object).is_none() { return Err(RuntimeError::Protocol("invalid initialize result".into())); }
+        if init_result.get("protocolVersion").and_then(Value::as_str).is_none() || init_result.get("capabilities").and_then(Value::as_object).is_none() {
+            return Err(RuntimeError::Protocol("invalid initialize result".into()));
+        }
         self.notify(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})).await?;
         let mut cursor = None;
         let mut rows_all = Vec::new();
@@ -148,22 +270,30 @@ impl McpRuntime {
             if !schema.is_object() { return Err(RuntimeError::Protocol("tool schema must be an object".into())); }
             Ok(DiscoveredTool { name: name.to_owned(), description: row.get("description").and_then(Value::as_str).unwrap_or("").chars().take(2048).collect(), input_schema: schema })
         }).collect::<Result<Vec<_>, RuntimeError>>()?;
-        if tools.windows(2).any(|pair| pair[0].name == pair[1].name) || { let mut names = tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(); names.sort_unstable(); names.windows(2).any(|p| p[0] == p[1]) } { return Err(RuntimeError::Protocol("duplicate MCP tool name".into())); }
+        if tools.windows(2).any(|pair| pair[0].name == pair[1].name) || { let mut names = tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(); names.sort_unstable(); names.windows(2).any(|p| p[0] == p[1]) } {
+            return Err(RuntimeError::Protocol("duplicate MCP tool name".into()));
+        }
         self.tools = Arc::new(tools);
         drop(_permit);
         Ok(self)
     }
 
     async fn id(&self) -> u64 { let mut id = self.connection.next_id.lock().await; *id = id.saturating_add(1); *id }
-    async fn notify(&self, value: Value) -> Result<(), RuntimeError> { timeout(IO_TIMEOUT, self.write(value)).await.map_err(|_| RuntimeError::Timeout)??; Ok(()) }
-    async fn request(&self, value: Value, expected_id: u64) -> Result<Value, RuntimeError> { timeout(IO_TIMEOUT, async { self.write(value).await?; self.read_response(expected_id).await }).await.map_err(|_| RuntimeError::Timeout)? }
+    async fn notify(&self, value: Value) -> Result<(), RuntimeError> {
+        timeout(IO_TIMEOUT, self.write(value)).await.map_err(|_| RuntimeError::Timeout)??;
+        Ok(())
+    }
+    async fn request(&self, value: Value, expected_id: u64) -> Result<Value, RuntimeError> {
+        self.request_with_timeout(value, expected_id, IO_TIMEOUT).await
+    }
+    async fn request_with_timeout(&self, value: Value, expected_id: u64, duration: Duration) -> Result<Value, RuntimeError> {
+        timeout(duration, async { self.write(value).await?; self.read_response(expected_id).await }).await.map_err(|_| RuntimeError::Timeout)?
+    }
     async fn write(&self, value: Value) -> Result<(), RuntimeError> {
         if !self.connection.active.load(Ordering::Acquire) { return Err(RuntimeError::Process("MCP connection is closed".into())); }
         let body = serde_json::to_vec(&value).map_err(|e| RuntimeError::Protocol(e.to_string()))?;
         if body.len() > MAX_FRAME_BYTES { return Err(RuntimeError::Protocol("frame too large".into())); }
         let mut stdin = self.connection.stdin.lock().await;
-        // MCP stdio uses newline-delimited JSON. Content-Length is accepted
-        // only on input for compatibility with older local fixtures.
         stdin.write_all(&body).await.map_err(|e| RuntimeError::Process(e.to_string()))?;
         stdin.write_all(b"\n").await.map_err(|e| RuntimeError::Process(e.to_string()))?;
         stdin.flush().await.map_err(|e| RuntimeError::Process(e.to_string()))
@@ -177,30 +307,37 @@ impl McpRuntime {
                 FrameRoute::Notification => {}
                 FrameRoute::ServerRequest(request) => {
                     let mut pending = self.connection.pending.lock().await;
-                    queue_request(&mut pending, request)?;
+                    queue_request(&mut pending, request.clone())?;
+                    drop(pending);
+                    if request.method == "elicitation/create" {
+                        let Some(bridge) = self.connection.form_bridge.clone() else {
+                            self.reject_request(request.id, -32603, "form broker unavailable").await?;
+                            continue;
+                        };
+                        bridge.capture(self.clone(), request).await?;
+                    } else {
+                        self.reject_request(request.id, -32601, "server request method not supported").await?;
+                    }
                 }
             }
         }
         Err(RuntimeError::Protocol("too many MCP notifications".into()))
     }
     pub fn tools(&self) -> &[DiscoveredTool] { &self.tools }
-    /// Snapshot of captured, still-unanswered server→client requests so a
-    /// form/answer broker can surface them and respond while an outbound
-    /// request is in flight.
+    /// Snapshot of captured, still-unanswered server→client requests.
     pub async fn pending_requests(&self) -> Vec<PendingRequest> { self.connection.pending.lock().await.clone() }
-    /// Answer one captured server→client request with a JSON-RPC `result`
-    /// (e.g. `{"action":"accept","content":{...}}` for an elicitation ask).
-    /// Transport plumbing only: the caller owns the answer decision. Takes
-    /// no `serial` permit on purpose — the in-flight outbound request holds
-    /// it while the child waits for this answer.
-    pub async fn answer_request(&self, id: u64, result: Value) -> Result<(), RuntimeError> {
-        self.respond(id, answer_frame(id, result)).await
+    /// Answer one captured request. Removal from `pending` happens before the
+    /// write, so concurrent duplicate answers cannot emit two JSON-RPC replies.
+    pub async fn answer_request(&self, id: impl Into<RequestId>, result: Value) -> Result<(), RuntimeError> {
+        let id = id.into();
+        self.respond(id.clone(), answer_frame(id, result)).await
     }
     /// Answer one captured request with a JSON-RPC error (decline/cancel).
-    pub async fn reject_request(&self, id: u64, code: i64, message: &str) -> Result<(), RuntimeError> {
-        self.respond(id, reject_frame(id, code, message)).await
+    pub async fn reject_request(&self, id: impl Into<RequestId>, code: i64, message: &str) -> Result<(), RuntimeError> {
+        let id = id.into();
+        self.respond(id.clone(), reject_frame(id, code, message)).await
     }
-    async fn respond(&self, id: u64, frame: Value) -> Result<(), RuntimeError> {
+    async fn respond(&self, id: RequestId, frame: Value) -> Result<(), RuntimeError> {
         {
             let mut pending = self.connection.pending.lock().await;
             let at = pending.iter().position(|request| request.id == id).ok_or_else(|| RuntimeError::Protocol("unknown MCP request id".into()))?;
@@ -209,19 +346,16 @@ impl McpRuntime {
         timeout(IO_TIMEOUT, self.write(frame)).await.map_err(|_| RuntimeError::Timeout)??;
         Ok(())
     }
-    /// Invoke one previously discovered tool through the owned MCP child.
-    /// This is only transport plumbing: the caller must perform the normal
-    /// server permission-broker decision before calling it.
+    /// Invoke one discovered tool. The caller owns the normal permission
+    /// decision; this method is transport plumbing only.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, RuntimeError> {
         if !self.connection.active.load(Ordering::Acquire) { return Err(RuntimeError::Process("MCP connection is closed".into())); }
-        if !self.tools.iter().any(|tool| tool.name == name) {
-            return Err(RuntimeError::Protocol("unknown MCP tool".into()));
-        }
+        if !self.tools.iter().any(|tool| tool.name == name) { return Err(RuntimeError::Protocol("unknown MCP tool".into())); }
         let encoded = serde_json::to_vec(&arguments).map_err(|e| RuntimeError::Protocol(e.to_string()))?;
         if encoded.len() > MAX_FRAME_BYTES { return Err(RuntimeError::Protocol("tool arguments too large".into())); }
         let permit = timeout(IO_TIMEOUT, self.connection.serial.acquire()).await.map_err(|_| RuntimeError::Timeout)?.map_err(|_| RuntimeError::Process("connection closed".into()))?;
         let id = self.id().await;
-        let response = self.request(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}), id).await?;
+        let response = self.request_with_timeout(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}}), id, TOOL_TIMEOUT).await?;
         drop(permit);
         let bytes = serde_json::to_vec(&response).map_err(|e| RuntimeError::Protocol(e.to_string()))?;
         if bytes.len() > MAX_FRAME_BYTES { return Err(RuntimeError::Protocol("tool result too large".into())); }
@@ -236,10 +370,8 @@ impl McpRuntime {
     }
 }
 
-/// Convert the bounded, peer-provided handshake reason into the two statuses
-/// understood by the upstream MCP dialog.  This intentionally matches only
-/// authentication/registration vocabulary; all other protocol failures stay
-/// ordinary `failed` errors and are never promoted to a sign-in gate.
+/// Convert the bounded handshake reason into the two statuses understood by
+/// the upstream MCP dialog. Other failures remain ordinary protocol errors.
 fn classify_handshake_error(message: &str) -> RuntimeError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("client registration") || lower.contains("dynamic registration") {
@@ -255,9 +387,6 @@ fn classify_handshake_error(message: &str) -> RuntimeError {
     }
 }
 
-/// Routing decision for one inbound frame. A frame with a non-expected id
-/// and a `method` is a server→client request: it must be answerable, not
-/// fatal. Only genuine foreign responses remain protocol errors.
 #[derive(Debug)]
 enum FrameRoute {
     Expected,
@@ -267,15 +396,31 @@ enum FrameRoute {
 
 fn route_frame(value: &Value, expected_id: u64) -> Result<FrameRoute, RuntimeError> {
     if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") { return Err(RuntimeError::Protocol("invalid jsonrpc version".into())); }
-    match value.get("id").and_then(Value::as_u64) {
-        Some(id) if id == expected_id => Ok(FrameRoute::Expected),
-        Some(id) if value.get("method").is_some() => {
-            let method = value.get("method").and_then(Value::as_str).filter(|m| !m.is_empty()).ok_or_else(|| RuntimeError::Protocol("request method missing".into()))?;
-            Ok(FrameRoute::ServerRequest(PendingRequest { id, method: method.to_owned(), params: value.get("params").cloned().unwrap_or(Value::Null) }))
+    match value.get("id") {
+        Some(Value::Number(id)) if id.as_u64() == Some(expected_id) => Ok(FrameRoute::Expected),
+        Some(Value::Number(id)) if value.get("method").is_some() => {
+            let id = id.as_u64().ok_or_else(|| RuntimeError::Protocol("invalid MCP request id".into()))?;
+            server_request_frame(value, RequestId::Number(id))
         }
+        Some(Value::String(id)) if value.get("method").is_some() => {
+            if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+                return Err(RuntimeError::Protocol("invalid MCP request id".into()));
+            }
+            server_request_frame(value, RequestId::String(id.clone()))
+        }
+        Some(Value::String(_)) => Err(RuntimeError::Protocol("unexpected response id".into())),
+        Some(_) if value.get("method").is_some() => Err(RuntimeError::Protocol("invalid MCP request id".into())),
         Some(_) => Err(RuntimeError::Protocol("unexpected response id".into())),
         None => Ok(FrameRoute::Notification),
     }
+}
+
+fn server_request_frame(value: &Value, id: RequestId) -> Result<FrameRoute, RuntimeError> {
+    let method = value.get("method").and_then(Value::as_str).filter(|m| !m.is_empty()).ok_or_else(|| RuntimeError::Protocol("request method missing".into()))?;
+    let params = value.get("params").cloned().unwrap_or(Value::Null);
+    let bytes = serde_json::to_vec(&params).map_err(|error| RuntimeError::Protocol(error.to_string()))?;
+    if bytes.len() > MAX_FRAME_BYTES { return Err(RuntimeError::Protocol("request params too large".into())); }
+    Ok(FrameRoute::ServerRequest(PendingRequest { id, method: method.to_owned(), params }))
 }
 
 fn queue_request(queue: &mut Vec<PendingRequest>, request: PendingRequest) -> Result<(), RuntimeError> {
@@ -285,8 +430,75 @@ fn queue_request(queue: &mut Vec<PendingRequest>, request: PendingRequest) -> Re
     Ok(())
 }
 
-fn answer_frame(id: u64, result: Value) -> Value { json!({"jsonrpc":"2.0","id":id,"result":result}) }
-fn reject_frame(id: u64, code: i64, message: &str) -> Value { json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}) }
+fn answer_frame(id: impl Into<RequestId>, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into().to_value(),"result":result})
+}
+fn reject_frame(id: impl Into<RequestId>, code: i64, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id.into().to_value(),"error":{"code":code,"message":message}})
+}
+
+/// Project the bounded MCP elicitation schema into the same `FormInfo` model
+/// consumed by session question forms and the native CLI. Primitive field
+/// types, enum-backed choices, defaults, constraints, conditional `when`, and
+/// explicit external-action fields are preserved rather than flattened.
+fn elicitation_form(params: &Value, location: &str) -> Result<FormInfo, RuntimeError> {
+    let params = params.as_object().ok_or_else(|| RuntimeError::Protocol("elicitation params must be an object".into()))?;
+    let message = params.get("message").and_then(Value::as_str).filter(|message| !message.is_empty()).ok_or_else(|| RuntimeError::Protocol("elicitation message missing".into()))?;
+    if message.len() > 4096 { return Err(RuntimeError::Protocol("elicitation message too large".into())); }
+    let schema = params.get("requestedSchema").and_then(Value::as_object).ok_or_else(|| RuntimeError::Protocol("requestedSchema missing".into()))?;
+    let properties = schema.get("properties").and_then(Value::as_object).ok_or_else(|| RuntimeError::Protocol("requestedSchema.properties missing".into()))?;
+    if properties.is_empty() || properties.len() > MAX_FIELDS { return Err(RuntimeError::Protocol("invalid elicitation field count".into())); }
+    let required = schema.get("required").and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    let mut fields = Vec::with_capacity(properties.len());
+    for (key, raw) in properties {
+        if key.is_empty() || key.len() > 128 || key.chars().any(char::is_control) { return Err(RuntimeError::Protocol("invalid elicitation field key".into())); }
+        let raw = raw.as_object().ok_or_else(|| RuntimeError::Protocol("elicitation field schema must be an object".into()))?;
+        let mut properties = raw.clone();
+        let field_type = match raw.get("type") {
+            Some(Value::String(kind)) if matches!(kind.as_str(), "string"|"number"|"integer"|"boolean"|"external") => kind.clone(),
+            Some(Value::String(kind)) if kind == "array" => "multiselect".into(),
+            _ => return Err(RuntimeError::Protocol("unsupported elicitation field type".into())),
+        };
+        if field_type == "multiselect" {
+            let items = raw.get("items").and_then(Value::as_object).ok_or_else(|| RuntimeError::Protocol("multiselect items missing".into()))?;
+            if !matches!(items.get("type").and_then(Value::as_str), Some("string"|"number"|"integer")) {
+                return Err(RuntimeError::Protocol("unsupported multiselect item type".into()));
+            }
+            if let Some(enum_values) = items.get("enum").and_then(Value::as_array) {
+                let options = enum_values.iter().map(|value| {
+                    let text = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+                    json!({"value":text,"label":text})
+                }).collect::<Vec<_>>();
+                properties.insert("options".into(), Value::Array(options));
+            }
+        } else if let Some(enum_values) = raw.get("enum").and_then(Value::as_array) {
+            let options = enum_values.iter().map(|value| {
+                let text = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+                json!({"value":text,"label":text})
+            }).collect::<Vec<_>>();
+            properties.insert("options".into(), Value::Array(options));
+        }
+        let is_required = required.iter().copied().any(|required_key| required_key == key);
+        properties.insert("required".into(), Value::Bool(is_required));
+        fields.push(FormField { key: key.clone(), field_type, properties: properties.into_iter().collect::<BTreeMap<_, _>>() });
+    }
+    let title = params.get("title").and_then(Value::as_str).filter(|title| !title.is_empty()).unwrap_or("Input requested");
+    if title.len() > 512 { return Err(RuntimeError::Protocol("elicitation title too large".into())); }
+    let metadata = BTreeMap::from([
+        ("kind".into(), Value::String("elicitation".into())),
+        ("message".into(), Value::String(message.to_owned())),
+    ]);
+    let form = FormInfo {
+        id: FormId::generate(),
+        session_id: String::new(),
+        title: title.to_owned(),
+        metadata: Some(metadata),
+        fields,
+    }.with_owner(FormOwner::Location { location: location.to_owned() });
+    let bytes = serde_json::to_vec(&form).map_err(|error| RuntimeError::Protocol(error.to_string()))?;
+    if bytes.len() > MAX_FORM_BYTES { return Err(RuntimeError::Protocol("elicitation form too large".into())); }
+    Ok(form)
+}
 
 async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Value, RuntimeError> {
     let mut line = Vec::new();
@@ -309,6 +521,10 @@ async fn read_frame<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Value, Ru
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencode_rk_contracts::{FormDetail, FormReply};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
 
     #[test]
     fn server_request_frame_is_captured_not_fatal() {
@@ -324,6 +540,13 @@ mod tests {
     }
 
     #[test]
+    fn string_request_id_is_preserved() {
+        let frame = json!({"jsonrpc":"2.0","id":"request-alpha","method":"elicitation/create","params":{}});
+        assert!(matches!(route_frame(&frame, 1).unwrap(), FrameRoute::ServerRequest(request) if request.id == RequestId::String("request-alpha".into())));
+        assert_eq!(answer_frame(RequestId::String("request-alpha".into()), json!({"action":"accept"})), json!({"jsonrpc":"2.0","id":"request-alpha","result":{"action":"accept"}}));
+    }
+
+    #[test]
     fn expected_notification_and_foreign_response_route_as_before() {
         assert!(matches!(route_frame(&json!({"jsonrpc":"2.0","id":7,"result":{}}), 7).unwrap(), FrameRoute::Expected));
         assert!(matches!(route_frame(&json!({"jsonrpc":"2.0","method":"notifications/message","params":{}}), 7).unwrap(), FrameRoute::Notification));
@@ -334,12 +557,12 @@ mod tests {
     fn pending_queue_is_bounded_and_ids_stay_unique() {
         let mut queue = Vec::new();
         for id in 0..MAX_PENDING_REQUESTS as u64 {
-            queue_request(&mut queue, PendingRequest { id, method: "elicitation/create".into(), params: Value::Null }).unwrap();
+            queue_request(&mut queue, PendingRequest { id: RequestId::Number(id), method: "elicitation/create".into(), params: Value::Null }).unwrap();
         }
-        assert!(queue_request(&mut queue, PendingRequest { id: 99, method: "elicitation/create".into(), params: Value::Null }).is_err());
+        assert!(queue_request(&mut queue, PendingRequest { id: RequestId::Number(99), method: "elicitation/create".into(), params: Value::Null }).is_err());
         queue.clear();
-        queue_request(&mut queue, PendingRequest { id: 3, method: "elicitation/create".into(), params: Value::Null }).unwrap();
-        assert!(queue_request(&mut queue, PendingRequest { id: 3, method: "elicitation/create".into(), params: Value::Null }).is_err());
+        queue_request(&mut queue, PendingRequest { id: RequestId::Number(3), method: "elicitation/create".into(), params: Value::Null }).unwrap();
+        assert!(queue_request(&mut queue, PendingRequest { id: RequestId::Number(3), method: "elicitation/create".into(), params: Value::Null }).is_err());
     }
 
     #[test]
@@ -354,4 +577,125 @@ mod tests {
         assert!(matches!(classify_handshake_error("dynamic client registration required"), RuntimeError::NeedsClientRegistration(_)));
         assert!(matches!(classify_handshake_error("bad protocol"), RuntimeError::Protocol(_)));
     }
+
+    #[test]
+    fn elicitation_schema_projects_all_native_field_kinds_and_owner() {
+        let form = elicitation_form(&json!({
+            "title":"MCP input",
+            "message":"Choose values",
+            "requestedSchema":{
+                "type":"object",
+                "required":["name"],
+                "properties":{
+                    "name":{"type":"string","title":"Name","default":"Ada","minLength":2},
+                    "amount":{"type":"number","minimum":0},
+                    "count":{"type":"integer","default":2},
+                    "agree":{"type":"boolean","default":true},
+                    "topics":{"type":"array","items":{"type":"string","enum":["a","b"]},"default":["a"]},
+                    "approve":{"type":"external","url":"https://example.test/approve"},
+                    "hidden":{"type":"string","when":[{"key":"agree","value":true}]}
+                }
+            }
+        }), "/projects/alpha").unwrap();
+        assert_eq!(form.owner(), FormOwner::Location { location: "/projects/alpha".into() });
+        assert_eq!(form.fields.iter().map(|field| field.field_type.as_str()).collect::<Vec<_>>(), vec!["string","number","integer","boolean","multiselect","external","string"]);
+        assert_eq!(form.fields[0].properties.get("default"), Some(&json!("Ada")));
+        assert_eq!(form.fields[0].properties.get("required"), Some(&json!(true)));
+        assert_eq!(form.fields[4].properties.get("options"), Some(&json!([{"value":"a","label":"a"},{"value":"b","label":"b"}])));
+        assert_eq!(form.metadata.as_ref().unwrap().get("message"), Some(&json!("Choose values")));
+    }
+
+    fn fake_mcp_fixture(dir: &std::path::Path) -> (String, String) {
+        let script = dir.join("fake-elicitation-mcp.sh");
+        let capture = dir.join("captured-reply.jsonl");
+        let source = r###"#!/bin/sh
+set -eu
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"initialize"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake-elicitation\",\"version\":\"1\"}}}"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"ask\",\"description\":\"ask\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":"request-alpha","method":"elicitation/create","params":{"title":"MCP input","message":"Choose values","requestedSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string","title":"Name","default":"Ada"},"amount":{"type":"number"},"count":{"type":"integer"},"agree":{"type":"boolean"},"topics":{"type":"array","items":{"type":"string","enum":["a","b"]}},"approve":{"type":"external","url":"https://example.test/approve"}}}}}'
+      IFS= read -r reply
+      printf '%s\n' "$reply" >> "$CAPTURE_FILE"
+      printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}"
+      ;;
+  esac
+done
+"###;
+        std::fs::write(&script, source).unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        (script.to_string_lossy().into_owned(), capture.to_string_lossy().into_owned())
+    }
+
+    async fn wait_for_form(forms: &FormService, location: &str) -> FormDetail {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(form) = forms.list_location(location).unwrap().into_iter().next() {
+                return forms.get_location(location, &form.id).unwrap();
+            }
+            assert!(Instant::now() < deadline, "fake MCP elicitation was not projected into FormService");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_mcp_accept_reply_resolves_original_string_id_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, capture) = fake_mcp_fixture(dir.path());
+        let forms = FormService::default();
+        let events = EventBus::new(8);
+        let mut created = events.subscribe(Some(crate::event_bus::EventKind::FormCreated));
+        let bridge = FormBridge::new(forms.clone(), events, "/projects/alpha".into()).unwrap();
+        let runtime = with_form_bridge(Some(bridge), McpRuntime::connect(LocalConfig {
+            command: "/bin/sh".into(), args: vec![script], environment: HashMap::from([("CAPTURE_FILE".into(), capture.clone())]),
+        }, dir.path().to_path_buf())).await.unwrap();
+        let call_runtime = runtime.clone();
+        let call = tokio::spawn(async move { call_runtime.call_tool("ask", json!({})).await });
+        let form = wait_for_form(&forms, "/projects/alpha").await;
+        assert_eq!(form.form.fields.len(), 6);
+        assert_eq!(runtime.pending_requests().await[0].id, RequestId::String("request-alpha".into()));
+        let ServerEvent::FormCreated { form: event_form } = created.recv().await.unwrap() else { panic!("wrong event") };
+        assert_eq!(event_form.id, form.form.id);
+        let reply = FormReply { answer: BTreeMap::from([
+            ("name".into(), json!("Ada")), ("amount".into(), json!(2.5)), ("count".into(), json!(2)),
+            ("agree".into(), json!(true)), ("topics".into(), json!(["a","b"])), ("approve".into(), json!(true)),
+        ]) };
+        assert!(forms.reply_location("/projects/alpha", &form.form.id, reply).unwrap());
+        call.await.unwrap().unwrap();
+        let captured: Value = serde_json::from_str(&std::fs::read_to_string(capture).unwrap().trim()).unwrap();
+        assert_eq!(captured, json!({"jsonrpc":"2.0","id":"request-alpha","result":{"action":"accept","content":{"name":"Ada","amount":2.5,"count":2,"agree":true,"topics":["a","b"],"approve":true}}}));
+        assert!(runtime.pending_requests().await.is_empty());
+        assert_eq!(forms.reply_location("/projects/alpha", &form.form.id, FormReply { answer: BTreeMap::new() }).unwrap_err().status, axum::http::StatusCode::CONFLICT);
+        assert!(runtime.answer_request(RequestId::String("request-alpha".into()), json!({})).await.is_err(), "late runtime answer is rejected");
+        runtime.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_mcp_cancel_rejects_original_id_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, capture) = fake_mcp_fixture(dir.path());
+        let forms = FormService::default();
+        let bridge = FormBridge::new(forms.clone(), EventBus::new(8), "/projects/alpha".into()).unwrap();
+        let runtime = with_form_bridge(Some(bridge), McpRuntime::connect(LocalConfig {
+            command: "/bin/sh".into(), args: vec![script], environment: HashMap::from([("CAPTURE_FILE".into(), capture.clone())]),
+        }, dir.path().to_path_buf())).await.unwrap();
+        let call_runtime = runtime.clone();
+        let call = tokio::spawn(async move { call_runtime.call_tool("ask", json!({})).await });
+        let form = wait_for_form(&forms, "/projects/alpha").await;
+        assert!(forms.cancel_location("/projects/alpha", &form.form.id, Some("escape".into())).unwrap());
+        call.await.unwrap().unwrap();
+        let captured: Value = serde_json::from_str(&std::fs::read_to_string(capture).unwrap().trim()).unwrap();
+        assert_eq!(captured, json!({"jsonrpc":"2.0","id":"request-alpha","error":{"code":-32800,"message":"escape"}}));
+        assert_eq!(forms.cancel_location("/projects/alpha", &form.form.id, None).unwrap_err().status, axum::http::StatusCode::CONFLICT);
+        runtime.disconnect().await.unwrap();
+    }
+
 }

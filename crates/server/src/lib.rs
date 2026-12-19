@@ -236,7 +236,7 @@ pub fn router_with_events_and_integration(
                 .post(mcp_http::add)
                 .layer(DefaultBodyLimit::max(mcp_http::MAX_ADD_BODY_BYTES)),
         )
-        .route("/api/mcp/{name}/connect", post(mcp_http::connect))
+        .route("/api/mcp/{name}/connect", post(connect_mcp_with_form_bridge))
         .route("/api/mcp/{name}/disconnect", post(mcp_http::disconnect))
         .route(
             "/auth/{provider}",
@@ -338,6 +338,21 @@ pub fn router_with_events_and_integration(
             "/api/session/{id}/form/{form}/reply",
             post(form_http::reply),
         )
+        // Location-global MCP elicitation lifecycle. These routes are real
+        // owner-checked storage operations, not a count-only polling facade.
+        .route(
+            "/api/form/global",
+            get(form_http::global_list).layer(DefaultBodyLimit::max(form_http::MAX_FORM_BYTES)),
+        )
+        .route(
+            "/api/form/global/{form}",
+            get(form_http::global_get).delete(form_http::global_cancel)
+                .layer(DefaultBodyLimit::max(form_http::MAX_FORM_BYTES)),
+        )
+        .route(
+            "/api/form/global/{form}/reply",
+            post(form_http::global_reply).layer(DefaultBodyLimit::max(form_http::MAX_FORM_BYTES)),
+        )
         .fallback(web_assets::serve)
         .layer(axum::extract::Extension(shells))
         .layer(axum::extract::Extension(integration))
@@ -355,6 +370,29 @@ pub fn router_with_events_and_integration(
             )),
         None => app,
     }
+}
+
+/// Connect an MCP child with this router's form store/event bus in task scope.
+/// `McpRuntime::connect` consumes the scope before returning, so elicitations
+/// are bound to the exact per-router service without a process-global broker.
+async fn connect_mcp_with_form_bridge(
+    Extension(registry): Extension<mcp_http::McpStatusRegistry>,
+    Extension(forms): Extension<form_http::FormService>,
+    Extension(events): Extension<event_bus::EventBus>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiFailure> {
+    let location = headers
+        .get("x-opencode-location")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+    let bridge = mcp_http::mcp_runtime::FormBridge::new(forms, events, location)?;
+    mcp_http::mcp_runtime::with_form_bridge(Some(bridge), mcp_http::connect(Extension(registry), Path(name))).await
 }
 
 async fn list_integrations() -> Json<Vec<provider_integration::IntegrationInfo>> {

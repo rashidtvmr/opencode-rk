@@ -9966,6 +9966,7 @@ fn fetch_permission(
 #[derive(Clone, Debug, PartialEq)]
 struct PendingForm {
     id: String,
+    owner: opencode_rk_contracts::FormOwner,
     title: String,
     message: Option<String>,
     fields: Vec<crate::native_view_dialogs::form_overlay::FormField>,
@@ -10100,8 +10101,34 @@ fn form_field_from_contract(
     })
 }
 
-/// FORM-003: parse the `GET /api/session/{id}/form` body. The first pending
-/// form wins; a malformed entry is skipped, never invented.
+/// Decode the explicit wire owner. Legacy session payloads without `owner`
+/// remain readable through `sessionID`; location forms never use a sentinel.
+#[cfg(feature = "native")]
+fn form_owner_from_entry(entry: &serde_json::Value) -> Option<opencode_rk_contracts::FormOwner> {
+    use opencode_rk_contracts::FormOwner;
+    if let Some(owner) = entry.get("owner") {
+        let kind = owner.get("type").and_then(serde_json::Value::as_str)?;
+        return match kind {
+            "session" => {
+                let session_id = owner.get("sessionID").or_else(|| owner.get("sessionId")).and_then(serde_json::Value::as_str)?;
+                (!session_id.is_empty() && session_id.len() <= 128 && !session_id.chars().any(char::is_control))
+                    .then(|| FormOwner::Session { session_id: session_id.to_owned() })
+            }
+            "location" => {
+                let location = owner.get("location").and_then(serde_json::Value::as_str)?;
+                (!location.is_empty() && location.len() <= 4096 && !location.chars().any(char::is_control))
+                    .then(|| FormOwner::Location { location: location.to_owned() })
+            }
+            _ => None,
+        };
+    }
+    let session_id = entry.get("sessionID").or_else(|| entry.get("sessionId")).and_then(serde_json::Value::as_str)?;
+    (!session_id.is_empty() && session_id.len() <= 128 && !session_id.chars().any(char::is_control))
+        .then(|| FormOwner::Session { session_id: session_id.to_owned() })
+}
+
+/// FORM-003: parse a form list body. The first complete pending form wins; a
+/// malformed entry is skipped, never invented or partially rendered.
 #[cfg(feature = "native")]
 fn parse_pending_form(body: &str) -> Result<Option<PendingForm>, String> {
     let value: serde_json::Value = serde_json::from_str(body)
@@ -10111,6 +10138,7 @@ fn parse_pending_form(body: &str) -> Result<Option<PendingForm>, String> {
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "form list is missing the data array".to_owned())?;
     for entry in data {
+        let Some(owner) = form_owner_from_entry(entry) else { continue };
         let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
             continue;
         };
@@ -10139,6 +10167,7 @@ fn parse_pending_form(body: &str) -> Result<Option<PendingForm>, String> {
             .map(str::to_owned);
         return Ok(Some(PendingForm {
             id: id.to_owned(),
+            owner,
             title: title.to_owned(),
             message,
             fields,
@@ -10160,7 +10189,49 @@ fn fetch_pending_form(
         None,
         auth,
     )?;
-    parse_pending_form(&body)
+    let pending = parse_pending_form(&body)?;
+    if let Some(pending) = pending {
+        if pending.owner != opencode_rk_contracts::FormOwner::Session { session_id: session.to_owned() } {
+            return Err("session form list returned a different owner".into());
+        }
+        return Ok(Some(pending));
+    }
+    Ok(None)
+}
+
+/// Percent-encode a real location for the authenticated location-global route.
+#[cfg(feature = "native")]
+fn form_location_query(location: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(location.len().saturating_mul(3));
+    for byte in location.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+#[cfg(feature = "native")]
+fn fetch_global_form(
+    origin: &str,
+    location: &str,
+    auth: Option<&str>,
+) -> Result<Option<PendingForm>, String> {
+    let path = format!("/api/form/global?location={}", form_location_query(location));
+    let body = http_request(origin, "GET", &path, None, auth)?;
+    let pending = parse_pending_form(&body)?;
+    if let Some(pending) = pending {
+        if pending.owner != opencode_rk_contracts::FormOwner::Location { location: location.to_owned() } {
+            return Err("global form list returned a different location owner".into());
+        }
+        return Ok(Some(pending));
+    }
+    Ok(None)
 }
 
 /// FORM-003..FORM-007: convert a resolved answer map into the server
@@ -10222,6 +10293,26 @@ fn post_form_cancel(origin: &str, session: &str, id: &str, auth: Option<&str>) -
     } else {
         Err(format!("form cancel rejected with status {status}"))
     }
+}
+
+#[cfg(feature = "native")]
+fn post_global_form_reply(
+    origin: &str,
+    location: &str,
+    id: &str,
+    answer: &std::collections::BTreeMap<String, crate::native_view_dialogs::form_overlay::FormValue>,
+    auth: Option<&str>,
+) -> Result<(), String> {
+    let path = format!("/api/form/global/{id}/reply?location={}", form_location_query(location));
+    let (_body, status) = http_request_with_status(origin, "POST", &path, Some(&form_reply_body(answer)), auth)?;
+    if (200..300).contains(&status) { Ok(()) } else { Err(format!("global form reply rejected with status {status}")) }
+}
+
+#[cfg(feature = "native")]
+fn post_global_form_cancel(origin: &str, location: &str, id: &str, auth: Option<&str>) -> Result<(), String> {
+    let path = format!("/api/form/global/{id}?location={}", form_location_query(location));
+    let (_body, status) = http_request_with_status(origin, "DELETE", &path, None, auth)?;
+    if (200..300).contains(&status) { Ok(()) } else { Err(format!("global form cancel rejected with status {status}")) }
 }
 
 /// FORM-003..FORM-008: the outcome of routing one key into the live form.
@@ -10304,6 +10395,9 @@ fn form_live_dispatch(
             FormKey::Tab
         }
         native_input_decoder::InputEvent::TabPrevious => FormKey::ShiftTab,
+        native_input_decoder::InputEvent::CtrlJ | native_input_decoder::InputEvent::CmdEnter => {
+            FormKey::Submit
+        }
         native_input_decoder::InputEvent::Byte(13) | native_input_decoder::InputEvent::Byte(10) => {
             FormKey::Enter
         }
@@ -10324,7 +10418,8 @@ fn form_live_dispatch(
     // (`routes/session/form.tsx:513-534`), which is otherwise indistinguishable
     // from navigation. Capture the attempt before the key is consumed.
     let enter_submit_attempt =
-        matches!(key, FormKey::Enter) && view.dialogs.form().is_some_and(|form| form.confirm());
+        matches!(key, FormKey::Submit)
+            || (matches!(key, FormKey::Enter) && view.dialogs.form().is_some_and(|form| form.confirm()));
     let handled = view.dialogs.form_handle_key(key);
     if !handled {
         return (false, None);
@@ -11981,6 +12076,7 @@ fn native_loop(
     // FORM-003..FORM-008: the session-scoped question/form overlay poll and
     // its consumed-on-take drafts keyed by form id (`form.tsx:44-57,72-73`).
     let mut last_form_poll = Instant::now();
+    let mut last_global_form_poll = Instant::now();
     let mut form_error: Option<String> = None;
     let mut form_drafts: std::collections::HashMap<
         String,
@@ -13905,12 +14001,90 @@ fn native_loop(
                 }
             }
         }
+        // LAY-19 V2: poll the authenticated location-global form list even on
+        // Home/no-session. The response is the real FormInfo model (id, owner,
+        // title, message, fields), never a synthetic count or `"global"`
+        // session. A transport failure keeps an already-open form intact.
+        if last_global_form_poll.elapsed() >= Duration::from_millis(500) {
+            last_global_form_poll = Instant::now();
+            let origin = daemon_origin.or_else(|| live.as_ref().map(|snapshot| snapshot.origin.as_str()));
+            if let Some(origin) = origin {
+                match fetch_global_form(origin, &workspace_directory, auth) {
+                    Ok(Some(pending)) => {
+                        form_error = None;
+                        let already_open = view.dialogs.form_is_global()
+                            && view.dialogs.form().map(|form| form.id()) == Some(pending.id.as_str())
+                            && view.dialogs.form_location() == Some(workspace_directory.as_str());
+                        if !already_open {
+                            if view.dialogs.open_kind() == Some(crate::native_view_dialogs::DialogKind::Form) {
+                                let stale_id = view.dialogs.form().map(|form| form.id().to_owned());
+                                if let Some(dismissal) = view.dialogs.form_dismiss(
+                                    crate::native_view_dialogs::form_overlay::DismissReason::Stale,
+                                ) {
+                                    if let (Some(id), Some(draft)) = (stale_id, dismissal.draft) {
+                                        form_drafts.insert(id, draft);
+                                    }
+                                    needs_paint = true;
+                                }
+                            }
+                            // Permissions/other dialogs retain precedence; the
+                            // next poll opens the global form once they close.
+                            if !view.dialogs.is_open() {
+                                let restored = form_drafts.remove(&pending.id);
+                                let result = match restored {
+                                    Some(draft) => view.dialogs.open_global_form_restored(
+                                        pending.id.clone(), workspace_directory.clone(), pending.title.clone(),
+                                        pending.message.clone(), pending.fields.clone(), draft,
+                                    ),
+                                    None => view.dialogs.open_global_form(
+                                        pending.id.clone(), workspace_directory.clone(), pending.title.clone(),
+                                        pending.message.clone(), pending.fields.clone(),
+                                    ),
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        crate::native_debug::event("form.present", serde_json::json!({
+                                            "form_id":pending.id,"owner":"location","location":workspace_directory
+                                        }));
+                                        needs_paint = true;
+                                    }
+                                    Err(error) => form_error = Some(format!("global form dialog: {}", error.code())),
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        form_error = None;
+                        if view.dialogs.form_is_global() {
+                            let id = view.dialogs.form().map(|form| form.id().to_owned());
+                            if let Some(dismissal) = view.dialogs.form_dismiss(
+                                crate::native_view_dialogs::form_overlay::DismissReason::Stale,
+                            ) {
+                                if let (Some(id), Some(draft)) = (id, dismissal.draft) {
+                                    form_drafts.insert(id, draft);
+                                }
+                            }
+                            needs_paint = true;
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("error: global form poll: {error}");
+                        if form_error.as_deref() != Some(message.as_str()) {
+                            form_error = Some(message.clone());
+                            append_transcript(&mut transcript, message);
+                            needs_paint = true;
+                        }
+                    }
+                }
+            }
+        }
         // FORM-003..FORM-008: bounded session form poll (same authenticated
         // client, 500ms cadence). Opens the live question/form overlay for the
         // first pending form; reconciles a form that left the pending list as
         // a stale dismissal that stashes its draft and restores composer
         // focus (`routes/session/form.tsx:44-57,211-228`).
         if !view.dialogs.pending()
+            && !view.dialogs.form_is_global()
             && (binding_active
                 || view.dialogs.is_open()
                 || (session_route && live.is_some()))
@@ -16132,29 +16306,41 @@ fn native_loop(
             match action {
                 Some(FormKeyAction::Submit) => {
                     let answer = view.dialogs.form().and_then(|form| form.resolution().cloned());
+                    let owner = view.dialogs.form_owner().cloned();
                     let session = view.dialogs.form_session_id().map(str::to_owned);
                     let id = view.dialogs.form().map(|form| form.id().to_owned());
                     let mut posted = false;
-                    if let (Some(answer), Some(session), Some(id), Some(snapshot)) =
-                        (answer, session.clone(), id.clone(), live.as_ref())
-                    {
-                        if session == snapshot.session_id {
-                            match post_form_reply(&snapshot.origin, &session, &id, &answer, auth) {
-                                Ok(()) => posted = true,
-                                Err(error) => append_transcript(
-                                    &mut transcript,
-                                    format!("error: form reply: {error}"),
-                                ),
+                    if let (Some(answer), Some(owner), Some(id)) = (answer, owner, id.clone()) {
+                        match owner {
+                            opencode_rk_contracts::FormOwner::Session { session_id } => {
+                                if let Some(snapshot) = live.as_ref() {
+                                    if session_id == snapshot.session_id {
+                                        match post_form_reply(&snapshot.origin, &session_id, &id, &answer, auth) {
+                                            Ok(()) => posted = true,
+                                            Err(error) => append_transcript(&mut transcript, format!("error: form reply: {error}")),
+                                        }
+                                    } else {
+                                        append_transcript(&mut transcript, "error: form reply refused: session mismatch".to_owned());
+                                    }
+                                }
                             }
-                        } else {
-                            append_transcript(
-                                &mut transcript,
-                                "error: form reply refused: session mismatch".to_owned(),
-                            );
+                            opencode_rk_contracts::FormOwner::Location { location } => {
+                                if location == workspace_directory {
+                                    let origin = daemon_origin.or_else(|| live.as_ref().map(|snapshot| snapshot.origin.as_str()));
+                                    if let Some(origin) = origin {
+                                        match post_global_form_reply(origin, &location, &id, &answer, auth) {
+                                            Ok(()) => posted = true,
+                                            Err(error) => append_transcript(&mut transcript, format!("error: global form reply: {error}")),
+                                        }
+                                    }
+                                } else {
+                                    append_transcript(&mut transcript, "error: global form reply refused: location mismatch".to_owned());
+                                }
+                            }
                         }
                     }
-                    // PAR-07: the submit trace the parity harness observes
-                    // (`audit-implementation.md:150`), mirroring `form.present`.
+                    // PAR-07: the submit trace the parity harness observes,
+                    // now carrying the real owner kind instead of a fake id.
                     crate::native_debug::event(
                         "form.submit",
                         serde_json::json!({"form_id":id,"session_id":session,"posted":posted}),
@@ -16178,19 +16364,32 @@ fn native_loop(
                     needs_paint = true;
                 }
                 Some(FormKeyAction::Cancel) => {
-                    let session = view.dialogs.form_session_id().map(str::to_owned);
+                    let owner = view.dialogs.form_owner().cloned();
                     let id = view.dialogs.form().map(|form| form.id().to_owned());
-                    if let (Some(session), Some(id), Some(snapshot)) =
-                        (session, id.clone(), live.as_ref())
-                    {
-                        if session == snapshot.session_id {
-                            if let Err(error) =
-                                post_form_cancel(&snapshot.origin, &session, &id, auth)
-                            {
-                                append_transcript(
-                                    &mut transcript,
-                                    format!("error: form cancel: {error}"),
-                                );
+                    if let (Some(owner), Some(id)) = (owner, id.clone()) {
+                        match owner {
+                            opencode_rk_contracts::FormOwner::Session { session_id } => {
+                                if let Some(snapshot) = live.as_ref() {
+                                    if session_id == snapshot.session_id {
+                                        if let Err(error) = post_form_cancel(&snapshot.origin, &session_id, &id, auth) {
+                                            append_transcript(&mut transcript, format!("error: form cancel: {error}"));
+                                        }
+                                    } else {
+                                        append_transcript(&mut transcript, "error: form cancel refused: session mismatch".to_owned());
+                                    }
+                                }
+                            }
+                            opencode_rk_contracts::FormOwner::Location { location } => {
+                                if location == workspace_directory {
+                                    let origin = daemon_origin.or_else(|| live.as_ref().map(|snapshot| snapshot.origin.as_str()));
+                                    if let Some(origin) = origin {
+                                        if let Err(error) = post_global_form_cancel(origin, &location, &id, auth) {
+                                            append_transcript(&mut transcript, format!("error: global form cancel: {error}"));
+                                        }
+                                    }
+                                } else {
+                                    append_transcript(&mut transcript, "error: global form cancel refused: location mismatch".to_owned());
+                                }
                             }
                         }
                     }
@@ -25185,6 +25384,57 @@ mod form_live_tests {
         .unwrap()
         .is_none());
         assert!(parse_pending_form(r#"{"nope":[]}"#).is_err());
+    }
+
+    #[test]
+    fn lay19v2_parse_global_form_preserves_explicit_location_and_all_types() {
+        let body = r#"{"data":[{"id":"frm_global","owner":{"type":"location","location":"/projects/alpha"},"title":"MCP input","metadata":{"message":"Choose"},"fields":[
+            {"key":"name","type":"string","default":"Ada"},
+            {"key":"amount","type":"number","default":2.5},
+            {"key":"count","type":"integer","default":2},
+            {"key":"agree","type":"boolean","default":true},
+            {"key":"topics","type":"multiselect","default":["a"],"options":[{"value":"a","label":"A"}]},
+            {"key":"approve","type":"external","url":"https://example.test/approve"},
+            {"key":"hidden","type":"string","when":[{"key":"agree","value":true}]}
+        ]}]}"#;
+        let pending = parse_pending_form(body).unwrap().unwrap();
+        assert_eq!(pending.owner, opencode_rk_contracts::FormOwner::Location { location: "/projects/alpha".into() });
+        assert_eq!(pending.message.as_deref(), Some("Choose"));
+        assert_eq!(pending.fields.len(), 7);
+        assert_eq!(pending.fields[0].default, Some(FormValue::Text("Ada".into())));
+        assert_eq!(pending.fields[1].default, Some(FormValue::Number(2.5)));
+        assert_eq!(pending.fields[2].default, Some(FormValue::Number(2.0)));
+        assert_eq!(pending.fields[3].default, Some(FormValue::Bool(true)));
+        assert_eq!(pending.fields[4].default, Some(FormValue::List(vec!["a".into()])));
+        assert_eq!(pending.fields[5].kind, FieldKind::External);
+        assert_eq!(pending.fields[6].when.len(), 1);
+        assert_eq!(form_location_query("/projects/alpha beta/🦀"), "/projects/alpha%20beta%2F%F0%9F%A6%80");
+        let wrong_owner = r#"{"data":[{"id":"frm_global","owner":{"type":"location","location":"/projects/beta"},"title":"T","fields":[{"key":"q","type":"string"}]}]}"#;
+        assert!(parse_pending_form(wrong_owner).unwrap().is_some(), "parser preserves the owner; route matching rejects a different location");
+    }
+
+    #[test]
+    fn lay19v2_cmd_ctrl_enter_submits_real_global_model_and_escape_cancels() {
+        let mut view = new_view();
+        view.dialogs.open_global_form("frm_global", "/projects/alpha", "MCP input", None, vec![
+            FormField::new("name", FieldKind::Text).titled("Name").required().defaulted(FormValue::Text("Ada".into())),
+        ]).unwrap();
+        for event in [native_input_decoder::InputEvent::CmdEnter, native_input_decoder::InputEvent::CtrlJ] {
+            let mut candidate = new_view();
+            candidate.dialogs.open_global_form("frm_global", "/projects/alpha", "MCP input", None, vec![
+                FormField::new("name", FieldKind::Text).titled("Name").required().defaulted(FormValue::Text("Ada".into())),
+            ]).unwrap();
+            let (handled, action) = form_live_dispatch(&mut candidate, &event);
+            assert!(handled);
+            assert_eq!(action, Some(FormKeyAction::Submit));
+            assert_eq!(candidate.dialogs.form().unwrap().resolution().unwrap().get("name"), Some(&FormValue::Text("Ada".into())));
+        }
+        let (handled, action) = form_live_dispatch(&mut view, &native_input_decoder::InputEvent::Escape);
+        assert!(handled);
+        assert_eq!(action, Some(FormKeyAction::Cancel));
+        assert!(!view.dialogs.form_active());
+        view.dialogs.form_dismiss(DismissReason::Cancelled);
+        assert_eq!(view.dialogs.form_owner(), None);
     }
 
     /// FORM-003: the live key dispatch answers a single-select form end-to-end.

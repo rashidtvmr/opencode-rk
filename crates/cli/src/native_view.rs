@@ -207,6 +207,10 @@ pub struct NativeView {
     /// row above the terminal bottom (`routes/home.tsx:109-116`, reduced by
     /// [`crate::native_home::form_overlay`]).
     global_forms: usize,
+    /// Last painted location-global form band `(left, top, width)`. The rows
+    /// themselves live in the returned frame; this publishes the same measured
+    /// geometry for painter/input tests and pointer admission.
+    global_form_band: Option<(u16, u16, u16)>,
     /// CP-22: `currentLocation.error` for the bound session's directory
     /// (`routes/session/index.tsx:1630-1641`), fed by the live loop from the
     /// authenticated session snapshot. The bottom-slot resolver honours it
@@ -1448,6 +1452,7 @@ impl NativeView {
             context_usage_hit: None,
             home_plugins_failed: 0,
             global_forms: 0,
+            global_form_band: None,
             session_location_missing: false,
             rendered_bottom_slot: None,
             composer_variant: None,
@@ -1550,6 +1555,7 @@ impl NativeView {
         self.onboarding_dismiss_hit = None;
         self.footer_hit = None;
         self.context_usage_hit = None;
+        self.global_form_band = None;
         self.live_footer_hit = None;
         self.prompt_footer_hit = None;
         self.sidebar_content_height = 0;
@@ -3513,6 +3519,11 @@ impl NativeView {
         if height == 0 || width <= 4 || !matches!(self.pages.page(), Page::Chat | Page::Theme) {
             return None;
         }
+        // A location-global form owns the bottom surface. No hidden composer
+        // hit region or Send button may survive underneath its band.
+        if self.global_forms > 0 {
+            return None;
+        }
         // Upstream child sessions replace the main composer with return-parent UI.
         if self.parent_session { return None; }
         if self.session_route {
@@ -3644,16 +3655,10 @@ impl NativeView {
         self.home_plugins_failed = failed;
     }
 
-    /// Feed the Home global-forms count: `forms()` in `routes/home.tsx:36-38`,
-    /// the `"global"`-owner elicitation forms
-    /// (`packages/client/src/solid/data.ts:129-130`). CP-22: production now
-    /// mirrors the live modal form overlay through [`Self::sync_global_forms`]
-    /// on every render; this setter remains the explicit/injected feed used by
-    /// tests. There is still no separate `"global"`-owner elicitation feed —
-    /// `crates/server/src/mcp_runtime.rs:178` exposes captured
-    /// `elicitation/create` requests but nothing consumes them, and no
-    /// `.../form` route is registered — so the live count is driven by the
-    /// session form poll only.
+    /// Feed the Home global-forms count: `forms()` in `routes/home.tsx:36-38`.
+    /// Production derives this count from the real location-owned form model
+    /// through [`Self::sync_global_forms`]; the setter remains an explicit
+    /// geometry input for focused tests.
     pub fn set_global_forms(&mut self, forms: usize) {
         self.global_forms = forms;
     }
@@ -3664,13 +3669,19 @@ impl NativeView {
         self.global_forms
     }
 
-    /// CP-22: mirror the live pending form into `global_forms` at the start of
-    /// every render. The modal form overlay (`DialogView::open_form`, driven by
-    /// the session form poll) is the production producer; this makes the
-    /// global-forms feed live instead of a test-only setter. Closing the form
-    /// clears the count again, so the Form bottom slot is never sticky.
+    /// Mirror the live form model into the historical bottom-slot count. The
+    /// location-global band itself is separately gated by `form_is_global()`;
+    /// session forms retain their centered dialog while still suppressing the
+    /// session composer. This is derived state, never a polling protocol.
     pub fn sync_global_forms(&mut self) {
         self.global_forms = usize::from(self.dialogs.form().is_some());
+    }
+
+    /// Measured band from the last rendered frame, if a location-global form
+    /// owned the bottom surface.
+    #[must_use]
+    pub fn global_form_band(&self) -> Option<(u16, u16, u16)> {
+        self.global_form_band
     }
 
     /// CP-22: feed the active session's location-missing fact. The only
@@ -5009,6 +5020,60 @@ impl NativeView {
 
     // ---------- render ----------
 
+    /// Paint the real location-global form model as the final bottom-band
+    /// layer. Geometry comes from `native_home::form_band` (bottom inset 1),
+    /// and the rows come from the same `FormPrompt` that owns keyboard input.
+    fn paint_global_form_band(&mut self, frame: &mut Vec<String>) {
+        if !self.dialogs.form_is_global() { return; }
+        let Some(form) = self.dialogs.form() else { return };
+        let rows = self.full_frame_rows().min(u16::MAX as usize) as u16;
+        let cols = self.layout.cols;
+        let pad = crate::native_home::FORM_PAD_X.min(cols / 2);
+        let width = cols.saturating_sub(pad.saturating_mul(2));
+        if width < 4 || rows < 4 { return; }
+        let bottom = rows.saturating_sub(1 + crate::native_home::FORM_BOTTOM_INSET);
+        let available = usize::from(bottom.saturating_add(1));
+        if available < 3 { return; }
+        let body_width = usize::from(width.saturating_sub(2));
+        let body_height = available.saturating_sub(2);
+        let mut body = form.render(body_width, usize::from(rows));
+        if body.len() > body_height {
+            if body_height == 1 {
+                body = body.last().cloned().into_iter().collect();
+            } else {
+                let footer = body.pop();
+                body.truncate(body_height - 1);
+                if let Some(footer) = footer { body.push(footer); }
+            }
+        }
+        let total = (body.len() + 2).min(available) as u16;
+        let Some((top, band_bottom)) = crate::native_home::form_band(rows, total) else { return };
+        let left = usize::from(pad);
+        let inner = usize::from(width);
+        let top_border = format!("┌{}┐", "─".repeat(inner.saturating_sub(2)));
+        let bottom_border = format!("└{}┘", "─".repeat(inner.saturating_sub(2)));
+        let mut lines = vec![top_border];
+        lines.extend(body.into_iter().map(|line| format!("│{}│", fit(&line, body_width as u16))));
+        lines.push(bottom_border);
+        for (index, line) in lines.into_iter().enumerate() {
+            let row = usize::from(top).saturating_add(index);
+            if row > usize::from(band_bottom) { break; }
+            let Some(target) = frame.get_mut(row) else { continue };
+            *target = fit(&format!("{}{}{}", " ".repeat(left), line, " ".repeat(cols.saturating_sub(width).saturating_sub(pad) as usize)), cols);
+            if index > 0 && index < total.saturating_sub(1) as usize {
+                self.ui_regions.push(crate::native_ui_style::Region {
+                    x: pad.saturating_add(1),
+                    y: row as u16,
+                    width: width.saturating_sub(2),
+                    role: if index == 1 { crate::native_ui_style::Role::Heading } else { crate::native_ui_style::Role::Item },
+                    detail_from: None,
+                    modal: true,
+                });
+            }
+        }
+        self.global_form_band = Some((pad, top, width));
+    }
+
     /// Compose one bounded frame: the main column (chat/page/dialog), plus
     /// the optional fixed 42-column sidebar only when `cols > 120`. There is
     /// no permanent left all-sessions pane and no permanent right status
@@ -5117,6 +5182,7 @@ impl NativeView {
         // test-only constant. Mirror the modal form overlay into `global_forms`
         // before any slot decision is made for this frame.
         self.sync_global_forms();
+        self.global_form_band = None;
         self.rendered_bottom_slot = None;
         self.chat_row_classes.clear();
         self.chat_text_bounds.clear();
@@ -6213,14 +6279,18 @@ impl NativeView {
         // that gates input. A closed stack composes nothing. The inline
         // permission body (`render_typed_permission`) paints the same dialog
         // in the chat column, so it keeps the overlay path here.
-        let dialog_frame = if permission_rows.is_none() {
+        let dialog_frame = if permission_rows.is_none() && !self.dialogs.form_is_global() {
             self.dialogs
                 .compose_at(self.dialog_frame_rect(modal_geometry), modal_content_height)
         } else {
+            // Location-global forms are not centered dialogs. Their real model
+            // is painted after the footer at the measured bottom inset.
             None
         };
         let modal_lines = if let Some(frame) = dialog_frame {
             frame.rows
+        } else if self.dialogs.form_is_global() {
+            Vec::new()
         } else if self.command_palette.is_open() {
             self.command_palette
                 .render_styled(modal_geometry.content_width, modal_content_height)
@@ -6354,6 +6424,9 @@ impl NativeView {
             );
             self.context_usage_styles.extend(footer_styles);
         }
+        // Highest z-order surface: the location-global form band paints after
+        // the composer, sidebar, centered modals and shared footer.
+        self.paint_global_form_band(&mut frame);
         // Per-row hover mask from the cached pointer against the FINAL frame
         // (after tab reservation, sidebar inline, modal and footer), using
         // per-render message identity rather than contiguous row classes.
@@ -6829,6 +6902,7 @@ impl NativeView {
                 rows[index] = format!("{prefix}{line}");
             }
         }
+        if !self.home_prompt_disabled() {
         let border_top = input_top.saturating_sub(1);
         let box_bottom = input_top.saturating_add(input.len() + 2);
         // Default Home keeps upstream's left rail + 2-cell padding exactly;
@@ -6965,6 +7039,7 @@ impl NativeView {
                 " ".repeat(usize::from(prompt_width.saturating_sub(location_width + hint.len() as u16))),
                 hint
             );
+        }
         }
         if footer_rows == 0 { return rows; }
         // LAY-20: `/mcps`, `/plugins` and the version gate on the full
@@ -10283,6 +10358,39 @@ mod tests {
         view.set_global_forms(0);
         assert!(!view.home_prompt_disabled());
         assert_eq!(view.home_cursor_at(&draft, 0), Some((3, 13)));
+    }
+
+    #[test]
+    fn lay19v2_real_global_form_model_paints_bottom_band_and_suppresses_composer() {
+        use crate::native_view_dialogs::form_overlay::{Condition, FieldKind, FormField, FormValue};
+        let mut view = NativeView::new(80, 24);
+        view.set_session_route(false);
+        view.set_workspace("/projects/alpha".into());
+        let fields = vec![
+            FormField::new("name", FieldKind::Text).titled("Name").defaulted(FormValue::Text("Ada".into())),
+            FormField { when: vec![Condition::eq("name", FormValue::Text("other".into()))], ..FormField::new("hidden", FieldKind::Text).titled("Hidden field") },
+        ];
+        view.dialogs.open_global_form("frm_global", "/projects/alpha", "MCP input", Some("Choose values".into()), fields).unwrap();
+        let frame = view.render("private composer draft", &[], false, &[]);
+        assert_eq!(view.global_forms(), 1);
+        assert!(view.home_prompt_disabled());
+        assert!(!frame.iter().any(|row| row.contains("private composer draft")), "global band suppresses the composer: {frame:?}");
+        assert!(!frame.iter().any(|row| row.contains("[Send]")));
+        assert!(frame.iter().any(|row| row.contains("MCP input")));
+        assert!(frame.iter().any(|row| row.contains("Ada")));
+        assert!(!frame.iter().any(|row| row.contains("Hidden field")), "conditional fields stay hidden");
+        let (left, top, width) = view.global_form_band().expect("real band painted");
+        assert_eq!(left, crate::native_home::FORM_PAD_X);
+        assert_eq!(width, 80 - 2 * crate::native_home::FORM_PAD_X);
+        let painted = frame[top as usize..].join("\n");
+        assert!(painted.contains("┌") && painted.contains("┘"));
+        assert_eq!(view.home_cursor("private composer draft"), None);
+        view.dialogs.form_dismiss(crate::native_view_dialogs::form_overlay::DismissReason::Resolved);
+        let restored = view.render("private composer draft", &[], false, &[]);
+        assert_eq!(view.global_forms(), 0);
+        assert_eq!(view.global_form_band(), None);
+        assert!(!view.home_prompt_disabled());
+        assert!(restored.iter().any(|row| row.contains("private composer draft")), "prompt restores after the band clears");
     }
 
     #[test]
