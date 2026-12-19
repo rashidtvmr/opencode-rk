@@ -48,21 +48,17 @@ fn main() {
 
 /// Copy the vendored shared native library beside the build outputs.
 ///
-/// Two consumers need different locations in the build tree:
+/// Two consumers need different locations in the build tree: a test binary in
+/// `<target>/<profile>/deps` and the `oc2` binary one level up both resolve
+/// `@loader_path/../lib`, which is `<target>/<profile>/lib` for the first and
+/// `<target>/lib` for the second; the profile directory itself is also on the
+/// loader search path. Cargo never copies the vendored library under
+/// `crates/opentui-bridge/native/lib/<triple>` to any of them, and
+/// `rustc-link-search` is not one of those paths.
 ///
-/// * Test/bench binaries run from `<target>/<profile>/deps`; cargo puts the
-///   profile directory (and `deps`) on the dynamic loader search path, but the
-///   native library lives under `crates/opentui-bridge/native/lib/<triple>` and
-///   is only reachable through `rustc-link-search`, which is not part of that
-///   path.
-/// * `oc2`/`opencode-rk` at `<target>/<profile>/` resolve the library through
-///   their `@loader_path/../lib` rpath, which in the build tree is `<target>/lib`
-///   (the analogue of the installed `<prefix>/lib` beside `<prefix>/bin`).
-///   Tests that spawn those binaries with a sanitized environment rely on it.
-///
-/// Staging into both directories keeps the installed layout unchanged while
-/// letting every workspace target resolve the library. A static archive needs
-/// neither copy, so this is only reached for a shared artifact.
+/// Staging every destination keeps the installed `<prefix>/lib` layout valid
+/// while letting every workspace target resolve the library. A static archive
+/// needs none of the copies, so this is only reached for a shared artifact.
 fn stage_shared_library(libdir: &Path) {
     let name = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => "libopentui.dylib",
@@ -74,22 +70,41 @@ fn stage_shared_library(libdir: &Path) {
     if !source.is_file() {
         return;
     }
-    // `OUT_DIR` is `<target>/<profile>/build/<pkg>-<hash>/out`; four parents
-    // up is the profile directory cargo searches when it runs the binary.
-    // (`nth(3)` is `<target>/<profile>/build`, which no loader looks in.)
-    let Some(profile_dir) = std::env::var_os("OUT_DIR")
-        .map(PathBuf::from)
-        .and_then(|out| out.ancestors().nth(4).map(Path::to_path_buf))
-    else {
+    // `OUT_DIR` is `<target>/<profile>/build/<pkg>-<hash>/out`.
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
         return;
     };
-    // Best effort: a failure here must not fail the build, because the
-    // installed binary resolves the library through its own rpath.
-    let _ = std::fs::copy(&source, profile_dir.join(name));
+    let Some(profile_dir) = out_dir.ancestors().nth(3).map(Path::to_path_buf) else {
+        return;
+    };
+    // A silent failure here is not recoverable by a later rebuild: cargo caches
+    // the successful build, so the staged copy is never retried and every test
+    // binary then dies with `Library not loaded: @rpath/libopentui.dylib`
+    // (observed when the disk filled mid-build, costing a whole publication
+    // postcheck). The copy is cheap and must be correct, so report it.
+    //
+    // Four kinds of CLI binary each resolve `@loader_path/../lib` from a
+    // different directory, so four copies are required:
+    //   * `<target>/<profile>/deps/oc2-*`                -> `<target>/<profile>/lib/`
+    //   * `<target>/<profile>/oc2`                       -> `<target>/lib/`
+    //   * `<OUT_DIR>/oc2-*` (cargo's `--out-dir` tests)   -> `<OUT_DIR>/../lib/`
+    //   * a loader that searches the profile directory    -> `<target>/<profile>/`
+    let mut destinations = vec![
+        profile_dir.join(name),
+        profile_dir.join("lib").join(name),
+        out_dir.join("..").join("lib").join(name),
+    ];
     if let Some(target_dir) = profile_dir.parent() {
-        let lib = target_dir.join("lib");
-        if std::fs::create_dir_all(&lib).is_ok() {
-            let _ = std::fs::copy(&source, lib.join(name));
+        destinations.push(target_dir.join("lib").join(name));
+    }
+    for destination in destinations {
+        if let Some(parent) = destination.parent() {
+            if let Err(exc) = std::fs::create_dir_all(parent) {
+                panic!("could not create {}: {exc}", parent.display());
+            }
+        }
+        if let Err(exc) = std::fs::copy(&source, &destination) {
+            panic!("could not stage {} at {}: {exc}", name, destination.display());
         }
     }
 }

@@ -846,6 +846,33 @@ mod cp17_usage_clear_tests {
         assert!(row.contains("100"), "fresh usage painted: {row:?}");
         assert!(row.contains("10%"), "fresh limit painted: {row:?}");
     }
+
+    /// CP-17: the rendered right footer must show *no* usage row at all when
+    /// every provider token class is zero — not a fabricated `0`/`0%` row.
+    /// A blank cell is retained only to keep the `/context` hit region stable,
+    /// as the pre-existing hitbox contract requires.
+    #[test]
+    fn cp17_all_zero_classes_render_no_footer_usage_row() {
+        let mut view = crate::native_view::NativeView::new(150, 32);
+        view.set_context_window(Some(200_000));
+        view.set_usage(0, 0, Some(0), Some(0));
+        view.set_usage_classes(Some(
+            crate::native_view_status::native_sidebar::UsageClasses::default(),
+        ));
+        let row = view.render("draft", &[], false, &[]).pop().unwrap();
+        assert!(!row.contains("0%"), "no zero percent: {row:?}");
+        assert!(!row.contains("0 ("), "no fabricated zero usage token: {row:?}");
+        assert!(view.context_usage_region().is_some(), "stable hit retained");
+
+        // A positive class total paints the row again (with the known limit).
+        view.set_context_window(Some(1_000));
+        view.set_usage(50, 50, None, None);
+        view.set_usage_classes(Some(
+            crate::native_view_status::native_sidebar::classes_from_wire(50, 50, None, None),
+        ));
+        let row = view.render("draft", &[], false, &[]).pop().unwrap();
+        assert!(row.contains("100 (10%)"), "real usage restored: {row:?}");
+    }
 }
 
 #[cfg(feature = "native")]
@@ -3736,6 +3763,108 @@ mod surface_paint_regressions {
                 "borderless Home must not retain rail or edge cells: {text:?}");
         }
     }
+
+    // LAY-10: drive the SAME `NativeView::tabs_visible()` the live loop calls,
+    // build a real `RailFrame`, paint through `native_paint` and inspect the
+    // snapshot. The 149-column case is the production threshold regression:
+    // the rail makes the panel fullscreen, tabs hide, and the painter must
+    // receive `None` so no stale rail cells survive the frame.
+    #[test]
+    fn lay10_live_frame_hides_rail_only_while_panel_fullscreen() {
+        use crate::native_navigation::SessionRef;
+        use crate::native_tab_rail::{RailFrame, RailInput};
+        use crate::native_tabs::TabFlags;
+
+        fn snapshot(cols: u16, rows: u16, fullscreen_requested: bool) -> (bool, String) {
+            // The bridge's renderer claim is process-global and single-owner
+            // (`opentui-bridge/src/handle.rs:41-53`); serialize renderer-creating
+            // tests so parallel test threads cannot race it.
+            let _renderer_lock = renderer_test_lock();
+            let shell = TabReservation::for_view_with_width(
+                TabOrientation::Vertical, cols, rows, TabReservation::VERTICAL_WIDTH,
+            );
+            let mut view = crate::native_view::NativeView::new(cols, rows);
+            view.set_session_route(true);
+            view.set_tab_reservation(shell);
+            assert!(view.toggle_diff_panel(None, fullscreen_requested));
+
+            // The exact decision `native_loop` makes before building the rail.
+            let tabs_visible = view.tabs_visible();
+            let presentation = view.presentation();
+            let lines: Vec<String> = vec![" ".repeat(usize::from(cols)); usize::from(rows)];
+
+            let inputs = vec![RailInput {
+                session: SessionRef("lay10-session".to_owned()),
+                title: "LAY10RAIL".to_owned(),
+                detail: "project".to_owned(),
+                flags: TabFlags { active: true, ..Default::default() },
+                marquee_offset: 0,
+                unread: false,
+                spinner_frame: None,
+            }];
+            let rail = RailFrame::render(&inputs, shell.width, rows, 0, None);
+            let strip = TabStrip::render(&[], TabOrientation::Horizontal, cols, 1, 0);
+            let mut renderer = NativeRenderer::create_memory(u32::from(cols), u32::from(rows))
+                .expect("memory renderer");
+            native_paint(&mut renderer, &lines, PaintCtx {
+                palette: crate::native_theme_runtime::Palette::opencode_dark(),
+                dialog: crate::native_theme_runtime::RuntimeTheme::builtin_default(
+                    crate::native_theme_runtime::ThemeMode::Dark,
+                ).dialog,
+                markdown: None, semantic: None, diff: None,
+                presentation,
+                modal_rows: None,
+                modal: view.modal_presentation(),
+                sidebar_backdrop_alpha: view.sidebar_backdrop_alpha(),
+                chat_row_classes: Vec::new(),
+                hovered_row: None,
+                chat_markdown_spans: Vec::new(),
+                selection: Vec::new(),
+                appearance: crate::native_box_style::BoxAppearance::default(),
+                modal_box: crate::native_box_style::BoxId::Dialog,
+                loading: None, home: false, rail_prompt: false,
+                composer: None, composer_agent_color: None, completion: None,
+                action_states: Vec::new(),
+                context_usage_styles: Vec::new(),
+                sidebar_span_styles: Vec::new(),
+                ui_regions: Vec::new(),
+                modal_underlay_rows: Vec::new(),
+                page_panel: None, logo: None,
+                // LAY-10: the painter receives the tab shell only while tabs
+                // are visible, exactly as `native_loop` supplies it.
+                tabs: if tabs_visible { Some(strip) } else { None },
+                animations: true, title_renaming: None,
+                vertical_rail: if tabs_visible { Some(rail) } else { None },
+                compact_tooltip: None, context_menu: None,
+                chrome: Vec::new(), toast: None,
+                transcript_scrollbar: None, sidebar_scrollbar: None,
+                scrollbar_track: Rgba::rgb(10, 10, 10),
+                scrollbar_thumb: Rgba::rgb(72, 72, 72),
+            }).expect("paint native frame");
+            (tabs_visible, renderer.snapshot_text().expect("native text snapshot"))
+        }
+
+        // 150 columns: rail 42 leaves 108 — exactly split-capable, so the panel
+        // docks, tabs stay visible, and the rail title is painted.
+        let (docked_visible, docked_frame) = snapshot(150, 40, false);
+        assert!(docked_visible, "a docked panel keeps the tabs");
+        assert!(docked_frame.contains("LAY10RAIL"),
+            "the docked frame must paint the rail title: {docked_frame:?}");
+
+        // 149 columns: rail 42 leaves 107 — below the split minimum, so the
+        // panel is forced fullscreen WITH the rail present. The shared decision
+        // hides the tabs, the painter gets `None`, and no rail title is painted.
+        let (hidden_visible, hidden_frame) = snapshot(149, 40, false);
+        assert!(!hidden_visible, "a fullscreen panel hides the tabs");
+        assert!(!hidden_frame.contains("LAY10RAIL"),
+            "the fullscreen frame must hide the rail title: {hidden_frame:?}");
+
+        // Explicit fullscreen at a wide viewport also hides the rail.
+        let (explicit_visible, explicit_frame) = snapshot(150, 40, true);
+        assert!(!explicit_visible, "an explicit fullscreen panel hides the tabs");
+        assert!(!explicit_frame.contains("LAY10RAIL"),
+            "the explicit fullscreen frame must hide the rail title: {explicit_frame:?}");
+    }
 }
 
 /// Content rows of a rendered modal block: the last non-blank rendered row
@@ -5485,6 +5614,86 @@ mod dialog20_toast_hover_tests {
     }
 }
 
+/// THEME-16: the `terminal.copy` preference drives the two selection-copy
+/// sites: `select` copies on left release, `manual` copies on right press only,
+/// win32 defaults to `manual`, and the legacy experimental flag overrides.
+#[cfg(all(test, feature = "native"))]
+mod theme16_selection_copy_tests {
+    use super::{copy_selection_to_clipboard, selection_cell_set, selection_copy_disabled};
+    use crate::native_text_selection::TextSelection;
+
+    fn dragged_selection() -> TextSelection {
+        let mut selection = TextSelection::default();
+        selection.set_rows(&["hello world".to_owned()], 0, 0, 20);
+        assert!(selection.press(0, 0));
+        selection.drag(4, 0);
+        selection.release();
+        selection
+    }
+
+    #[test]
+    fn theme16_terminal_copy_preference_drives_both_copy_sites() {
+        // `select`: copy on left release, never on right press.
+        assert!(!selection_copy_disabled(Some("select"), None, false));
+        let mut select_mode = dragged_selection();
+        assert_eq!(select_mode.copy_for_input_kind(2, false).as_deref(), Some("hello"));
+        assert!(!select_mode.spans().is_empty(), "copied cells keep their highlight/paint");
+        assert_eq!(dragged_selection().copy_for_input_kind(5, false), None);
+
+        // `manual`: right press only, never left release.
+        assert!(selection_copy_disabled(Some("manual"), None, false));
+        assert_eq!(dragged_selection().copy_for_input_kind(2, true), None);
+        assert_eq!(dragged_selection().copy_for_input_kind(5, true).as_deref(), Some("hello"));
+
+        // The env flag remains an override in both directions.
+        assert!(selection_copy_disabled(Some("select"), Some("true"), false));
+        assert!(!selection_copy_disabled(Some("manual"), Some("false"), false));
+
+        // Absent value: platform default (manual on win32, select elsewhere).
+        assert!(selection_copy_disabled(None, None, true), "win32 default manual");
+        assert!(!selection_copy_disabled(None, None, false), "select elsewhere");
+    }
+
+    #[test]
+    fn theme16_selected_cells_are_painted_from_their_span_cells() {
+        // A real selection yields one accent cell per selected grid cell.
+        let selection = dragged_selection();
+        let spans = selection.spans();
+        assert_eq!(spans.len(), 5, "cells 0..=4 are selected");
+        let cells = selection_cell_set(&spans, 20);
+        for x in 0..=4 {
+            assert!(cells.contains(&(0, x)), "cell ({x}) must paint selected");
+        }
+        assert!(!cells.contains(&(0, 5)), "unselected cell must not paint selected");
+
+        // Off-screen span widths are clipped to the visible viewport.
+        let clipped = selection_cell_set(&[(9, 18, 4)], 20);
+        assert!(clipped.contains(&(9, 18)) && clipped.contains(&(9, 19)));
+        assert!(!clipped.contains(&(9, 20)) && !clipped.contains(&(9, 21)));
+    }
+
+    #[test]
+    fn theme16_copy_path_surfaces_the_copy_toast() {
+        // Both copy sites funnel through `copy_selection_to_clipboard`, so the
+        // same "Copied to clipboard" feedback is shown whether the copy came
+        // from copy-on-release (`select`) or right-press (`manual`). Asserting
+        // the shared helper directly keeps the toast from drifting between the
+        // two callers. An in-memory sink exercises the exact path without
+        // emitting raw OSC 52 escape bytes onto the test harness's stdout.
+        use crate::native_toast::{Toast, ToastVariant};
+        let mut toast = Toast::new();
+        let mut sink = Vec::new();
+        copy_selection_to_clipboard("hello", &mut toast, &mut sink).expect("OSC 52 frame write");
+        let frame = String::from_utf8(sink).expect("OSC 52 frame is text");
+        assert!(frame.starts_with("\x1b]52;c;"), "copy writes an OSC 52 frame");
+        assert!(frame.ends_with('\x07'), "OSC 52 frame is BEL terminated");
+        let shown = toast.current().expect("copy toast must be visible");
+        assert_eq!(shown.message, "Copied to clipboard");
+        assert_eq!(shown.variant, ToastVariant::Info);
+        assert!(shown.title.is_none());
+    }
+}
+
 /// Enter (CR/LF) closes an open message menu. The option it confirms is
 /// bound by the follow-up effect dispatch; this slice closes only.
 #[cfg(feature = "native")]
@@ -5925,6 +6134,56 @@ fn selection_clipboard_frame(text: &str) -> String {
     }
     output.push('\x07');
     output
+}
+
+/// THEME-16: the single selection-copy path. Both copy sites (pointer release
+/// and Ctrl+C/manual) write the OSC 52 frame and surface the same copy toast
+/// through this helper, so the toast cannot drift between them. The output sink
+/// is injected so tests can exercise the exact path with an in-memory buffer
+/// instead of emitting raw escape bytes to the terminal (which would pollute a
+/// test harness's stdout).
+#[cfg(feature = "native")]
+fn copy_selection_to_clipboard<W: std::io::Write>(
+    text: &str,
+    toast: &mut crate::native_toast::Toast,
+    out: &mut W,
+) -> Result<(), std::io::Error> {
+    let frame = selection_clipboard_frame(text);
+    out.write_all(frame.as_bytes())?;
+    out.flush()?;
+    toast.show(crate::native_toast::ToastOptions::new(
+        crate::native_toast::ToastVariant::Info,
+        "Copied to clipboard",
+    ));
+    Ok(())
+}
+
+/// THEME-16: resolve whether copy-on-select is disabled from the live
+/// `terminal.copy` preference (`select` = copy on release, `manual` = right
+/// press only, win32 defaults to manual) with the legacy experimental flag as
+/// an override. Both selection-copy sites use this single resolution.
+#[cfg(feature = "native")]
+fn selection_copy_disabled(
+    configured: Option<&str>,
+    env_override: Option<&str>,
+    windows: bool,
+) -> bool {
+    let platform_default = crate::native_ui_preferences::TerminalCopy::from_config(configured, windows)
+        .copy_on_select_disabled();
+    crate::native_text_selection::copy_on_select_disabled(env_override, platform_default)
+}
+
+/// THEME-16: map selection highlight spans `(row, x, width)` to the exact
+/// screen cells the painter recolors with the primary accent, clipping to the
+/// visible viewport so an off-screen span cannot paint a clipped cell.
+#[cfg(feature = "native")]
+fn selection_cell_set(spans: &[(u32, u32, u32)], cols: u32) -> std::collections::BTreeSet<(u32, u32)> {
+    spans
+        .iter()
+        .flat_map(|&(row, start, width)| {
+            (start..start.saturating_add(width).min(cols)).map(move |x| (row, x))
+        })
+        .collect()
 }
 
 /// Home-row role by position over the known Home structure (logo block,
@@ -6566,13 +6825,7 @@ fn native_paint(
     let rows = renderer.rows();
     let presentation = ctx.presentation;
     use crate::native_theme_runtime::Slot;
-    let selected_cells: std::collections::BTreeSet<(u32, u32)> = ctx
-        .selection
-        .iter()
-        .flat_map(|&(row, start, width)| {
-            (start..start.saturating_add(width).min(renderer.cols())).map(move |x| (row, x))
-        })
-        .collect();
+    let selected_cells = selection_cell_set(&ctx.selection, renderer.cols());
     let background = paint_color(ctx.palette, Slot::Background);
     let panel = paint_color(ctx.palette, Slot::BackgroundPanel);
     // THEME-06: the modal surface paints the contextual `@dialog` view's
@@ -10172,6 +10425,27 @@ fn crash_paint_recover(
     catches <= CRASH_PAINT_CATCH_LIMIT
 }
 
+/// Resolve the context denominator from the usage-bearing producer identity
+/// only (`packages/tui/src/util/session.ts:46-66` `contextUsage(model, usage)`).
+/// An unknown producer identity, a producer absent from the catalogue, or a
+/// missing/zero exact limit yields `None`: the measured token total is still
+/// displayed but no percentage is fabricated. The selected UI model is never
+/// a fallback — it is display state, not usage authority.
+#[cfg(feature = "native")]
+fn usage_context_window(
+    models: &[native_setup::Model],
+    model: &Option<opencode_rk_providers::router::ModelRef>,
+) -> Option<u64> {
+    let model = model.as_ref()?;
+    models
+        .iter()
+        .find(|candidate| {
+            candidate.provider_id == model.provider_id && candidate.id == model.model_id
+        })
+        .and_then(|candidate| candidate.context_window)
+        .filter(|window| *window > 0)
+}
+
 fn native_loop(
     memory: &[MemoryFile],
     mut live: Option<LiveSnapshot>,
@@ -10659,6 +10933,12 @@ fn native_loop(
     // every frame and turn event below. Fetches use the existing bounded
     // authenticated client; the facade itself never performs IO.
     let mut view = crate::native_view::NativeView::new(cols as u16, rows as u16);
+    // CP-15: oc2 has no host editor-selection event in this build, so the
+    // `prompt.footer.file` producer is wired explicitly to `None`. This is an
+    // honest no-selection observation: the rail paints no file/selection label
+    // and never invents one. A future editor integration installs the real
+    // `(path, ranges, state)` tuple through the same setter.
+    view.set_editor_selection(None);
     // Built-in footer `commands`/`agents` hints (`prompt/footer.tsx:99-120`):
     // the palette opens on the hardcoded Ctrl-P byte (`16 =>` below), so the
     // live `commands` key label is `ctrl+p`; `agent.cycle` (shift+tab,
@@ -11881,7 +12161,7 @@ fn native_loop(
                         }
                         native_turn::Event::ReasoningDelta(delta) => transcript.reasoning_event(&delta,false),
                         native_turn::Event::ReasoningFinal(summary) => transcript.reasoning_event(&summary,true),
-                        native_turn::Event::Usage {input,output,cached,reasoning} => {
+                        native_turn::Event::Usage {input,output,cached,reasoning,model} => {
                             // SIDE-04: this event is the last eligible assistant
                             // message's usage, so the five-class sidebar uses it
                             // directly. Wire `input` is inclusive of cached, so
@@ -11892,7 +12172,18 @@ fn native_loop(
                                     input, output, cached, reasoning,
                                 ),
                             ));
-                            view.set_usage(input,output,cached,reasoning);
+                            // The denominator belongs to the turn's own producer
+                            // model (`util/session.ts:46-66`). An unknown identity
+                            // or absent/zero limit keeps the measured total and
+                            // omits the percentage; the selected UI model is never
+                            // substituted.
+                            view.set_usage_for_window(
+                                input,
+                                output,
+                                cached,
+                                reasoning,
+                                usage_context_window(&models, &model),
+                            );
                             // SIDE-03: this live turn now owns the Context row
                             // for this binding, so the history-load selector is
                             // suppressed until the binding changes.
@@ -12871,7 +13162,10 @@ fn native_loop(
             }
         }
         view.set_box_appearance(appearance.style.clone());
-        view.set_context_window(selected.as_ref().and_then(|model|model.context_window));
+        // The frame's selected model is display state, not usage authority.
+        // The inert render setter keeps a later frame from clobbering the
+        // denominator established by the usage-producing turn.
+        view.set_render_context_window(selected.as_ref().and_then(|model|model.context_window));
         // SIDE-05: obtain the daemon's local quota snapshot. Missing data is a
         // genuine unlimited/unknown state and hides the Limit contribution.
         view.set_limit(None);
@@ -12968,6 +13262,14 @@ fn native_loop(
             );
         }
         view.set_tab_reservation(tab_reservation);
+        // LAY-10 (`app.tsx:615-619`): `tabsVisible = tabsAvailable &&
+        // !fullscreenPanel`. Resolve this once per frame, before the rail is
+        // built, through the same method the live-view tests call. It reads the
+        // authoritative fullscreen fact for the *current* shell reservation, so
+        // a docked panel keeps the tabs and only a fullscreen panel hides them;
+        // recomputing every frame means a resize that re-docks the panel brings
+        // the tabs back without any sticky state.
+        let tabs_visible = view.tabs_visible();
         // A pending permission decision is the "!" attention flag upstream
         // derives from `permission.list(session).length > 0`, and a pending
         // question is "?" from `form.list(session).length > 0`
@@ -13115,7 +13417,9 @@ fn native_loop(
         // `session-tabs.tsx:1241-1278`: a hovered compact rail entry opens the
         // four-row title/detail tooltip to the right of the rail; drag and an
         // open context menu suppress it.
-        let (frame_rail, frame_tooltip) = if effective_orientation == TabOrientation::Vertical {
+        // LAY-10: with tabs hidden no rail (and no tooltip) is built at all, so
+        // the painter receives `None` and skips the rail paint entirely.
+        let (frame_rail, frame_tooltip) = if tabs_visible && effective_orientation == TabOrientation::Vertical {
             let rail_inputs = rail_inputs_for_navigation(&navigation, &tab_inputs);
             let rail = crate::native_tab_rail::RailFrame::render_cells_with_search_hover(&rail_inputs, tab_reservation.width, viewport.1, rendered_rail.as_ref().map_or(0, |r| r.scroll_cells), tab_hovered.as_ref(), navigation.active().is_none(), rail_search_hovered);
             let tooltip = if tab_reservation.width < crate::native_tab_rail::COMPACT_BREAKPOINT
@@ -13643,7 +13947,9 @@ fn native_loop(
                     } else {
                         view.home_logo_region(draft_echo)
                     },
-            tabs: Some(frame_tabs.clone()),
+            // LAY-10: hidden tabs paint neither the strip nor the rail; the
+            // fullscreen panel owns the whole frame.
+            tabs: if tabs_visible { Some(frame_tabs.clone()) } else { None },
             semantic: theme.semantic.clone(),
             animations,
             title_renaming: Some(Box::new({
@@ -13652,7 +13958,7 @@ fn native_loop(
                     inflight.as_ref() == Some(session)
                 }
             })),
-            vertical_rail: frame_rail.clone(),
+            vertical_rail: if tabs_visible { frame_rail.clone() } else { None },
             compact_tooltip: frame_tooltip,
             toast: toast_frame,
             chrome: chrome_frames,
@@ -13678,8 +13984,10 @@ fn native_loop(
         let paint_panicked = paint_outcome.is_err();
         let paint_result = paint_outcome.unwrap_or_else(|_| Ok(()));
         paint_result?;
-            rendered_tabs = Some(frame_tabs);
-            rendered_rail = frame_rail;
+            // LAY-10: keep the hit-test mirrors in sync with what was actually
+            // painted — no stale rail/strip cells survive a fullscreen frame.
+            rendered_tabs = if tabs_visible { Some(frame_tabs) } else { None };
+            rendered_rail = if tabs_visible { frame_rail } else { None };
             needs_paint = false;
             // DIALOG-20 crash half: recover AFTER the frame bookkeeping so the
             // repaint flag survives the `needs_paint = false` reset above —
@@ -16078,7 +16386,11 @@ fn native_loop(
                     }
                 }
                 if matches!(kind, 2 | 5 | 6) {
-                    let disable_copy = crate::native_text_selection::copy_on_select_disabled(
+                    // THEME-16: the live `terminal.copy` preference drives
+                    // copy-on-release (select) vs right-press-only (manual);
+                    // the legacy experimental flag remains an override.
+                    let disable_copy = selection_copy_disabled(
+                        preferences.terminal_copy.as_deref(),
                         env::var("OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT")
                             .ok()
                             .as_deref(),
@@ -16086,10 +16398,9 @@ fn native_loop(
                     );
                     let copied = selection.copy_for_input_kind(kind, disable_copy);
                     if let Some(text) = copied {
-                        let frame = selection_clipboard_frame(&text);
                         let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(frame.as_bytes())?;
-                        stdout.flush()?;
+                        copy_selection_to_clipboard(&text, &mut toast, &mut stdout)?;
+                        needs_paint = true;
                     } else if kind == 2
                         && message_menu.is_none()
                         && !view.dialogs.is_open()
@@ -16793,7 +17104,8 @@ fn native_loop(
             // the highlight when copy-on-select is off; a failed copy on a real
             // multi-cell selection clears and propagates, exactly like the
             // copy-on-select branch.
-            let copy_on_select = !crate::native_text_selection::copy_on_select_disabled(
+            let copy_on_select = !selection_copy_disabled(
+                preferences.terminal_copy.as_deref(),
                 env::var("OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT")
                     .ok()
                     .as_deref(),
@@ -16821,10 +17133,8 @@ fn native_loop(
                 // highlight and click history, only repaint.
                 crate::native_text_selection::CtrlCKeyAction::Retain => {
                     if let Some(text) = selection.selected_text() {
-                        let frame = selection_clipboard_frame(&text);
                         let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(frame.as_bytes())?;
-                        stdout.flush()?;
+                        copy_selection_to_clipboard(&text, &mut toast, &mut stdout)?;
                         crate::native_debug::event(
                             "ui.selection_copy",
                             serde_json::json!({"bytes":text.len()}),
@@ -18228,14 +18538,14 @@ fn native_loop(
                     },
                 };
                 let command = text.trim();
-                // Typed commands never close a tab: upstream's
-                // `session.tab.close` has no slash alias (keybind
-                // `<leader>w` only — see `native_process_exit_route`), so the
-                // only typed terminal command here is the exit word. It
-                // terminates the client globally, exactly like the upstream
-                // `app.exit` action, regardless of how many tabs are open
-                // (a Home/root window with no tab must still exit).
-                if matches!(dialog, native_setup::Dialog::None) && native_process_exit_route(command) {
+                // Immediately after trim, before any close-tab branch or
+                // provider send: a global-exit spelling terminates the client
+                // exactly like upstream `app.exit` (and its `quit`/`q` aliases
+                // plus the submitted bare words). Dialogs own their own submit
+                // handling and never reach this gate. Typed commands do NOT
+                // close tabs: upstream's `session.tab.close` has no slash alias
+                // (keybind `<leader>w` only — see `native_close_tab_route`).
+                if matches!(dialog, native_setup::Dialog::None) && native_process_exit_command(command) {
                     break;
                 }
                 if !matches!(dialog, native_setup::Dialog::None) {
@@ -19724,7 +20034,7 @@ fn configured_command_input(text: &str) -> Option<(&str, &str)> {
 /// unsupported command is never "recognized" here. (`/exit`, `/quit`,
 /// `/q`, bare `exit`/`quit` and `:q`/`:quit` exit the client before
 /// dispatch, so their draft never renders again and needs no
-/// consumption — see `native_process_exit_route`.)
+/// consumption — see `native_process_exit_command`.)
 #[cfg(feature = "native")]
 #[cfg(feature = "native")]
 fn is_recognized_local_command(command: &str) -> bool {
@@ -19766,38 +20076,59 @@ fn consume_local_command_with_cursor(
     }
 }
 
-/// Slash surface of upstream `app.exit`: the command is registered as
-/// `slash: { name: "exit", aliases: ["quit", "q"] }`
-/// (`packages/tui/src/app.tsx:1176-1181`), so `/exit`, `/quit` and `/q` all
-/// run the same `exit()` action. Recognized here so a user-configured command
-/// can never shadow the built-in exit route and the Commands page has a local
-/// handler for it.
-#[cfg(feature = "native")]
-fn native_exit_route(command: &str) -> bool {
-    matches!(command, "/exit" | "/quit" | "/q")
-}
-
-/// Every spelling that terminates the CLIENT globally, at the selected pin
-/// `450e7b92412c780a7b5a75226bb8d49aaca24e22`:
-/// - slash surface `/exit`, `/quit`, `/q` — `app.tsx:1176-1181` above;
-/// - bare `exit`, `quit`, `:q` typed into the prompt and submitted —
-///   `packages/tui/src/component/prompt/index.tsx:1128`
-///   (`trimmed === "exit" || trimmed === "quit" || trimmed === ":q"`),
-///   mirrored by `isExitCommand` in `packages/tui/src/mini/prompt.shared.ts:71-76`;
-/// - `:quit`, retained as an approved native extension (same action).
-///
-/// Tab close is NOT an exit spelling. Upstream exposes it only as
-/// `session.tab.close` bound to `<leader>w`
-/// (`packages/tui/src/config/keybind.ts:119`); the command has no `slash`
-/// entry (`packages/tui/src/app.tsx:878-884`), so no typed command closes a
-/// tab. Tabs close through that key binding, the tab context menu and the
-/// middle-click tab gesture, all of which preserve reopen/daemon work.
+/// Slash/vim route surface of upstream `app.exit`: the command is registered
+/// as `slash: { name: "exit", aliases: ["quit", "q"] }`
+/// (`packages/tui/src/app.tsx:1176-1181`), so `/exit`, `/quit` and `/q` all run
+/// the same `exit()` action. `:q` is additionally a bare submitted exit word
+/// (`prompt/index.tsx:1128`); `:quit` is an approved native extension of the
+/// same action. Trims so a clicked/selected route is whitespace-tolerant; an
+/// argument-bearing invocation never matches.
 #[cfg(feature = "native")]
 fn native_process_exit_route(command: &str) -> bool {
-    matches!(
-        command,
-        "/exit" | "/quit" | "/q" | "exit" | "quit" | ":q" | ":quit"
-    )
+    matches!(command.trim(), ":q" | ":quit" | "/exit" | "/quit" | "/q")
+}
+
+/// Bare exit words typed into the prompt and submitted, upstream
+/// `packages/tui/src/component/prompt/index.tsx:1128`
+/// (`trimmed === "exit" || trimmed === "quit" || trimmed === ":q"`), mirrored
+/// by `isExitCommand` in `packages/tui/src/mini/prompt.shared.ts:71-76`. Trims
+/// to match the upstream `trimmed` comparison. `:q` is shared with the route
+/// surface; `:quit` stays route-only.
+#[cfg(feature = "native")]
+fn native_exit_word(command: &str) -> bool {
+    matches!(command.trim(), "exit" | "quit" | ":q")
+}
+
+/// Union of every global-exit spelling at pin
+/// `450e7b92412c780a7b5a75226bb8d49aaca24e22`: the slash/vim route surface
+/// plus the bare submitted words. This is the predicate the real submit
+/// dispatcher uses to terminate the CLIENT before any close-tab or provider
+/// send, regardless of how many tabs are open (a root window with no tab must
+/// still exit).
+#[cfg(feature = "native")]
+fn native_process_exit_command(command: &str) -> bool {
+    native_process_exit_route(command) || native_exit_word(command)
+}
+
+/// A typed command that closes a tab. Upstream exposes tab close only as
+/// `session.tab.close` bound to `<leader>w`
+/// (`packages/tui/src/config/keybind.ts:119`). Therefore NO typed command
+/// closes a tab: `/exit` terminates the client globally instead. Tabs close
+/// through the key binding, the tab context menu and the middle-click gesture,
+/// all of which preserve reopen/daemon work. Kept as an explicit predicate so
+/// `native_exit_route` has one dispatch seam for "local exit/close command".
+#[cfg(feature = "native")]
+fn native_close_tab_route(_command: &str) -> bool {
+    false
+}
+
+/// Single dispatch predicate for the exit/close local-command surface.
+/// Delegates to the global-exit union OR the (empty) typed close-tab surface,
+/// so a user-configured command can never shadow a built-in exit route and the
+/// Commands page has a local handler for it.
+#[cfg(feature = "native")]
+fn native_exit_route(command: &str) -> bool {
+    native_process_exit_command(command) || native_close_tab_route(command)
 }
 
 #[cfg(feature = "native")]
@@ -21515,18 +21846,39 @@ mod command_consumption_tests {
     /// words `exit`, `quit`, `:q`
     /// (`packages/tui/src/component/prompt/index.tsx:1128`, mirrored in
     /// `packages/tui/src/mini/prompt.shared.ts:71-76`); `:quit` is the
-    /// approved native extension of the same action. The previous version of
-    /// this test asserted that `/exit` closed a tab and must NOT exit — that
-    /// encoded the installed defect (root-window `/exit` closed a tab and the
-    /// app never terminated).
+    /// approved native extension of the same action. The previous assertion
+    /// that `/exit` closed a tab and must NOT exit encoded the installed
+    /// defect (root-window `/exit` closed a tab and the app never terminated).
+    ///
+    /// SCOPE: this checks helper-level alias recognition only — the
+    /// predicates classify spellings. It is NOT child-process, palette, PTY
+    /// or installed-journey runtime coverage.
     #[test]
-    fn every_exit_spelling_terminates_client_and_tab_close_stays_separate() {
-        for spelling in ["/exit", "/quit", "/q", "exit", "quit", ":q", ":quit"] {
+    fn native_exit_helpers_recognize_full_alias_set_and_keep_tab_close_separate() {
+        // Union predicate: every slash/vim alias and every bare exit word.
+        for spelling in ["/exit", "/quit", "/q", ":q", ":quit", "exit", "quit"] {
             assert!(
-                super::native_process_exit_route(spelling),
-                "{spelling} must terminate the client globally"
+                super::native_process_exit_command(spelling),
+                "{spelling} must be recognized as a client exit"
+            );
+            assert!(
+                super::native_exit_route(spelling),
+                "{spelling} must pass the local-command exit seam"
             );
         }
+        // Whitespace tolerance matches upstream's `trimmed` comparison.
+        for padded in ["  exit  ", "\t/q\n", " quit "] {
+            assert!(
+                super::native_process_exit_command(padded),
+                "{padded:?} must be recognized after trimming"
+            );
+        }
+        // No typed command closes a tab; `/new` creates a session and is not
+        // an exit spelling.
+        assert!(!super::native_close_tab_route("/exit"));
+        assert!(!super::native_close_tab_route("/new"));
+        assert!(!super::native_process_exit_command("/new"));
+        assert!(!super::native_exit_route("/new"));
         for not_exit in [
             "/close",
             "/tab",
@@ -21538,10 +21890,21 @@ mod command_consumption_tests {
             "/not-a-command",
         ] {
             assert!(
-                !super::native_process_exit_route(not_exit),
-                "{not_exit} must not terminate the client"
+                !super::native_process_exit_command(not_exit),
+                "{not_exit} must not be an exit spelling"
             );
         }
+        // The bare-word helper is exactly `exit | quit | :q` (trimmed); the
+        // route surface carries the slash and `:quit` spellings.
+        assert!(super::native_exit_word("exit"));
+        assert!(super::native_exit_word("quit"));
+        assert!(super::native_exit_word(":q"));
+        assert!(!super::native_exit_word("/exit"));
+        assert!(!super::native_exit_word(":quit"));
+        assert!(super::native_process_exit_route("/exit"));
+        assert!(super::native_process_exit_route(":quit"));
+        assert!(!super::native_process_exit_route("exit"));
+
         // Tab close is a SEPARATE action with no typed command: upstream's
         // `session.tab.close` has no `slash` entry (`app.tsx:878-884`) and is
         // bound to `<leader>w` (`config/keybind.ts:119`). The navigation
@@ -23645,5 +24008,76 @@ mod provider_method_parse_tests {
         let items = list.as_array().unwrap();
         let methods = ordered_provider_methods(items, "anthropic");
         assert_eq!(methods, vec![("api-key".to_owned(), "key".to_owned(), "API key".to_owned())]);
+    }
+}
+
+/// P11 — the displayed context percentage is bound to the model that PRODUCED
+/// the usage (`packages/tui/src/util/session.ts:46-66` `contextUsage`), never
+/// to the currently selected UI model. Unknown producer identity, a producer
+/// missing from the catalogue, or an absent/zero exact limit all yield `None`
+/// so the measured token total renders without an invented percentage.
+#[cfg(all(test, feature = "native"))]
+mod p11_usage_context_window_tests {
+    use super::*;
+    use opencode_rk_providers::router::ModelRef;
+
+    fn m(id: &str, provider: &str, window: Option<u64>) -> native_setup::Model {
+        native_setup::Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            provider_id: provider.to_owned(),
+            context_window: window,
+            free: false,
+            cost: None,
+            variants: Vec::new(),
+            provider_name: None,
+            provider_registry_name: None,
+        }
+    }
+
+    fn mr(provider: &str, model: &str) -> ModelRef {
+        ModelRef { provider_id: provider.to_owned(), model_id: model.to_owned() }
+    }
+
+    #[test]
+    fn usage_context_window_exact_match_returns_window() {
+        let models = vec![
+            m("gpt-4", "openai", Some(8192)),
+            m("claude-3", "anthropic", Some(200000)),
+        ];
+        let exact = mr("anthropic", "claude-3");
+        assert_eq!(usage_context_window(&models, &Some(exact)), Some(200000));
+    }
+
+    #[test]
+    fn usage_context_window_unknown_model_returns_none() {
+        let models = vec![m("gpt-4", "openai", Some(8192))];
+        let unknown = mr("anthropic", "claude-3");
+        assert_eq!(usage_context_window(&models, &Some(unknown)), None);
+        assert_eq!(usage_context_window(&models, &None), None);
+    }
+
+    #[test]
+    fn usage_context_window_zero_window_returns_none() {
+        let models = vec![m("gpt-4", "openai", Some(0))];
+        let matched = mr("openai", "gpt-4");
+        assert_eq!(usage_context_window(&models, &Some(matched)), None);
+    }
+
+    #[test]
+    fn usage_context_window_duplicate_provider_discriminates_by_id() {
+        let models = vec![
+            m("gpt-3.5", "openai", Some(4096)),
+            m("gpt-4", "openai", Some(8192)),
+        ];
+        let target = mr("openai", "gpt-4");
+        assert_eq!(usage_context_window(&models, &Some(target)), Some(8192));
+    }
+
+    #[test]
+    fn usage_context_window_no_selected_fallback_when_catalog_lacks_model() {
+        let catalog = vec![m("gpt-3.5", "openai", Some(4096))];
+        let producer_identity = mr("anthropic", "claude-3");
+        assert_eq!(usage_context_window(&catalog, &Some(producer_identity)), None);
     }
 }

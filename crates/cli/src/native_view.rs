@@ -20,9 +20,7 @@ use crate::native_modal_layer::DialogRect;
 use crate::native_view_chat::ChatView;
 use crate::native_tabs::TabReservation;
 use crate::native_view_dialogs::DialogView;
-use crate::native_view_layout::{
-    compose_frame, fit, session_horizontal_inset, Layout, RightPane,
-};
+use crate::native_view_layout::{compose_frame, fit, Layout, RightPane};
 use crate::native_view_pages::{Page, PageRow, PageState};
 use crate::native_view_sessions::{SessionRow, SessionView};
 use crate::native_view_status::StatusView;
@@ -91,6 +89,26 @@ impl ModalPresentation {
         (column < self.content_width && row < height).then_some((column, row))
     }
 }
+
+/// CP-15: owned editor-selection fact produced by the host editor
+/// integration. The rail's [`crate::native_status_rail::EditorContext`]
+/// borrows its path/ranges at paint time, so the producer stores owned bytes
+/// here. `None` is an explicit "no editor observation" (oc2 has no host editor
+/// selection event yet): it paints no file slot and never invents a path/range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditorFact {
+    path: String,
+    ranges: Vec<crate::native_status_rail::EditorRange>,
+    state: crate::native_status_rail::EditorState,
+}
+
+/// Producer tuple for [`NativeView::set_editor_selection`]:
+/// `(path, ranges, state)` observed from the host editor integration.
+pub type EditorSelectionFact = (
+    String,
+    Vec<crate::native_status_rail::EditorRange>,
+    crate::native_status_rail::EditorState,
+);
 
 pub struct NativeView {
     layout: Layout,
@@ -195,6 +213,10 @@ pub struct NativeView {
     /// (`prompt/footer.tsx:22-28` `subagents()`); painted in the prompt footer
     /// row as `N subagent(s)`.
     live_subagents: usize,
+    /// CP-15: live editor-selection fact for the `prompt.footer.file` rail
+    /// slot. `None` until the host editor integration reports a selection;
+    /// never synthesized from the composer draft or the transcript.
+    rail_editor: Option<EditorFact>,
     /// Live `command.palette.show` shortcut (`footer.tsx:110-120`): the
     /// `{key} commands` hint. Set from the resolved keymap, never guessed.
     rail_command_shortcut: Option<String>,
@@ -1378,6 +1400,7 @@ impl NativeView {
             composer_display: crate::native_prompt_pane::PromptDisplay::default(),
             prompt_surface: crate::native_composer::PromptSurface::new(),
             live_subagents: 0,
+            rail_editor: None,
             live_first_child: None,
             live_footer_hit: None,
             prompt_footer_hit: None,
@@ -1481,13 +1504,28 @@ impl NativeView {
 
     pub fn set_context_window(&mut self, window: Option<u64>) {
         self.context_window = window;
-        self.status.set_context_window(window);
+        // The selected model is display state, not usage authority. A late
+        // context-window call records the window for the next `set_usage`, but
+        // must not rebind the denominator of usage already observed from a
+        // producer. The render loop uses `set_render_context_window` for exactly
+        // this reason.
+        self.status.set_render_context_window(window);
+    }
+
+    /// Frame-selected metadata must not replace a usage producer's limit
+    /// (`packages/tui/src/util/session.ts:46-66` `contextUsage`). The frame's
+    /// `selected` model is display state, not usage authority.
+    pub fn set_render_context_window(&mut self, window: Option<u64>) {
+        self.status.set_render_context_window(window);
     }
 
     /// Update the sidebar's selected-model allowance projection.
     pub fn set_limit(&mut self, limit: Option<crate::native_view_status::native_sidebar::LimitSection>) {
         self.status.set_limit(limit);
     }
+    /// Display-only setter retained for test/legacy callers. New production
+    /// code must use [`Self::set_usage_for_window`], which carries a
+    /// usage-bearing window rather than the selected-derived `self.context_window`.
     pub fn set_usage(
         &mut self,
         input: u64,
@@ -1495,8 +1533,22 @@ impl NativeView {
         cached: Option<u64>,
         reasoning: Option<u64>,
     ) {
-        self.status
-            .set_usage(input, output, cached, reasoning, self.context_window);
+        self.set_usage_for_window(input, output, cached, reasoning, self.context_window);
+    }
+
+    /// Record provider usage together with the exact denominator of the model
+    /// that produced it (`util/session.ts:46-66` `contextUsage`). The live-turn
+    /// wiring passes the producer's window (or `None` when unknown/zero); later
+    /// render frames must not replace it.
+    pub fn set_usage_for_window(
+        &mut self,
+        input: u64,
+        output: u64,
+        cached: Option<u64>,
+        reasoning: Option<u64>,
+        window: Option<u64>,
+    ) {
+        self.status.set_usage(input, output, cached, reasoning, window);
     }
 
     /// Compatibility shim for the first layout handoff.  Busy state is
@@ -1760,6 +1812,44 @@ impl NativeView {
         self.live_first_child = first.filter(|_| running > 0);
     }
 
+    /// CP-15: install the observed editor-selection fact for the composer's
+    /// `prompt.footer.file` rail slot. `None` is an explicit no-selection
+    /// producer: it renders no file label and never invents a path or range.
+    /// The caller passes exactly what the host editor integration reported;
+    /// this view only projects the confirmed tuple at paint time.
+    pub fn set_editor_selection(&mut self, fact: Option<EditorSelectionFact>) {
+        self.rail_editor = fact.map(|(path, ranges, state)| EditorFact {
+            path,
+            ranges,
+            state,
+        });
+    }
+
+    /// Alias using the rail's `EditorContext` vocabulary. Same producer as
+    /// [`Self::set_editor_selection`], kept so either integration spelling is
+    /// unambiguous.
+    pub fn set_editor_context(&mut self, fact: Option<EditorSelectionFact>) {
+        self.set_editor_selection(fact);
+    }
+
+    /// CP-16: real shell-record count from the acknowledged `GET /api/shell`
+    /// listing held by the Shell dock. Zero means no listing was observed —
+    /// never a fabricated count.
+    #[must_use]
+    pub fn live_shell_count(&self) -> usize {
+        self.live_shell_rows.len()
+    }
+
+    /// Borrow the retained editor fact as the rail's selection context.
+    fn rail_editor_context(&self) -> Option<crate::native_status_rail::EditorContext<'_>> {
+        let fact = self.rail_editor.as_ref()?;
+        Some(crate::native_status_rail::EditorContext {
+            path: &fact.path,
+            ranges: &fact.ranges,
+            state: fact.state,
+        })
+    }
+
     /// Resolved footer shortcut hints (`footer.tsx:99-120`): the `commands`
     /// (`command.palette.show`) and `agents` (`agent.cycle`) key labels. Pass
     /// `None` when the keymap entry is unbound so no hint is fabricated.
@@ -1976,7 +2066,7 @@ impl NativeView {
     pub fn set_prompt_footer_hover(&mut self, x: u16, y: u16) -> bool {
         let hovered = self.prompt_footer_hit.is_some_and(|(left, top, width)|
             x >= left && x < left.saturating_add(width) && y == top);
-        let live = hovered && self.live_subagent_label().is_some();
+        let live = hovered && self.live_footer_counts_label().is_some();
         let location = hovered && !self.prompt_surface.is_busy();
         if self.footer_live_hovered == live && self.footer_location_hovered == location { return false; }
         self.footer_live_hovered = live;
@@ -1993,8 +2083,37 @@ impl NativeView {
             .flatten()
     }
 
-    fn live_subagent_label(&self) -> Option<String> {
-        crate::native_status::subagent_label(self.live_subagents)
+    /// CP-15/CP-16: the `prompt.footer` rail facts — real, caller-confirmed
+    /// live counts (running children from `/children`, shell records from
+    /// `GET /api/shell`) and the observed editor-selection file slot. The
+    /// shared shell footer deliberately does NOT carry these fields: the
+    /// rail's `Live`/`EditorFile` spans map to `RailSlot::Footer`/`File`, so
+    /// feeding them there would paint the facts a second time in the
+    /// statusline row. This single producer feeds the in-body composer footer
+    /// row instead (`footer.tsx` plugin slot, not the shared shell statusline).
+    fn composer_footer_facts(&self) -> crate::native_status_rail::RailFacts<'_> {
+        crate::native_status_rail::RailFacts {
+            subagents: self.live_subagents,
+            shells: self.live_shell_count(),
+            editor: self.rail_editor_context(),
+            live_hovered: self.footer_live_hovered,
+            ..crate::native_status_rail::RailFacts::new(usize::from(self.layout.cols))
+        }
+    }
+
+    /// CP-15/CP-16: the combined live-count span projected from
+    /// [`Self::composer_footer_facts`] through the rail's `Live` segment —
+    /// never a hardcoded `0/0` and never a fabricated count. Both zero means
+    /// no fact was observed, so the rail emits no `Live` span and no label is
+    /// painted (never a fabricated `0 subagents · 0 shells`).
+    fn live_footer_counts_label(&self) -> Option<String> {
+        let spans = crate::native_status_rail::rail_spans(&self.composer_footer_facts());
+        let text: String = spans
+            .iter()
+            .filter(|span| span.segment == crate::native_status_rail::RailSegment::Live)
+            .map(|span| span.text.as_str())
+            .collect();
+        (!text.is_empty()).then_some(text)
     }
 
     /// Install the retained `/children` facts: the footer count/navigation
@@ -2687,12 +2806,25 @@ impl NativeView {
             live_hovered: self.footer_live_hovered,
             location_hovered: self.footer_location_hovered,
             // Same budget the caller's `footer_directory` fallback used.
+            // Live counts / editor facts ride `composer_footer_facts()` and
+            // paint in the composer footer row, not this Status slot.
             location_width: usize::from(self.layout.cols.saturating_sub(4)),
             ..crate::native_status_rail::RailFacts::new(usize::from(self.layout.cols))
         };
         crate::native_status_rail::slot_text(
             &crate::native_status_rail::rail_spans(&facts),
             crate::native_status_rail::RailSlot::Status,
+        )
+    }
+
+    /// CP-15: text of the `prompt.footer.file` rail slot. The editor selection
+    /// is a distinct rail fact (`index.tsx:1968-1981`): a confirmed selection
+    /// paints its file/selection label, an explicit `None` producer paints
+    /// nothing. Never derived from the composer draft or the transcript.
+    fn composer_editor_text(&self) -> String {
+        crate::native_status_rail::slot_text(
+            &crate::native_status_rail::rail_spans(&self.composer_footer_facts()),
+            crate::native_status_rail::RailSlot::File,
         )
     }
 
@@ -2723,7 +2855,15 @@ impl NativeView {
         } else {
             self.composer_metadata()
         };
-        let Some(label) = self.live_subagent_label().filter(|_| !self.shell_mode) else {
+        // CP-15: the editor-file slot is a distinct rail fact. Paint a
+        // confirmed selection fact in the same footer row; an explicit `None`
+        // producer contributes nothing, so no path/range is ever fabricated.
+        let base = match self.composer_editor_text() {
+            editor if editor.is_empty() => base,
+            editor if base.is_empty() => editor,
+            editor => format!("{base} · {editor}"),
+        };
+        let Some(label) = self.live_footer_counts_label().filter(|_| !self.shell_mode) else {
             return (base, None);
         };
         let width = usize::from(row_width);
@@ -2879,6 +3019,22 @@ impl NativeView {
             == crate::native_pane_resize::PanelPresentation::Fullscreen
     }
 
+    /// LAY-10 (`app.tsx:615-619`): `tabsVisible = tabsAvailable && !fullscreenPanel`.
+    /// The tab shell (horizontal strip or vertical rail) hides *only* while the
+    /// live diff panel is fullscreen; a docked panel keeps it. The live loop
+    /// resolves this once per frame, before it builds the rail, through this
+    /// same method the live-view tests call — so an inverted condition in the
+    /// painter cannot hide behind a re-implemented test expression. It is
+    /// computed from current state every frame, so a resize that re-docks the
+    /// panel naturally brings the tabs back with no sticky bookkeeping.
+    #[must_use]
+    pub fn tabs_visible(&self) -> bool {
+        crate::native_pane_resize::tabs_visible(
+            self.tab_reservation.orientation.is_some(),
+            self.diff_panel_fullscreen(),
+        )
+    }
+
     #[must_use]
     pub fn diff_panel_patch(&self) -> Option<&str> {
         self.diff_panel.patch.as_deref()
@@ -2946,7 +3102,7 @@ impl NativeView {
                 main_width: layout.session_width,
                 // LAY-02: the route inset keys on the full terminal width,
                 // never on the pane width left beside the diff panel.
-                main_padding: session_horizontal_inset(self.layout.cols),
+                main_padding: crate::native_view_layout::session_horizontal_inset(self.layout.cols),
                 sidebar_offset: Some(layout.pane.x),
                 sidebar_width: layout.pane.width,
             };
@@ -2981,7 +3137,7 @@ impl NativeView {
             main_width: pane.main_width,
             // LAY-02 (`index.tsx:1513-1515`): the route inset flips 1 -> 2 at
             // FULL terminal width 44, whatever the tab rail/sidebar left over.
-            main_padding: session_horizontal_inset(self.layout.cols),
+            main_padding: crate::native_view_layout::session_horizontal_inset(self.layout.cols),
             sidebar_offset,
             sidebar_width,
         }
@@ -3027,9 +3183,13 @@ impl NativeView {
     /// anchor capture/restore and `render_content` all measure text through
     /// this one value so pagination wraps exactly like the painted frame.
     fn session_content_width(&self) -> u16 {
-        self.presentation()
+        // LAY-02: derive the content width from the SAME published presentation
+        // that owns `main_padding`, so measuring text and the painted frame use
+        // one inset authority and `presentation()` is computed only once.
+        let presentation = self.presentation();
+        presentation
             .main_width
-            .saturating_sub(2 * self.session_route_inset())
+            .saturating_sub(2 * presentation.main_padding)
             .saturating_sub(crate::native_view_layout::transcript_scrollbar_reservation(
                 self.scrollbar_enabled,
             ))
@@ -3076,17 +3236,23 @@ impl NativeView {
     /// from route and bounded draft rows, never from visible text matching.
     pub fn composer_region(&self, draft: &str) -> Option<(u16, u16, u16, u16)> {
         let height = self.render_height();
-        let width = self.presentation().main_width;
+        // LAY-02 single source: read main_width AND main_padding from one
+        // published presentation so the composer box and the painted frame
+        // cannot disagree about the route inset (1 below terminal width 44,
+        // else 2). `session_route_inset()` exposes this same value to the
+        // other session-route consumers.
+        let presentation = self.presentation();
+        let width = presentation.main_width;
         if height == 0 || width <= 4 || !matches!(self.pages.page(), Page::Chat | Page::Theme) {
             return None;
         }
         // Upstream child sessions replace the main composer with return-parent UI.
         if self.parent_session { return None; }
         if self.session_route {
-            // LAY-02: the route inset (1 below the 44-column terminal
-            // boundary, else 2) owns the composer box placement, so the
-            // region, the painted frame and the cursor projection agree.
-            let inset = self.session_route_inset();
+            // LAY-02: the published main_padding owns the composer box
+            // placement, so the region, the painted frame and the cursor
+            // projection all derive from the same inset authority.
+            let inset = presentation.main_padding;
             // The dock takes its rows out of the shared body budget, exactly
             // like the composer slot sharing the scrollbox (`index.tsx:1591-1611`).
             let dock_height = self.painted_dock_height(width.saturating_sub(2 * inset));
@@ -3151,13 +3317,13 @@ impl NativeView {
     }
 
     /// The same cell rectangle drives both drawing and pointer admission.
+    /// LAY-02: read `main_width` and `main_padding` from ONE published
+    /// presentation so the rail geometry cannot disagree with the composer
+    /// box about the session route's 1/2-column inset.
     pub fn session_prompt_rail(&self, draft: &str) -> bool {
+        let presentation = self.presentation();
         self.session_route && crate::native_view_chat::session_composer_layout(
-            usize::from(
-                self.presentation()
-                    .main_width
-                    .saturating_sub(2 * self.session_route_inset()),
-            ),
+            usize::from(presentation.main_width.saturating_sub(2 * presentation.main_padding)),
             self.session_body_height(), draft, &self.box_appearance, self.layout.cols, self.layout.rows,
         ).rail
     }
@@ -4663,8 +4829,10 @@ impl NativeView {
         let width = presentation.main_width;
         // LAY-02: the session route's own horizontal inset (1 below the
         // 44-column terminal boundary, else 2) applied by every consumer of
-        // the session body below.
-        let route_inset = self.session_route_inset();
+        // the session body below. Read it from the single published
+        // presentation already computed above — `session_route_inset()`
+        // exposes this same value to consumers without a presentation in hand.
+        let route_inset = presentation.main_padding;
         // The shown transcript scrollbar reserves the upstream two cells
         // (viewport `paddingRight` 1 + track 1) on top of the route's own
         // 1+1/2+2 inset, so text never runs under the track.
@@ -5816,12 +5984,17 @@ impl NativeView {
         // in the `right` right-aligned term (oc2 extension; upstream has no
         // such cell), so the rail never overwrites it.
         let facts = crate::native_status_rail::RailFacts {
-            // Live subagent/shell counts are painted by the in-body
-            // `composer_footer_row` (`prompt.footer` slot) with the child
-            // navigation hit contract; this shared shell footer adds only the
-            // usage/cost status list and the `commands`/`agents` hints.
+            // Live subagent/shell counts and the editor file slot are painted
+            // by the in-body `composer_footer_row` (`prompt.footer` slot) via
+            // `composer_footer_facts()`, with the child-navigation hit
+            // contract. This shared shell footer adds only the usage/cost
+            // status list and the `commands`/`agents` hints. Feeding live
+            // counts here would paint them a second time: the rail's `Live`
+            // span maps to `RailSlot::Footer`, so it survives
+            // `footer_statusline_text` and lands in the statusline row too.
             subagents: 0,
             shells: 0,
+            editor: None,
             usage: &usage_rows,
             command_shortcut: self.rail_command_shortcut.as_deref(),
             agent_shortcut: self.rail_agent_shortcut.as_deref(),
@@ -8408,6 +8581,56 @@ mod live_diff_panel_tests {
         assert!(view.diff_panel_fullscreen());
         assert_eq!(view.presentation().main_width, 0);
     }
+
+    // LAY-10: the live loop and the paint tests both read `tabs_visible()`, so
+    // this asserts the shared decision, not a re-implemented expression. With a
+    // 42-cell rail, 150 columns leave the 108 needed to dock the panel (tabs
+    // stay); 149 columns force fullscreen (tabs hide). Explicit fullscreen
+    // hides them at any width, and closing the panel restores them.
+    #[test]
+    fn lay10_tabs_visible_only_while_panel_is_docked() {
+        use crate::native_tabs::TabOrientation;
+        let shell = |cols: u16, rows: u16| {
+            TabReservation::for_view_with_width(
+                TabOrientation::Vertical, cols, rows, TabReservation::VERTICAL_WIDTH,
+            )
+        };
+
+        // 150 columns: rail 42 leaves 108 — exactly split-capable. Docked,
+        // so the shell is visible and the session column is still painted.
+        let docked_shell = shell(150, 40);
+        let mut docked = NativeView::new(150, 40);
+        docked.set_session_route(true);
+        docked.set_tab_reservation(docked_shell);
+        assert!(docked.toggle_diff_panel(None, false));
+        assert!(!docked.diff_panel_fullscreen());
+        assert!(docked.tabs_visible());
+        assert!(docked.presentation().main_width > 0);
+
+        // 149 columns: rail 42 leaves 107 — below the split minimum, so the
+        // panel is forced fullscreen and the shell hides.
+        let hidden_shell = shell(149, 40);
+        let mut hidden = NativeView::new(149, 40);
+        hidden.set_session_route(true);
+        hidden.set_tab_reservation(hidden_shell);
+        assert!(hidden.toggle_diff_panel(None, false));
+        assert!(hidden.diff_panel_fullscreen());
+        assert!(!hidden.tabs_visible());
+        assert_eq!(hidden.presentation().main_width, 0);
+
+        // Explicit fullscreen at a wide viewport also hides the shell.
+        let mut explicit = NativeView::new(150, 40);
+        explicit.set_session_route(true);
+        explicit.set_tab_reservation(docked_shell);
+        assert!(explicit.toggle_diff_panel(None, true));
+        assert!(!explicit.tabs_visible());
+
+        // Closing the panel restores tabs regardless of viewport width.
+        explicit.close_diff_panel();
+        assert!(explicit.tabs_visible());
+        hidden.close_diff_panel();
+        assert!(hidden.tabs_visible());
+    }
 }
 
 #[cfg(test)]
@@ -8529,6 +8752,170 @@ mod tests {
             classes[composer_start - 1],
             crate::native_view_chat::ChatRowClass::Blank,
             "LAY-15: reserved blank row stays above the composer while scrolled away from tail: {classes:?}"
+        );
+    }
+
+    /// LAY-15: the reserved blank row is a property of the live composer state,
+    /// so it must also survive with a non-empty draft (an active prompt, still
+    /// with no jump action). The draft exercises the active-composer scaffold —
+    /// including the rail metadata row and send affordance — without which a
+    /// reservation that only holds for an empty draft would be incomplete.
+    #[test]
+    fn lay_15_reserved_blank_row_survives_with_active_composer_and_no_jump() {
+        let mut view = super::NativeView::new(80, 24);
+        view.set_session_route(true);
+        let text = (0..80)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = crate::native_view_chat::ChatMessage::text(
+            crate::native_view_chat::ChatRole::Assistant,
+            text,
+        );
+        let frame = view.render_typed("a live draft", &[message], false, &[]);
+
+        let classes = view.chat_row_classes();
+        let composer_start = classes
+            .iter()
+            .position(|class| *class == crate::native_view_chat::ChatRowClass::Composer)
+            .expect("composer row painted in the live transcript render");
+        assert!(composer_start > 0, "a row exists above the composer");
+        assert_eq!(
+            classes[composer_start - 1],
+            crate::native_view_chat::ChatRowClass::Blank,
+            "LAY-15: one blank row stays reserved above an active composer with no jump action: {classes:?}"
+        );
+        assert!(
+            frame[composer_start - 1].trim().is_empty(),
+            "LAY-15: the reserved row carries no transcript text above an active composer: {:?}",
+            frame[composer_start - 1]
+        );
+    }
+
+    /// LAY-15: the reserved blank row above the composer must be present in
+    /// every viewport size when no jump action exists. A full transcript is
+    /// used at each height so that, before the reservation, the row would be
+    /// transcript text rather than an incidental blank from a short render.
+    /// Covering several layouts pins the guarantee to the render contract, not
+    /// to a single terminal geometry.
+    #[test]
+    fn lay_15_reserved_blank_row_present_at_every_viewport_size_without_jump() {
+        for (cols, rows) in [(100u16, 20u16), (80, 24), (160, 40)] {
+            let mut view = super::NativeView::new(cols, rows);
+            view.set_session_route(true);
+            let text = (0..120)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let message = crate::native_view_chat::ChatMessage::text(
+                crate::native_view_chat::ChatRole::Assistant,
+                text,
+            );
+            let frame = view.render_typed("", &[message], false, &[]);
+            let classes = view.chat_row_classes();
+            let composer_start = classes
+                .iter()
+                .position(|class| *class == crate::native_view_chat::ChatRowClass::Composer)
+                .unwrap_or_else(|| panic!("composer painted at {cols}x{rows}: {classes:?}"));
+            assert!(composer_start > 0, "a transcript row above composer at {cols}x{rows}");
+            assert_eq!(
+                classes[composer_start - 1],
+                crate::native_view_chat::ChatRowClass::Blank,
+                "LAY-15: reserved blank row above composer at {cols}x{rows}: {classes:?}"
+            );
+            // At wide geometries the docked sidebar paints its own border/text
+            // into every frame row, including the reserved one, so the frame
+            // text assertion is meaningful only when no sidebar is docked. The
+            // row-class invariant above still holds in every geometry.
+            if view.presentation().sidebar_offset.is_none() {
+                assert!(
+                    frame[composer_start - 1].trim().is_empty(),
+                    "LAY-15: reserved row carries no transcript text at {cols}x{rows}: {:?}",
+                    frame[composer_start - 1]
+                );
+            }
+        }
+    }
+
+    /// LAY-15: the strongest "no jump action" case is an empty transcript —
+    /// there is literally no history to jump to or load. Upstream still keeps
+    /// the action row (`routes/session/index.tsx:1570`), so the live render must
+    /// reserve the blank row directly above the composer even with zero
+    /// messages. The reservation is unconditional in `render_styled_mode`
+    /// (independent of scroll/message state), so this holds with no action.
+    #[test]
+    fn lay_15_reserved_blank_row_survives_empty_transcript_without_jump() {
+        let mut view = super::NativeView::new(80, 24);
+        view.set_session_route(true);
+        // Empty typed transcript: no messages produce a jump/loading action.
+        let frame = view.render_typed("", &[], false, &[]);
+
+        let classes = view.chat_row_classes();
+        let composer_start = classes
+            .iter()
+            .position(|class| *class == crate::native_view_chat::ChatRowClass::Composer)
+            .expect("composer row painted in the live transcript render");
+        assert!(composer_start > 0, "a row exists above the composer");
+        assert_eq!(
+            classes[composer_start - 1],
+            crate::native_view_chat::ChatRowClass::Blank,
+            "LAY-15: blank row stays reserved above composer with an empty transcript: {classes:?}"
+        );
+        assert!(
+            frame[composer_start - 1].trim().is_empty(),
+            "LAY-15: reserved row above an empty transcript carries no text: {:?}",
+            frame[composer_start - 1]
+        );
+    }
+
+    /// LAY-15: the reserved blank row above the composer is unconditional on
+    /// jump state *and* on busy/streaming state. This is the strongest live-path
+    /// case: a busy (history-loading / streaming) assistant turn whose text
+    /// fills the body, with an empty draft and the transcript at the tail, so
+    /// no jump action is installed. The row directly above the composer must
+    /// still be reserved, carry no streaming/transcript text, and carry no
+    /// markdown run spans — nothing may reclaim it for content in any of the
+    /// three observable dimensions (row class, frame text, styled spans).
+    /// The reservation lives in `render_styled_with_spans_mode` and is restated
+    /// in screen order after the visible slice is painted, so it holds here.
+    #[test]
+    fn lay_15_reserved_blank_row_survives_busy_turn_without_jump_action() {
+        let mut view = super::NativeView::new(80, 24);
+        view.set_session_route(true);
+        let text = (0..80)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = crate::native_view_chat::ChatMessage::text(
+            crate::native_view_chat::ChatRole::Assistant,
+            text,
+        );
+        // Busy (streaming/history-loading), empty draft, tail position: no jump
+        // action is present, yet the reserved row above the composer must hold.
+        let frame = view.render_typed("", &[message], true, &[]);
+
+        let classes = view.chat_row_classes();
+        let composer_start = classes
+            .iter()
+            .position(|class| *class == crate::native_view_chat::ChatRowClass::Composer)
+            .expect("composer row painted in the live transcript render");
+        assert!(composer_start > 0, "a row exists above the composer");
+        let reserved = composer_start - 1;
+        assert_eq!(
+            classes[reserved],
+            crate::native_view_chat::ChatRowClass::Blank,
+            "LAY-15: the reserved row stays blank during a busy turn with no jump action: {classes:?}"
+        );
+        assert!(
+            frame[reserved].trim().is_empty(),
+            "LAY-15: the reserved row carries no streaming text during a busy turn: {:?}",
+            frame[reserved]
+        );
+        assert!(
+            view.chat_markdown_spans()
+                .get(reserved)
+                .map_or(true, |spans| spans.is_empty()),
+            "LAY-15: the reserved row carries no markdown spans during a busy turn"
         );
     }
 
@@ -11088,6 +11475,187 @@ mod live_footer_tests {
 }
 
 #[cfg(test)]
+mod footer_facts_tests {
+    use super::*;
+    use crate::native_status_rail::{EditorRange, EditorState};
+
+    const ROOT: &str = "11111111-1111-1111-1111-111111111111";
+
+    fn live_children_status() -> crate::native_children::live::Status {
+        let mut status = crate::native_children::live::Status::default();
+        status
+            .apply(
+                ROOT,
+                &serde_json::json!({ "children": [
+                    {
+                        "session_id": "22222222-2222-2222-2222-222222222222",
+                        "parent_id": ROOT,
+                        "description": "first child",
+                        "agent": "explore",
+                        "state": "running"
+                    },
+                    {
+                        "session_id": "33333333-3333-3333-3333-333333333333",
+                        "parent_id": ROOT,
+                        "description": "second child",
+                        "agent": "build",
+                        "state": "running"
+                    }
+                ] }),
+            )
+            .expect("fixture children listing");
+        status
+    }
+
+    /// The in-body composer footer row, located by the live-count hit that
+    /// same row publishes. Counts and the editor file slot paint HERE (the
+    /// `prompt.footer` rail slots), never in the shared shell statusline.
+    fn composer_footer_row(view: &NativeView, frame: &[String]) -> String {
+        let (_, y, _) = view.live_footer_hit().expect("live label admitted");
+        frame[usize::from(y)].clone()
+    }
+
+    /// CP-16: the footer's live-count producer reads the retained `/children`
+    /// status and the acknowledged `GET /api/shell` listing — never a
+    /// hardcoded zero. A shell status transition leaves the count unchanged
+    /// (upstream `footer.tsx:29-35` counts records by identity, not status).
+    #[test]
+    fn cp16_footer_paints_live_children_and_shell_counts_from_view_state() {
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        view.set_workspace("/fixture/project".to_owned());
+
+        // No producer facts: no fabricated counts anywhere in the frame.
+        assert_eq!(view.live_shell_count(), 0);
+        let frame = view.render_typed("", &[], false, &[]);
+        let all = frame.join("\n");
+        assert!(!all.contains("subagent"), "no children observed: {all}");
+        assert_eq!(view.live_footer_hit(), None);
+
+        // Real facts: two running children (the live navigation status) and
+        // two daemon shell records.
+        view.set_live_children_status(&live_children_status());
+        assert_eq!(view.live_subagents, 2, "two running children were observed");
+        view.set_live_shell_rows(
+            vec![
+                crate::native_shell::ShellEntry::new("s1", "cargo test", "running"),
+                crate::native_shell::ShellEntry::new("s2", "tail -f log", "completed"),
+            ],
+            &[],
+        );
+        assert_eq!(view.live_shell_count(), 2);
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(row.contains("2 subagents · 2 shells"), "live counts: {row:?}");
+        assert_eq!(row.matches("2 subagents").count(), 1, "single paint: {row:?}");
+        assert_eq!(
+            frame.join("\n").matches("2 subagents").count(),
+            1,
+            "counts must not be painted twice in one frame"
+        );
+        // The shared shell statusline must stay count-free: the rail's `Live`
+        // span maps to `RailSlot::Footer`, so feeding live counts into that
+        // footer would duplicate the label here (the prior regression).
+        let shared = frame.last().expect("statusline row");
+        assert!(!shared.contains("subagent"), "no double paint: {shared:?}");
+        assert!(!shared.contains("shell"), "no double paint: {shared:?}");
+
+        // A shell transitioning running -> completed is still the same record.
+        view.set_live_shell_rows(
+            vec![
+                crate::native_shell::ShellEntry::new("s1", "cargo test", "completed"),
+                crate::native_shell::ShellEntry::new("s2", "tail -f log", "completed"),
+            ],
+            &[],
+        );
+        assert_eq!(view.live_shell_count(), 2);
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(
+            row.contains("2 shells"),
+            "a status transition never changes the count: {row:?}"
+        );
+
+        // Retraction: losing the daemon listing clears the count honestly.
+        view.set_live_shell_rows(Vec::new(), &[]);
+        assert_eq!(view.live_shell_count(), 0);
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(!row.contains("shell"), "retracted shells: {row:?}");
+        assert!(row.contains("2 subagents"), "children remain: {row:?}");
+
+        // The editor selection rides the same footer rail: a confirmed fact
+        // paints its file/selection label, a retracted one paints nothing.
+        view.set_editor_selection(Some((
+            "/fixture/project/src/app.tsx".to_owned(),
+            vec![EditorRange {
+                start_line: 3,
+                start_character: 0,
+                end_line: 3,
+                end_character: 8,
+            }],
+            EditorState::Attached,
+        )));
+        // Upstream `index.tsx:246-250`: non-`index.*` files render their
+        // basename (`app.tsx`), not a directory-qualified path; the single
+        // range on line 3 yields the `#3` selection suffix.
+        let frame = view.render_typed("", &[], false, &[]);
+        let row = composer_footer_row(&view, &frame);
+        assert!(row.contains("app.tsx#3"), "editor fact: {row:?}");
+        assert_eq!(row.matches("app.tsx#3").count(), 1, "single paint: {row:?}");
+    }
+
+    /// CP-15: the editor-file rail slot follows the producer. An explicit
+    /// `None` paints nothing; a confirmed `(path, ranges, state)` tuple paints
+    /// the file/selection label; retraction removes it.
+    #[test]
+    fn cp15_footer_editor_slot_follows_the_selection_producer() {
+        let mut view = NativeView::new(120, 32);
+        view.set_session_route(true);
+        view.set_workspace("/fixture/project".to_owned());
+
+        view.set_editor_selection(None);
+        let frame = view.render_typed("", &[], false, &[]);
+        let all = frame.join("\n");
+        assert!(!all.contains("index.tsx"), "no editor fact: {all}");
+        assert!(!all.contains("#7-9"), "no selection: {all}");
+
+        let range = EditorRange {
+            start_line: 7,
+            start_character: 2,
+            end_line: 9,
+            end_character: 4,
+        };
+        view.set_editor_selection(Some((
+            "/fixture/project/src/index.tsx".to_owned(),
+            vec![range],
+            EditorState::Pending,
+        )));
+        let frame = view.render_typed("", &[], false, &[]);
+        // No live counts -> no hit, so locate the row by the editor label.
+        let row = frame
+            .iter()
+            .find(|row| row.contains("index.tsx"))
+            .expect("editor label painted")
+            .clone();
+        assert!(row.contains("src/index.tsx"), "editor path: {row:?}");
+        assert!(row.contains("#7-9"), "selection label: {row:?}");
+        assert_eq!(
+            frame.join("\n").matches("src/index.tsx").count(),
+            1,
+            "the file slot paints once, not in the shared statusline"
+        );
+
+        // The alias setter is the same producer, so it can retract just as well.
+        view.set_editor_context(None);
+        let frame = view.render_typed("", &[], false, &[]);
+        let all = frame.join("\n");
+        assert!(!all.contains("index.tsx"), "retracted editor fact: {all}");
+        assert!(!all.contains("#7-9"), "retracted selection: {all}");
+    }
+}
+
+#[cfg(test)]
 mod composer_dock_tests {
     use super::*;
     use crate::native_dock::{DockKey, DockKeyOutcome, DockTabId};
@@ -12128,6 +12696,212 @@ mod route_inset_boundary_tests {
         }
     }
 
+    /// LAY-02 full-terminal-width invariant: the inset is keyed on the WHOLE
+    /// terminal width (`dimensions().width < 44 ? 1 : 2`), never on the narrower
+    /// session column left beside a vertical tab rail. A wide viewport whose
+    /// tab rail shrinks `main_width` must still publish inset 2, and a 43/44
+    /// boundary viewport must not shift its inset just because a rail is
+    /// installed. This guards the predicate input that the whole composer math
+    /// depends on.
+    #[test]
+    fn route_inset_keys_on_full_width_not_the_narrowed_session_column() {
+        use crate::native_tabs::{TabOrientation, TabReservation};
+
+        for (cols, expected) in [(43u16, 1u16), (44, 2), (148, 2)] {
+            let mut view = NativeView::new(cols, 30);
+            view.set_session_route(true);
+            let rail = TabReservation::for_view(TabOrientation::Vertical, cols, 30);
+            view.set_tab_reservation(rail);
+            // At 148 the vertical rail really narrows the session column
+            // (`main_width == cols - rail width`), so the two widths differ.
+            assert!(
+                cols != 148 || view.presentation().main_width < cols,
+                "the wide case must actually narrow the session column"
+            );
+            assert_eq!(
+                view.presentation().main_padding,
+                expected,
+                "presentation inset keys on full terminal width {cols}"
+            );
+            assert_eq!(
+                view.session_route_inset(),
+                expected,
+                "composer inset authority keys on full terminal width {cols}"
+            );
+        }
+    }
+
+    /// LAY-02 observable: crossing 43 -> 44 flips the published inset 1 -> 2,
+    /// and the flip is consumed by the composer box width (41 -> 40), so the
+    /// prompt/footer columns shrink rather than overflowing the view. Reading
+    /// geometry back from `composer_region` (not from the inset helper) proves
+    /// the composer math is driven by `presentation().main_padding`.
+    #[test]
+    fn composer_width_shrinks_when_the_inset_flips_from_43_to_44() {
+        let mut measured = Vec::new();
+        for (cols, inset, expected_width) in [(43u16, 1u16, 41u16), (44, 2, 40)] {
+            let mut view = NativeView::new(cols, 14);
+            view.set_session_route(true);
+            let presentation = view.presentation();
+            assert_eq!(presentation.main_padding, inset, "published inset at {cols}");
+            assert_eq!(
+                presentation.main_width.saturating_sub(2 * presentation.main_padding),
+                expected_width,
+                "main_width minus the two published insets at {cols}"
+            );
+            let draft = "draft";
+            let (left, _, width, _) =
+                view.composer_region(draft).expect("composer region at {cols}");
+            assert_eq!(
+                (left, width),
+                (inset, expected_width),
+                "composer box consumes the published inset at {cols}"
+            );
+            let rows = view.render_typed(draft, &[], false, &[]);
+            for row in &rows {
+                let mut cells = 0usize;
+                crate::native_view_layout::visit_unpadded_cells(
+                    row,
+                    usize::from(u16::MAX),
+                    |_, cell| cells += cell,
+                );
+                assert_eq!(cells, usize::from(cols), "prompt/footer row fits {cols}: {row:?}");
+            }
+            measured.push(width);
+        }
+        assert_eq!(measured, vec![41, 40], "the inset flip narrows the composer one cell");
+    }
+
+    /// LAY-02 single-authority sweep across the breakpoint neighbours: the
+    /// published [`ViewPresentation::main_padding`] is the one inset value that
+    /// drives every session-route geometry consumer. For each width the inset
+    /// helper, the composer box's left edge and its width must all agree with
+    /// that published value, and the strict `< 44` predicate must hold at both
+    /// immediate neighbours of the flip (42/43 -> 1, 44/45 -> 2). If any
+    /// consumer regressed to a literal 1/2/4, one of these equalities breaks.
+    #[test]
+    fn lay_02_inset_authority_sweep_at_breakpoint_neighbours() {
+        for (cols, inset) in [(42u16, 1u16), (43, 1), (44, 2), (45, 2)] {
+            let mut view = NativeView::new(cols, 16);
+            view.set_session_route(true);
+            let published = view.presentation().main_padding;
+            assert_eq!(published, inset, "published inset at {cols} columns");
+            assert_eq!(
+                view.session_route_inset(),
+                published,
+                "every consumer reads the single published inset at {cols}"
+            );
+            let (left, _, width, _) =
+                view.composer_region("draft").expect("composer region at {cols}");
+            assert_eq!(left, published, "composer left edge is the published inset at {cols}");
+            assert_eq!(
+                width,
+                view.presentation().main_width - 2 * published,
+                "composer width derives from the published inset at {cols}"
+            );
+            assert!(
+                usize::from(left) + usize::from(width) <= usize::from(cols),
+                "composer/prompt stays inside the {cols}-column view"
+            );
+        }
+    }
+
+    /// LAY-02 observable at the exact breakpoint: the published inset flips
+    /// 1 -> 2 between 43 and 44 full terminal columns, and the composer box
+    /// that carries the prompt/footer rows is narrowed by that SAME published
+    /// inset on both sides, so it never spills outside the view. Reading the
+    /// geometry back from `composer_region` proves the composer math is driven
+    /// by `presentation().main_padding`, not a literal 2 / `width - 4`.
+    #[test]
+    fn lay_02_published_inset_narrows_composer_at_43_and_44() {
+        let mut widths = Vec::new();
+        for (cols, inset) in [(43u16, 1u16), (44, 2)] {
+            let mut view = NativeView::new(cols, 16);
+            view.set_session_route(true);
+            let presentation = view.presentation();
+            assert_eq!(presentation.main_padding, inset, "published inset at {cols} columns");
+            assert_eq!(
+                view.session_route_inset(),
+                presentation.main_padding,
+                "every consumer reads the one published inset at {cols}"
+            );
+            let (left, _, width, _) =
+                view.composer_region("draft").expect("composer region at {cols}");
+            assert_eq!(left, inset, "composer left edge is the published inset at {cols}");
+            assert_eq!(
+                width,
+                presentation.main_width.saturating_sub(2 * presentation.main_padding),
+                "composer width subtracts both published insets at {cols}"
+            );
+            assert!(
+                usize::from(left) + usize::from(width) <= usize::from(cols),
+                "composer/prompt stays inside the {cols}-column view"
+            );
+            widths.push(width);
+        }
+        assert_eq!(widths, vec![41, 40], "the 43->44 inset flip narrows the composer by one cell per side");
+    }
+
+    /// LAY-02 end-to-end observable at the exact breakpoint: the published
+    /// route inset flips 1 -> 2 between 43 and 44 FULL terminal columns, and
+    /// every row the composer paints (prompt and footer included) still has
+    /// exactly `cols` cells, so nothing spills past the right edge even though
+    /// the box narrows by one column on each side. The immediate neighbours
+    /// 42/45 are swept too so an off-by-one breakpoint is visible. This pins
+    /// the user-visible contract behind the single-`main_padding` authority:
+    /// a consumer that kept a literal 2 / `width - 4` would break one of these
+    /// equalities at 43 or 44.
+    #[test]
+    fn lay_02_inset_flip_keeps_prompt_footer_within_view() {
+        let mut observed = Vec::new();
+        for (cols, expected_inset) in [(42u16, 1u16), (43, 1), (44, 2), (45, 2)] {
+            let mut view = NativeView::new(cols, 14);
+            view.set_session_route(true);
+            let presentation = view.presentation();
+            assert_eq!(
+                presentation.main_padding, expected_inset,
+                "LAY-02 published inset at {cols} columns"
+            );
+            assert_eq!(
+                view.session_route_inset(),
+                presentation.main_padding,
+                "inset helper reads the one published value at {cols}"
+            );
+            let (left, _, width, _) =
+                view.composer_region("draft").expect("composer region at {cols}");
+            assert_eq!(left, expected_inset, "composer left edge is the inset at {cols}");
+            assert_eq!(
+                width,
+                cols.saturating_sub(2 * expected_inset),
+                "composer width subtracts both published insets at {cols}"
+            );
+            assert!(
+                usize::from(left) + usize::from(width) <= usize::from(cols),
+                "composer/prompt stays inside the {cols}-column view"
+            );
+            let rows = view.render_typed("draft", &[], false, &[]);
+            for row in &rows {
+                let mut cells = 0usize;
+                crate::native_view_layout::visit_unpadded_cells(
+                    row,
+                    usize::from(u16::MAX),
+                    |_, cell| cells += cell,
+                );
+                assert_eq!(
+                    cells,
+                    usize::from(cols),
+                    "painted prompt/footer row fits {cols}: {row:?}"
+                );
+            }
+            observed.push((cols, presentation.main_padding, width));
+        }
+        assert_eq!(
+            observed,
+            vec![(42, 1, 40), (43, 1, 41), (44, 2, 40), (45, 2, 41)],
+            "the 43->44 inset flip narrows the composer despite the wider terminal"
+        );
+    }
+
     /// Degenerate viewports exercise the saturating half of the inset math:
     /// the painted frame never exceeds the terminal width and the container
     /// padding degrades to the largest pad that fits instead of underflowing.
@@ -12448,6 +13222,155 @@ mod route_inset_boundary_tests {
         assert!(
             !view.send_button_hit(draft, sx.saturating_sub(1), sy),
             "the cell left of the button misses"
+        );
+    }
+
+    /// LAY-02 / CP-04 / PAR-14 direct probe contract, in one sweep: at every
+    /// boundary width the published inset, the composer box edges, the actually
+    /// painted frame cells, the U+2503 rail border column and the caret/send
+    /// rectangles all agree. The inset flips 1 -> 2 exactly at FULL terminal
+    /// width 44 (never at the narrower tab-rail/sidebar column), every painted
+    /// row is cell-exact to the whole terminal width (saturating on tiny
+    /// viewports), and the composer box — when it fits — is inset on both sides
+    /// by that one value. Expectations are derived from the published inset so
+    /// a consumer that regressed to a literal 2 / `width - 4` breaks an
+    /// equality rather than a hand-copied constant.
+    #[test]
+    fn route_inset_probe_contract_across_boundary_widths() {
+        let draft = "draft";
+        for (cols, expected_inset) in [(0u16, 1u16), (1, 1), (2, 1), (43, 1), (44, 2)] {
+            let mut view = NativeView::new(cols, 24);
+            view.set_session_route(true);
+            assert_eq!(
+                view.session_route_inset(),
+                expected_inset,
+                "inset helper at {cols}"
+            );
+            assert_eq!(
+                view.presentation().main_padding,
+                expected_inset,
+                "published presentation inset keys on full terminal width {cols}"
+            );
+
+            let rows = view.render_typed(draft, &[], false, &[]);
+            if cols == 0 {
+                assert!(rows.is_empty(), "zero-width frame paints no rows");
+                continue;
+            }
+            for row in &rows {
+                let mut cells = 0usize;
+                crate::native_view_layout::visit_unpadded_cells(
+                    row,
+                    usize::from(u16::MAX),
+                    |_, cell| cells += cell,
+                );
+                assert_eq!(cells, usize::from(cols), "cell-exact row at {cols}: {row:?}");
+            }
+
+            // The composer box is suppressed on tiny viewports (`width <= 4`).
+            // Where it exists its left edge and width come from the published
+            // inset with saturating math, so the painted frame cannot disagree
+            // with the geometry projection at the 43/44 boundary.
+            let Some((left, top, width, height)) = view.composer_region(draft) else {
+                continue;
+            };
+            let pad = expected_inset.min(cols / 2);
+            assert_eq!(left, pad, "composer left edge at {cols}");
+            assert_eq!(
+                width,
+                cols.saturating_sub(2 * pad),
+                "composer width at {cols}"
+            );
+
+            // The actual U+2503 rail border paints exactly on the region's left
+            // edge — this is the rendered cell, not just the metadata box.
+            let mut bordered = 0usize;
+            for index in top..top + height {
+                let row = &rows[usize::from(index)];
+                if let Some(border) = row.chars().position(|cell| cell == '┃') {
+                    assert_eq!(
+                        border,
+                        usize::from(left),
+                        "U+2503 border column at {cols} row {index}: {row:?}"
+                    );
+                    bordered += 1;
+                }
+            }
+            assert!(
+                bordered > 0,
+                "the rail border paints inside the composer region at {cols}"
+            );
+
+            // The caret projection and the send pointer rectangle share the
+            // same inset-derived box, and the hit test agrees with its edges.
+            let (caret_x, caret_y) = view.chat_cursor(draft, draft.len()).expect("caret");
+            assert!(
+                caret_x >= left
+                    && caret_x < left.saturating_add(width)
+                    && caret_y >= top
+                    && caret_y < top.saturating_add(height),
+                "caret ({caret_x},{caret_y}) inside the composer region at {cols}"
+            );
+            let (sx, sy, sw) = view.send_button_region(draft).expect("send button region");
+            assert!(
+                sx >= left
+                    && sx.saturating_add(sw) <= left.saturating_add(width)
+                    && sy >= top
+                    && sy < top.saturating_add(height),
+                "send button ({sx},{sy}) inside the composer region at {cols}"
+            );
+            assert!(view.send_button_hit(draft, sx, sy), "send hit agrees at {cols}");
+            assert!(
+                !view.send_button_hit(draft, sx.saturating_sub(1), sy),
+                "the cell left of the send button misses at {cols}"
+            );
+        }
+
+        // Wide terminal whose remaining content column is narrow: a 60-cell
+        // vertical tab rail at 100 columns leaves a 40-cell main column, yet
+        // the inset predicate still keys on the FULL 100-column terminal (2),
+        // and the border/caret follow the tab-shifted absolute columns.
+        let mut wide = NativeView::new(100, 30);
+        wide.set_session_route(true);
+        wide.set_tab_reservation(crate::native_tabs::TabReservation {
+            orientation: Some(crate::native_tabs::TabOrientation::Vertical),
+            width: 60,
+            ..Default::default()
+        });
+        let presentation = wide.presentation();
+        assert_eq!(presentation.main_offset, 60, "tab rail offset");
+        assert_eq!(presentation.main_width, 40, "narrow remaining main column");
+        assert_eq!(
+            presentation.main_padding, 2,
+            "inset keys on the 100-column terminal, not the 40-cell column"
+        );
+        let rows = wide.render_typed(draft, &[], false, &[]);
+        let (left, top, width, height) = wide.composer_region(draft).expect("composer region");
+        assert_eq!(
+            (left, width),
+            (62, 36),
+            "tab offset + wide inset on the left, box subtracts both insets"
+        );
+        let mut bordered = 0usize;
+        for index in top..top + height {
+            let row = &rows[usize::from(index)];
+            if let Some(border) = row.chars().position(|cell| cell == '┃') {
+                assert_eq!(
+                    border,
+                    usize::from(left),
+                    "U+2503 border at the tab-shifted column {left}: {row:?}"
+                );
+                bordered += 1;
+            }
+        }
+        assert!(bordered > 0, "the rail border paints inside the shifted region");
+        let (caret_x, caret_y) = wide.chat_cursor(draft, draft.len()).expect("caret");
+        assert!(
+            caret_x >= left
+                && caret_x < left.saturating_add(width)
+                && caret_y >= top
+                && caret_y < top.saturating_add(height),
+            "caret ({caret_x},{caret_y}) inside the shifted composer region"
         );
     }
 }
