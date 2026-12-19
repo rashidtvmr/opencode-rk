@@ -950,7 +950,10 @@ mod tests {
             Ok(crate::native_composer::SubmitOutcome::Queued)
         ));
 
-        for _ in 0..crate::native_composer::BUSY_QUEUE_CAP {
+        // The `Queued` submit above already occupies one of the bounded
+        // queue's slots, so only the remaining slots can be filled without
+        // overflowing. The overflow submit below is the rejected one.
+        for _ in 0..crate::native_composer::BUSY_QUEUE_CAP - 1 {
             composer.set_draft("more").expect("draft set");
             assert!(composer.submit().is_ok());
         }
@@ -962,10 +965,11 @@ mod tests {
             })
         ));
 
-        // The observation set still matches only the accepted submits.
+        // The observation set still matches only the accepted submits: one
+        // Sent plus BUSY_QUEUE_CAP Queued; the rejected overflow is excluded.
         assert_eq!(
             snapshot().action_names().len(),
-            2 + crate::native_composer::BUSY_QUEUE_CAP
+            1 + crate::native_composer::BUSY_QUEUE_CAP
         );
         reset();
     }
