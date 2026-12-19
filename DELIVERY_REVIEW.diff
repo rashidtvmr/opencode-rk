@@ -1,0 +1,860 @@
+diff --git a/crates/cli/src/native_view.rs b/crates/cli/src/native_view.rs
+index 3ffb32bc..53730f6b 100644
+--- a/crates/cli/src/native_view.rs
++++ b/crates/cli/src/native_view.rs
+@@ -2723,7 +2723,29 @@ impl NativeView {
+         } else {
+             self.dialog_size.stack()
+         };
+-        let width = crate::native_modal_layer::dialog_panel_width(size, center_cols);
++        // `SessionQuestion` fullscreen is an absolute Portal box with left/right
++        // = 2, top = 1 and bottom = 1 (`permission.tsx:514-523`). It is not a
++        // DialogSize preset: XLarge is capped at 116 and would leave a wide
++        // terminal partly uncovered. Feed the real box rect into every
++        // production consumer below (content budget, text composition, hit
++        // testing and `PaintCtx`), not only `DialogFrame.panel`.
++        let permission_geometry = self.dialogs.permission_fullscreen().then(|| {
++            self.dialogs.permission_geometry(usize::from(full_rows))
++        }).flatten();
++        let (width, x, y) = if let Some(geometry) = permission_geometry {
++            let left = u16::try_from(geometry.left).unwrap_or(u16::MAX).min(center_cols);
++            let right = u16::try_from(geometry.right).unwrap_or(u16::MAX).min(center_cols);
++            let width = center_cols.saturating_sub(left).saturating_sub(right);
++            let top = (full_rows as isize)
++                .saturating_add(geometry.top_offset)
++                .clamp(0, full_rows as isize) as u16;
++            (width, left, top)
++        } else {
++            let width = crate::native_modal_layer::dialog_panel_width(size, center_cols);
++            let max_y = full_rows.saturating_sub(2);
++            let y = (full_rows.saturating_add(2) / 4).min(max_y);
++            (width, crate::native_modal_layer::dialog_panel_x(size, center_cols), y)
++        };
+         let box_id = if self.command_palette.is_open() {
+             crate::native_box_style::BoxId::Menu
+         } else {
+@@ -2735,16 +2757,11 @@ impl NativeView {
+                 .padding
+                 .min(crate::native_box_style::MAX_PADDING),
+         );
+-        // Panel top = floor((full_rows + 2) / 4) (capture-backed, see above),
+-        // clamped to stay on a row above the footer (full_rows - 1) whenever
+-        // the frame has at least two rows.
+-        let max_y = full_rows.saturating_sub(2);
+-        let y = (full_rows.saturating_add(2) / 4).min(max_y);
+-        // Center against the full viewport for both x and y.  When a left rail
++        // Center against the full viewport for both x and y. When a left rail
+         // or top tab strip exists, the modal panel overlays them (per upstream
+         // absolute positioning); the panel coordinate must not receive the
+-        // reservation offset added again.
+-        let x = crate::native_modal_layer::dialog_panel_x(size, center_cols);
++        // reservation offset added again. Fullscreen permission geometry has
++        // already supplied its absolute origin above.
+         let inset = 2u16.saturating_add(padding).min(width);
+         ModalPresentation {
+             x,
+@@ -2837,7 +2854,7 @@ impl NativeView {
+             self.modal_content_height(),
+             usize::from(self.layout.rows),
+             self.dialogs.production_viewport_policy(),
+-        )
++        ).with_terminal_width(usize::from(self.layout.cols))
+     }
+ 
+     pub fn modal_content_height(&self) -> usize {
+@@ -5637,7 +5654,7 @@ impl NativeView {
+                     });
+                 }
+             }
+-            if let Some(rows) = permission_rows {
++            if let Some(rows) = permission_rows.filter(|_| !self.dialogs.permission_fullscreen()) {
+                 body.extend(
+                     rows.iter()
+                         .take(15)
+@@ -6213,7 +6230,7 @@ impl NativeView {
+         // that gates input. A closed stack composes nothing. The inline
+         // permission body (`render_typed_permission`) paints the same dialog
+         // in the chat column, so it keeps the overlay path here.
+-        let dialog_frame = if permission_rows.is_none() {
++        let dialog_frame = if permission_rows.is_none() || self.dialogs.permission_fullscreen() {
+             self.dialogs
+                 .compose_at(self.dialog_frame_rect(modal_geometry), modal_content_height)
+         } else {
+@@ -6287,7 +6304,10 @@ impl NativeView {
+             // Preserve the bounded composed viewport before modal text replaces
+             // its cells. The painter needs actual underlying corner glyphs.
+             self.modal_underlay_rows = frame.clone();
+-            let left = self.layout.cols.saturating_sub(dialog_width) / 2;
++            let left = usize::from(modal_geometry.x);
++            let left_cells = u16::try_from(left).unwrap_or(u16::MAX);
++            let dialog_cells = u16::try_from(dialog_width).unwrap_or(u16::MAX);
++            let dialog_width_usize = usize::from(dialog_width);
+             let top = usize::from(modal_geometry.content_y);
+             // The panel's inner top padding is an empty panel row, not
+             // transcript text behind the dialog.
+@@ -6303,24 +6323,24 @@ impl NativeView {
+                     .filter(|_| row < top + content_rows);
+                 let right = crate::native_view_layout::slice_cells(
+                     &frame[row],
+-                    left + dialog_width,
+-                    self.layout.cols.saturating_sub(left + dialog_width),
++                    left_cells.saturating_add(dialog_cells),
++                    self.layout.cols.saturating_sub(left_cells.saturating_add(dialog_cells)),
+                 );
+                 frame[row] = format!(
+                     "{}{}{}",
+-                    fit(&frame[row], left),
++                    fit(&frame[row], left_cells),
+                     format!(
+                         "{}{}{}",
+-                        " ".repeat(usize::from(modal_geometry.content_x.saturating_sub(left))),
++                        " ".repeat(usize::from(modal_geometry.content_x).saturating_sub(left)),
+                         fit(
+                             line.map_or("", String::as_str),
+                             modal_geometry.content_width
+                         ),
+-                        " ".repeat(usize::from(
+-                            dialog_width
+-                                .saturating_sub(modal_geometry.content_x.saturating_sub(left))
+-                                .saturating_sub(modal_geometry.content_width)
+-                        ))
++                        " ".repeat(
++                            dialog_width_usize
++                                .saturating_sub(usize::from(modal_geometry.content_x).saturating_sub(left))
++                                .saturating_sub(usize::from(modal_geometry.content_width))
++                        )
+                     ),
+                     right
+                 );
+@@ -14858,3 +14878,69 @@ mod composer_metadata_reveal_tests {
+         assert!(view.composer_muted(), "a missing location mutes the prompt");
+     }
+ }
++
++
++#[cfg(test)]
++mod form002_permission_painted_geometry_tests {
++    use super::*;
++
++    #[test]
++    fn form002_fullscreen_permission_repaints_the_real_modal_rect_and_frame() {
++        let mut view = NativeView::new(160, 30);
++        view.set_session_route(true);
++        view.dialogs.open_permission_with_persistent("req", "ses", "bash", false)
++            .expect("live permission opens");
++        assert!(view.dialogs.permission_toggle_fullscreen());
++
++        let modal = view.modal_presentation();
++        assert_eq!((modal.x, modal.y, modal.width), (2, 1, 156));
++        assert_eq!((modal.content_x, modal.content_y, modal.content_width), (4, 2, 152));
++        assert_eq!(view.modal_content_height(), 26);
++
++        let frame = view.render("", &[], false, &[]);
++        assert_eq!(frame.len(), 30);
++        let footer_row = frame.iter().position(|row| row.contains("ctrl+f minimize"))
++            .expect("fullscreen footer painted");
++        assert_eq!(footer_row, 27, "footer is the last content row above the bottom inset");
++        assert_eq!(frame[footer_row].find("ctrl+f minimize"), Some(4));
++        assert!(!frame[29].contains("ctrl+f minimize"), "bottom inset/footer is not modal content");
++
++        let composed = view.dialogs.compose_at(view.dialog_frame_rect(modal), view.modal_content_height())
++            .expect("production dialog frame composes");
++        assert_eq!(composed.rows.len(), 26);
++
++        assert_eq!(view.dialogs.permission_escape(), crate::native_view_dialogs::PermissionEscape::Minimized);
++        let normal = view.modal_presentation();
++        assert_eq!((normal.x, normal.y, normal.width), (50, 8, 60));
++        assert!(view.render("", &[], false, &[]).iter().any(|row| row.contains("ctrl+f fullscreen")));
++    }
++
++    #[test]
++    fn form002_permission_footer_uses_terminal_width_not_inset_content_width() {
++        for (cols, joined) in [(79u16, false), (80, true)] {
++            let mut view = NativeView::new(cols, 24);
++            view.dialogs.open_permission_with_persistent("req", "ses", "bash", false)
++                .expect("live permission opens");
++            let frame = view.render("", &[], false, &[]).join("\n");
++            assert_eq!(frame.contains("ctrl+f fullscreen ⇆ select enter confirm"), joined);
++            assert!(frame.contains("ctrl+f fullscreen"));
++            assert!(frame.contains("⇆ select"));
++            assert!(frame.contains("enter confirm"));
++        }
++    }
++
++    #[test]
++    fn form002_fullscreen_permission_tiny_viewports_saturate() {
++        for (cols, rows) in [(0u16, 0u16), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)] {
++            let mut view = NativeView::new(cols, rows);
++            view.dialogs.open_permission_with_persistent("req", "ses", "bash", false)
++                .expect("live permission opens");
++            assert!(view.dialogs.permission_toggle_fullscreen());
++            let modal = view.modal_presentation();
++            assert!(usize::from(modal.x) + usize::from(modal.width) <= usize::from(cols));
++            assert!(usize::from(modal.content_x) <= usize::from(cols));
++            assert!(usize::from(modal.content_y) <= usize::from(rows));
++            assert_eq!(view.modal_content_height(), 0);
++        }
++    }
++}
+diff --git a/crates/cli/src/native_view_dialogs.rs b/crates/cli/src/native_view_dialogs.rs
+index 6d3e597c..0fa5386e 100644
+--- a/crates/cli/src/native_view_dialogs.rs
++++ b/crates/cli/src/native_view_dialogs.rs
+@@ -307,6 +307,10 @@ pub struct RejectStage {
+     request: DialogRequest,
+     /// The permission selection to restore (the `reject` row).
+     selection: Option<usize>,
++    /// Whether the restored card owns the live permission fullscreen chrome.
++    permission_live: bool,
++    /// Fullscreen state captured before the rejection editor replaced the card.
++    permission_expanded: bool,
+ }
+ 
+ /// Validation / lifecycle failure. Every variant maps to a static code;
+@@ -631,6 +635,12 @@ pub struct DialogView {
+     /// request presentation. Empty for save-ineligible requests and every
+     /// non-Permission dialog.
+     permission_save: Vec<String>,
++    /// Upstream permission presentation state. The flat `OpenDialog` choices
++    /// remain the decision authority; this model owns only fullscreen/footer
++    /// geometry for the live session-permission prompt.
++    permission_prompt: Option<crate::native_permissions::PermissionPrompt>,
++    /// True only for the session-permission poll's exact live option set.
++    permission_live: bool,
+     /// Dialog stack, focus guard, dismissal order and paint geometry
+     /// (`ui/dialog.tsx:306-439`). The stack is the single "is a dialog
+     /// visible" authority; `phase` only carries the decision lifecycle.
+@@ -757,13 +767,22 @@ pub struct DialogLayoutMetrics {
+     pub width: usize,
+     pub content_height: usize,
+     pub terminal_height: usize,
++    /// Full terminal width. Upstream's narrow permission footer uses the
++    /// terminal width, not the inset dialog content width.
++    pub terminal_width: usize,
+     pub viewport: DialogViewportPolicy,
+ }
+ 
+ impl DialogLayoutMetrics {
+     #[must_use]
+     pub const fn legacy(width: usize, content_height: usize) -> Self {
+-        Self { width, content_height, terminal_height: content_height, viewport: DialogViewportPolicy::ContentBudget }
++        Self {
++            width,
++            content_height,
++            terminal_height: content_height,
++            terminal_width: width,
++            viewport: DialogViewportPolicy::ContentBudget,
++        }
+     }
+ 
+     #[must_use]
+@@ -773,13 +792,20 @@ impl DialogLayoutMetrics {
+         terminal_height: usize,
+         viewport: DialogViewportPolicy,
+     ) -> Self {
+-        Self { width, content_height, terminal_height, viewport }
++        Self { width, content_height, terminal_height, terminal_width: width, viewport }
+     }
+ 
+     #[must_use]
+     pub const fn select(width: usize, content_height: usize, terminal_height: usize) -> Self {
+         Self::new(width, content_height, terminal_height, DialogViewportPolicy::SelectTerminal)
+     }
++
++    /// Attach the real terminal width when `width` is an inset content width.
++    #[must_use]
++    pub const fn with_terminal_width(mut self, terminal_width: usize) -> Self {
++        self.terminal_width = terminal_width;
++        self
++    }
+ }
+ 
+ /// One frame of the painted dialog, derived from the modal stack: the entry
+@@ -809,6 +835,16 @@ pub struct DialogFrame {
+     pub footer_row: Option<usize>,
+ }
+ 
++/// Escape result for the live upstream permission prompt.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PermissionEscape {
++    /// Fullscreen collapsed; no decision was issued.
++    Minimized,
++    /// The prompt is already minimized; run the existing broker reject path.
++    Reject,
++    /// This is not the live session-permission prompt.
++    NotPermission,
++}
+ 
+ impl DialogView {
+     /// Current native dialogs are action overlays, not upstream DialogSelect
+@@ -852,6 +888,8 @@ impl DialogView {
+             pending_attempt: 0,
+             reject_stage: None,
+             permission_save: Vec::new(),
++            permission_prompt: None,
++            permission_live: false,
+             modal: ModalLayer::new(),
+             open_sequence: 0,
+             focus: ModalFocus::new(0),
+@@ -1120,6 +1158,35 @@ impl DialogView {
+         self.modal.panel_mouse_up(has_selected_text)
+     }
+ 
++    /// Project the tested permission fullscreen insets onto a standalone
++    /// composed panel. Production `compose_at` callers already pass the real
++    /// `ModalPresentation`-derived content rect and must not be rewritten here.
++    fn permission_paint_panel(
++        &self,
++        panel: DialogRect,
++        terminal_width: u16,
++        terminal_height: u16,
++    ) -> DialogRect {
++        let Some(geometry) = self.permission_geometry(usize::from(terminal_height)) else {
++            return panel;
++        };
++        if !geometry.expanded {
++            return panel;
++        }
++        let top = (terminal_height as isize)
++            .saturating_add(geometry.top_offset)
++            .clamp(0, terminal_height as isize) as u16;
++        let left = u16::try_from(geometry.left).unwrap_or(u16::MAX).min(terminal_width);
++        let right = u16::try_from(geometry.right).unwrap_or(u16::MAX).min(terminal_width);
++        let bottom = u16::try_from(geometry.bottom).unwrap_or(u16::MAX).min(terminal_height);
++        DialogRect {
++            x: left,
++            y: top,
++            width: terminal_width.saturating_sub(left).saturating_sub(right),
++            height: terminal_height.saturating_sub(top).saturating_sub(bottom),
++        }
++    }
++
+     /// Panel rect and paint order of the painted dialog, derived from the
+     /// stack. `content_height` is the body budget the caller computed; `None`
+     /// when no dialog is open (`ui/dialog.tsx:48-90,472-479`).
+@@ -1131,7 +1198,9 @@ impl DialogView {
+         content_height: usize,
+     ) -> Option<DialogPaint> {
+         let content_height = u16::try_from(content_height).unwrap_or(u16::MAX);
+-        self.modal.paint(terminal_width, terminal_height, content_height)
++        let mut paint = self.modal.paint(terminal_width, terminal_height, content_height)?;
++        paint.panel = self.permission_paint_panel(paint.panel, terminal_width, terminal_height);
++        Some(paint)
+     }
+ 
+     /// Everything the painter needs for the top dialog from one derivation:
+@@ -1150,7 +1219,7 @@ impl DialogView {
+         content_height: usize,
+     ) -> Option<DialogFrame> {
+         let paint = self.paint(terminal_width, terminal_height, content_height)?;
+-        Some(self.frame_over(paint.panel, content_height))
++        Some(self.frame_over(paint.panel, content_height, usize::from(terminal_width)))
+     }
+ 
+     /// [`DialogView::compose`] with a caller-supplied panel rect, for
+@@ -1160,10 +1229,17 @@ impl DialogView {
+     #[must_use]
+     pub fn compose_at(&self, panel: DialogRect, content_height: usize) -> Option<DialogFrame> {
+         self.modal.top_entry()?;
+-        Some(self.frame_over(panel, content_height))
++        // Production panels are centered content rects: width plus the two
++        // horizontal origins recovers the full viewport width after removing
++        // the shared DialogLayout inset. Fullscreen uses the same identity.
++        let terminal_width = usize::from(panel.x)
++            .saturating_mul(2)
++            .saturating_add(usize::from(panel.width))
++            .saturating_sub(2 * usize::from(crate::native_modal_layer::DIALOG_INSET));
++        Some(self.frame_over(panel, content_height, terminal_width))
+     }
+ 
+-    fn frame_over(&self, panel: DialogRect, content_height: usize) -> DialogFrame {
++    fn frame_over(&self, panel: DialogRect, content_height: usize, terminal_width: usize) -> DialogFrame {
+         // `DialogLayout` re-applies the shared side padding inside the panel
+         // (`ui/dialog.tsx:163-166`), so the body width is the panel minus
+         // `DIALOG_INSET` on each side.
+@@ -1177,7 +1253,7 @@ impl DialogView {
+             content_height,
+             usize::from(panel.height),
+             self.production_viewport_policy(),
+-        );
++        ).with_terminal_width(terminal_width);
+         let (rows, hits, footer_row) = self.layout(metrics);
+         DialogFrame {
+             entry: self.modal.top_entry().expect("frame builder requires an entry"),
+@@ -1418,6 +1494,16 @@ impl DialogView {
+             integration: None,
+             form: None,
+         });
++        self.permission_prompt = self.dialog.as_ref().and_then(|dialog| {
++            (dialog.kind == DialogKind::Permission).then(|| {
++                crate::native_permissions::PermissionPrompt::new(
++                    dialog.title.clone(),
++                    Vec::new(),
++                    false,
++                )
++            })
++        });
++        self.permission_live = false;
+         // `DialogSelect` seeds `selected: 0` (`ui/dialog-select.tsx:152`), so
+         // the first enabled row is selected on open and the first Down moves
+         // to the second row. Permission/Question/Confirm/Error start
+@@ -2988,7 +3074,7 @@ impl DialogView {
+             choices.push("Always allow".to_owned());
+         }
+         choices.push("Reject".to_owned());
+-        self.open_request(DialogRequest {
++        let opened = self.open_request(DialogRequest {
+             id: request_id.into(),
+             session_id: session_id.into(),
+             kind: DialogKind::Permission,
+@@ -2998,7 +3084,11 @@ impl DialogView {
+             disabled: Vec::new(),
+             error: None,
+             description: None,
+-        })
++        });
++        if opened.is_ok() {
++            self.permission_live = true;
++        }
++        opened
+     }
+ 
+     /// F002-R3: the number of options on an OPEN permission prompt, or `None`
+@@ -3029,6 +3119,74 @@ impl DialogView {
+         }
+     }
+ 
++    /// Whether the open card is the live session-permission prompt.
++    #[must_use]
++    pub fn live_permission_prompt(&self) -> bool {
++        self.permission_live
++            && self.permission_prompt.is_some()
++            && self.dialog.as_ref().is_some_and(|dialog| dialog.kind == DialogKind::Permission)
++    }
++
++    /// Whether the live permission prompt currently owns the fullscreen box.
++    #[must_use]
++    pub fn permission_fullscreen(&self) -> bool {
++        self.live_permission_prompt()
++            && self.permission_prompt.as_ref().is_some_and(|prompt| prompt.expanded())
++    }
++
++    fn restore_permission_fullscreen(&mut self, expanded: bool) {
++        if let Some(prompt) = self.permission_prompt.as_mut() {
++            if prompt.expanded() != expanded {
++                let _ = prompt.toggle_fullscreen();
++            }
++        }
++    }
++
++    /// Route Ctrl+F through the tested upstream fullscreen state machine.
++    pub fn permission_toggle_fullscreen(&mut self) -> bool {
++        if self.phase != Phase::Open || !self.live_permission_prompt() {
++            return false;
++        }
++        self.permission_prompt.as_mut().is_some_and(|prompt| prompt.toggle_fullscreen())
++    }
++
++    /// Escape minimizes fullscreen before the existing broker reject path.
++    pub fn permission_escape(&mut self) -> PermissionEscape {
++        if self.phase != Phase::Open || !self.live_permission_prompt() {
++            return PermissionEscape::NotPermission;
++        }
++        let Some(prompt) = self.permission_prompt.as_mut() else {
++            return PermissionEscape::NotPermission;
++        };
++        if !prompt.expanded() {
++            return PermissionEscape::Reject;
++        }
++        match prompt.escape() {
++            crate::native_permissions::EscapeOutcome::Minimized => PermissionEscape::Minimized,
++            _ => PermissionEscape::Reject,
++        }
++    }
++
++    /// Tested upstream permission footer rows.
++    #[must_use]
++    pub fn permission_footer_rows(&self, terminal_width: usize) -> Vec<String> {
++        if !self.live_permission_prompt() {
++            return Vec::new();
++        }
++        self.permission_prompt.as_ref().map_or_else(Vec::new, |prompt| prompt.footer_rows(terminal_width))
++    }
++
++    /// Tested normal/fullscreen permission geometry.
++    #[must_use]
++    pub fn permission_geometry(&self, terminal_height: usize) -> Option<crate::native_permissions::PromptGeometry> {
++        self.dialog
++            .as_ref()
++            .filter(|dialog| dialog.kind == DialogKind::Permission)
++            .filter(|_| self.permission_live)
++            .and_then(|_| self.permission_prompt.as_ref())
++            .map(|prompt| prompt.geometry(terminal_height))
++    }
++
+     /// F002-R2: mark the open permission request as belonging to a child
+     /// session (`session.parentID`). Only a child session opens the nested
+     /// rejection prompt (`permission.tsx:243-254`); a root session replies
+@@ -3103,6 +3261,8 @@ impl DialogView {
+             description: None,
+         };
+         let selection = self.selection;
++        let permission_live = self.permission_live;
++        let permission_expanded = self.permission_fullscreen();
+         self.reset();
+         // The reason editor reuses the tested `DialogPrompt` text model; its
+         // dialog id is the permission request id so the ACK correlation still
+@@ -3120,7 +3280,12 @@ impl DialogView {
+         if let Some(dialog) = self.dialog.as_mut() {
+             dialog.session_has_parent = true;
+         }
+-        self.reject_stage = Some(RejectStage { request, selection });
++        self.reject_stage = Some(RejectStage {
++            request,
++            selection,
++            permission_live,
++            permission_expanded,
++        });
+         true
+     }
+ 
+@@ -3200,6 +3365,8 @@ impl DialogView {
+                 dialog.session_has_parent = true;
+             }
+             self.selection = stage.selection;
++            self.permission_live = stage.permission_live;
++            self.restore_permission_fullscreen(stage.permission_expanded);
+             true
+         } else {
+             false
+@@ -3579,6 +3746,8 @@ impl DialogView {
+                     self.reset();
+                     let _ = self.open_request(stage.request);
+                     self.selection = stage.selection;
++                    self.permission_live = stage.permission_live;
++                    self.restore_permission_fullscreen(stage.permission_expanded);
+                 }
+                 None => self.selection = None,
+             }
+@@ -4114,9 +4283,41 @@ impl DialogView {
+                 && !matches!(dialog.kind, DialogKind::Execute)
+                 && !matches!(dialog.kind, DialogKind::Form)
+                 && !(dialog.kind == DialogKind::Question && !self.question_capable);
+-            let footer_rows = usize::from(has_footer && height > 1);
++            let live_footer = self.live_permission_prompt()
++                && self.phase == Phase::Open
++                && !self.rejected;
++            let permission_footer = if live_footer {
++                self.permission_footer_rows(metrics.terminal_width)
++            } else {
++                Vec::new()
++            };
++            let footer_lines: Vec<String> = if !permission_footer.is_empty() {
++                permission_footer
++            } else if self.phase == Phase::Pending {
++                vec!["decision sent — waiting for backend acknowledgement".to_owned()]
++            } else if self.rejected {
++                vec!["Decision rejected — ↑/↓ choose · Enter retry · Esc deny".to_owned()]
++            } else if dialog.kind == DialogKind::Mcp {
++                vec!["↑↓ choose · Enter toggle · Esc close".to_owned()]
++            } else if dialog.kind == DialogKind::Sessions {
++                vec!["↑↓ choose · Enter open · Esc close".to_owned()]
++            } else if dialog.kind == DialogKind::Stash {
++                vec!["↑↓ choose · Enter restore · ctrl+d delete · Esc close".to_owned()]
++            } else if dialog.kind == DialogKind::Prompt {
++                vec!["Enter: save · Esc: cancel".to_owned()]
++            } else {
++                vec!["1–9 / ↑↓ choose · Enter / click here confirm · Esc deny".to_owned()]
++            };
++            let footer_rows = if has_footer && height > 1 {
++                footer_lines.len().min(height - 1)
++            } else {
++                0
++            };
+             let choice_rows = dialog.choices.len().min(height.saturating_sub(3)).max(1);
+-            let message_budget = height.saturating_sub(
++            let body_height = self.permission_geometry(metrics.terminal_height)
++                .and_then(|geometry| geometry.max_height)
++                .map_or(height, |max| height.min(max));
++            let message_budget = body_height.saturating_sub(
+                 lines.len() + footer_rows + choice_rows + if roomy { 2 } else { 0 },
+             );
+             // DIFF-001 review fix: the diff viewer's `message_lines` holds the
+@@ -4330,21 +4531,6 @@ impl DialogView {
+             if roomy && has_footer {
+                 lines.push(line(String::new(), Role::Description));
+             }
+-            let footer = if self.phase == Phase::Pending {
+-                "decision sent — waiting for backend acknowledgement"
+-            } else if self.rejected {
+-                "Decision rejected — ↑/↓ choose · Enter retry · Esc deny"
+-            } else if dialog.kind == DialogKind::Mcp {
+-                "↑↓ choose · Enter toggle · Esc close"
+-            } else if dialog.kind == DialogKind::Sessions {
+-                "↑↓ choose · Enter open · Esc close"
+-            } else if dialog.kind == DialogKind::Stash {
+-                "↑↓ choose · Enter restore · ctrl+d delete · Esc close"
+-            } else if dialog.kind == DialogKind::Prompt {
+-                "Enter: save · Esc: cancel"
+-            } else {
+-                "1–9 / ↑↓ choose · Enter / click here confirm · Esc deny"
+-            };
+             match dialog.kind {
+                 DialogKind::Question if !self.question_capable => {}
+                 DialogKind::Error => {}
+@@ -4355,9 +4541,17 @@ impl DialogView {
+                 // so the generic dialog footer is suppressed.
+                 DialogKind::Crash => {}
+                 _ if height > 1 => {
+-                    lines.truncate(height - 1);
+-                    hits[height - 1] = None;
+-                    lines.push(line(footer.to_owned(), if self.rejected { Role::Error } else { Role::Hint }));
++                    let start = height - footer_rows;
++                    lines.truncate(start);
++                    while lines.len() < start {
++                        lines.push(line(String::new(), Role::Description));
++                    }
++                    for row in start..height {
++                        hits[row] = None;
++                    }
++                    for text in footer_lines.iter().take(footer_rows) {
++                        lines.push(line(text.clone(), if self.rejected { Role::Error } else { Role::Hint }));
++                    }
+                     footer_row = (self.phase == Phase::Open).then(|| lines.len() - 1);
+                 }
+                 _ => {}
+@@ -4459,6 +4653,8 @@ impl DialogView {
+         self.pending_attempt = 0;
+         self.reject_stage = None;
+         self.permission_save = Vec::new();
++        self.permission_prompt = None;
++        self.permission_live = false;
+     }
+ 
+     fn reconcile_closed_route(&mut self, route: ModalRoute) -> ModalRoute {
+@@ -12477,3 +12673,80 @@ mod dialog07_tests {
+         );
+     }
+ }
++
++
++#[cfg(test)]
++mod form002_permission_geometry_tests {
++    use super::{DialogRect, DialogView, PermissionEscape};
++
++    fn live_permission() -> DialogView {
++        let mut view = DialogView::new();
++        view.open_permission_with_persistent("req", "ses", "bash", true)
++            .expect("live permission opens");
++        view
++    }
++
++    #[test]
++    fn form002_fullscreen_uses_tested_insets_footer_and_escape() {
++        let mut view = live_permission();
++        assert_eq!(view.permission_footer_rows(79).len(), 3);
++        assert_eq!(view.permission_footer_rows(80).len(), 1);
++        assert_eq!(view.permission_geometry(30).expect("geometry").max_height, Some(15));
++
++        assert!(view.permission_toggle_fullscreen());
++        assert!(view.permission_fullscreen());
++        let geometry = view.permission_geometry(30).expect("fullscreen geometry");
++        assert!(geometry.expanded);
++        assert_eq!(geometry.max_height, None);
++        assert_eq!((geometry.left, geometry.right, geometry.bottom), (2, 2, 1));
++        assert_eq!(geometry.top_offset, -29);
++        assert!(view.permission_footer_rows(80)[0].contains("minimize"));
++
++        assert_eq!(view.permission_escape(), PermissionEscape::Minimized);
++        assert!(!view.permission_fullscreen());
++        assert!(view.is_open());
++        assert!(!view.pending());
++        assert_eq!(view.permission_escape(), PermissionEscape::Reject);
++    }
++
++    #[test]
++    fn form002_standalone_fullscreen_panel_is_not_width_capped() {
++        let mut view = live_permission();
++        assert!(view.permission_toggle_fullscreen());
++        let frame = view.compose(160, 30, 26).expect("fullscreen composes");
++        assert_eq!(frame.panel, DialogRect { x: 2, y: 1, width: 156, height: 28 });
++    }
++
++    #[test]
++    fn form002_production_compose_at_keeps_the_callers_real_content_rect() {
++        let mut view = live_permission();
++        assert!(view.permission_toggle_fullscreen());
++        let content_rect = DialogRect { x: 4, y: 2, width: 158, height: 30 };
++        let frame = view.compose_at(content_rect, 26).expect("production frame composes");
++        assert_eq!(frame.panel, content_rect);
++        assert_eq!(frame.rows.len(), 26);
++    }
++
++    #[test]
++    fn form002_fullscreen_survives_nested_reject_cancel() {
++        let mut view = live_permission();
++        view.set_permission_session_has_parent(true);
++        assert!(view.permission_toggle_fullscreen());
++        assert!(view.select(2));
++        assert!(view.begin_reject_stage());
++        assert!(!view.permission_fullscreen());
++        assert!(view.cancel_reject_stage());
++        assert!(view.permission_fullscreen());
++    }
++
++    #[test]
++    fn form002_generic_permission_keeps_legacy_geometry_and_keys() {
++        let mut view = DialogView::new();
++        view.open_permission("legacy", "ses", "bash").expect("legacy permission opens");
++        assert!(!view.live_permission_prompt());
++        assert!(!view.permission_toggle_fullscreen());
++        assert_eq!(view.permission_escape(), PermissionEscape::NotPermission);
++        assert!(view.permission_geometry(30).is_none());
++        assert!(view.render(80, 24).join("\n").contains("click here confirm"));
++    }
++}
+diff --git a/crates/cli/src/tui_entry.rs b/crates/cli/src/tui_entry.rs
+index b5ee3b12..02a4c751 100644
+--- a/crates/cli/src/tui_entry.rs
++++ b/crates/cli/src/tui_entry.rs
+@@ -5964,6 +5964,21 @@ fn permission_modal_key(
+         return (false, false);
+     }
+     match event {
++        // FORM-002: Ctrl+F toggles the tested permission Portal geometry.
++        native_input_decoder::InputEvent::Byte(6) => {
++            if view.dialogs.live_permission_prompt() {
++                (true, view.dialogs.permission_toggle_fullscreen())
++            } else {
++                (false, false)
++            }
++        }
++        // FORM-002: Escape minimizes fullscreen before the broker reject path.
++        native_input_decoder::InputEvent::Escape => {
++            match view.dialogs.permission_escape() {
++                crate::native_view_dialogs::PermissionEscape::Minimized => (true, true),
++                _ => (false, false),
++            }
++        }
+         native_input_decoder::InputEvent::ArrowLeft
+         | native_input_decoder::InputEvent::Byte(b'h') => {
+             (true, view.dialogs.permission_cycle(false))
+@@ -16669,6 +16684,12 @@ fn native_loop(
+         if view.dialogs.intercepts_input()
+             && matches!(event, native_input_decoder::InputEvent::Escape
+                 | native_input_decoder::InputEvent::Byte(3))
++            // A live permission Escape is owned by `permission_modal_key`:
++            // minimize when fullscreen, otherwise reach the broker reject byte
++            // dispatch below instead of closing the card locally.
++            && !(matches!(event, native_input_decoder::InputEvent::Escape)
++                && view.dialogs.live_permission_prompt()
++                && !view.dialogs.pending())
+         {
+             let has_selection = selection.has_selection();
+             let editor_has_text = view.dialogs.prompt_value().is_some_and(|text| !text.is_empty());
+@@ -24836,6 +24857,105 @@ mod permission_modal_key_tests {
+         }
+     }
+ 
++    #[test]
++    fn f002_permission_ctrl_f_and_escape_minimize_before_reject() {
++        let mut view = open_permission();
++        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Byte(6));
++        assert!(handled);
++        assert!(paint);
++        assert!(view.dialogs.permission_fullscreen());
++
++        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
++        assert!(handled);
++        assert!(paint);
++        assert!(!view.dialogs.permission_fullscreen());
++        assert!(view.dialogs.is_open());
++        assert!(!view.dialogs.pending());
++
++        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Escape);
++        assert!(!handled, "minimized Escape reaches the broker reject dispatch");
++        assert!(!paint);
++    }
++
++    #[test]
++    fn f002_permission_fullscreen_reaches_the_native_painter_rect() {
++        use crate::native_box_style::{BoxAppearance, BoxId};
++        use crate::native_theme_runtime::{Palette, RuntimeTheme, ThemeMode};
++        use opencode_rk_opentui_bridge::{Renderer as NativeRenderer, Rgba};
++
++        let mut view = open_permission();
++        view.resize(160, 30);
++        view.set_session_route(true);
++        let (handled, paint) = permission_modal_key(&mut view, &InputEvent::Byte(6));
++        assert!(handled && paint);
++
++        let lines = view.render("", &[], false, &[]);
++        let modal = view.modal_presentation();
++        let metrics = view.dialog_layout_metrics(modal.content_width);
++        let modal_rows = modal_content_rows(&view.dialogs.render_with_metrics(metrics));
++        let appearance = BoxAppearance::default();
++        let corners = appearance.effective(BoxId::Dialog).corner_glyphs();
++
++        let _renderer_lock = renderer_test_lock();
++        let mut renderer = NativeRenderer::create_memory(160, 30).expect("memory renderer");
++        native_paint(&mut renderer, &lines, PaintCtx {
++            palette: Palette::opencode_dark(),
++            dialog: RuntimeTheme::builtin_default(ThemeMode::Dark).dialog,
++            markdown: None,
++            semantic: None,
++            diff: None,
++            presentation: view.presentation(),
++            modal_rows: Some(modal_rows),
++            modal,
++            sidebar_backdrop_alpha: view.sidebar_backdrop_alpha(),
++            chat_row_classes: view.chat_row_classes().to_vec(),
++            chat_hovered_rows: view.chat_hovered_rows().to_vec(),
++            hovered_row: None,
++            chat_markdown_spans: view.chat_markdown_spans().to_vec(),
++            selection: Vec::new(),
++            appearance: appearance.clone(),
++            modal_box: BoxId::Dialog,
++            loading: None,
++            home: false,
++            rail_prompt: false,
++            composer: None,
++            composer_agent_color: None,
++            composer_reveal: None,
++            completion: None,
++            action_states: Vec::new(),
++            ui_regions: view.ui_regions(),
++            context_usage_styles: view.context_usage_styles().to_vec(),
++            sidebar_span_styles: view.sidebar_span_styles().to_vec(),
++            modal_underlay_rows: view.modal_underlay_rows(),
++            page_panel: view.page_panel(),
++            logo: None,
++            tabs: None,
++            animations: true,
++            title_renaming: None,
++            vertical_rail: None,
++            compact_tooltip: None,
++            context_menu: None,
++            chrome: Vec::new(),
++            toast: None,
++            transcript_scrollbar: None,
++            sidebar_scrollbar: None,
++            scrollbar_track: Rgba::rgb(10, 10, 10),
++            scrollbar_thumb: Rgba::rgb(72, 72, 72),
++        }).expect("paint native frame");
++
++        let snapshot = renderer.snapshot_text().expect("native text snapshot");
++        let rows: Vec<_> = snapshot.lines().collect();
++        assert_eq!(rows.len(), 30);
++        assert_eq!(rows[1].chars().nth(2), Some(corners.top_left));
++        assert_eq!(rows[1].chars().nth(157), Some(corners.top_right));
++        assert_eq!(rows[28].chars().nth(2), Some(corners.bottom_left));
++        assert_eq!(rows[28].chars().nth(157), Some(corners.bottom_right));
++        // Fullscreen outer inset is two cells and DialogLayout applies its
++        // own two-cell inner padding, so footer text begins at column 6.
++        assert_eq!(rows[27].find("ctrl+f minimize"), Some(6));
++        assert!(!rows[29].contains("ctrl+f minimize"));
++    }
++
+     #[test]
+     fn f002r3_live_non_permission_modal_keeps_its_own_keys() {
+         let mut view = crate::native_view::NativeView::new(120, 30);
