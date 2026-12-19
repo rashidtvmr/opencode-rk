@@ -15251,7 +15251,13 @@ fn native_loop(
         }
         let _released_syntax_styles = syntax_style_arena.end_frame();
         let now = Instant::now();
-        input.expire(now);
+        // Expire only when the terminal has nothing further to read. A paint
+        // can outlast ESCAPE_GRACE while the remainder of a frame is already
+        // buffered; expiring then emits a bare ESC and leaks the rest of the
+        // sequence (a bracketed-paste marker becomes literal draft text).
+        if !renderer.input_ready(Some(Duration::ZERO))? {
+            input.expire(now);
+        }
         let worker_deadline =
             (worker.is_some() || compact_worker.is_some() || model_load.is_some()).then(|| now + Duration::from_millis(20));
         // The marquee's delay expiry (600 ms) and 80 ms steps do not align with
@@ -20695,7 +20701,20 @@ fn native_loop(
                         .as_ref()
                         .ok_or_else(|| "daemon unavailable".to_owned())
                         .and_then(|snapshot| {
-                            let body = serde_json::json!({ "title": "Chat" }).to_string();
+                            // Upstream defaults a new session's location to
+                            // the client's working directory
+                            // (`handlers/session.ts:110`). Send it explicitly
+                            // when the client HAS one: a session with no
+                            // directory paints `SessionLocationMissing` over
+                            // the composer and can never submit. An
+                            // unreadable cwd omits the field instead of
+                            // sending a placeholder the daemon would reject.
+                            let mut body = serde_json::json!({ "title": "Chat" });
+                            if let Ok(directory) = std::env::current_dir() {
+                                body["directory"] =
+                                    serde_json::Value::from(directory.to_string_lossy());
+                            }
+                            let body = body.to_string();
                             http_request(
                                 &snapshot.origin,
                                 "POST",

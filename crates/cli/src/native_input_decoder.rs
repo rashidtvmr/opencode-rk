@@ -214,7 +214,18 @@ impl TerminalInputDecoder {
     }
 
     pub(crate) fn push(&mut self, byte: u8, now: Instant) {
-        self.expire(now);
+        // Idle grace belongs to `expire`, which the loop calls only when the
+        // terminal has nothing buffered. This byte has already been read, so
+        // it is part of the open frame even if a paint outlasted
+        // `ESCAPE_GRACE`. The lifetimes that still reject an arriving byte
+        // are the total paste and control-string budgets.
+        let overlong_paste = matches!(self.state, State::Paste | State::DiscardPaste)
+            && self.paste_deadline.is_some_and(|deadline| now >= deadline);
+        let overlong_string = matches!(self.state, State::ControlString { .. })
+            && self.string_deadline.is_some_and(|deadline| now >= deadline);
+        if overlong_paste || overlong_string {
+            self.expire(now);
+        }
         // Ctrl-C/Ctrl-D must remain immediate even while a hostile sequence is
         // incomplete, but inside paste framing they are literal payload bytes.
         if matches!(byte, 3 | 4)
@@ -496,14 +507,20 @@ impl TerminalInputDecoder {
         self.paste = Vec::with_capacity(MAX_PASTE_BYTES);
         self.paste_end_len = 0;
         self.paste_deadline = Some(now + PASTE_FRAME_TIMEOUT);
-        self.deadline = Some(now + ESCAPE_GRACE);
+        // The gap between the opening marker and the first body byte is still
+        // inside the frame. Idle grace here drops the body onto the keyboard
+        // path, and an embedded CR submits a partial prompt.
+        self.deadline = self.paste_deadline;
     }
 
     fn paste_byte(&mut self, byte: u8, now: Instant) {
         if self.state == State::Paste {
-            // Bound both idle time and total frame lifetime: repeated bytes
-            // cannot keep an incomplete frame alive indefinitely.
-            self.deadline = self.paste_deadline.map(|end| end.min(now + ESCAPE_GRACE));
+            // Bound only the TOTAL frame lifetime. The ESCAPE_GRACE idle bound
+            // must not apply here: a single stalled loop iteration (a slow
+            // paint, a provider frame) can exceed 150 ms between two pasted
+            // bytes, and abandoning mid-frame would leak the body as keyboard
+            // input. Terminals may trickle a paste arbitrarily slowly.
+            self.deadline = self.paste_deadline;
         }
         if byte == PASTE_END[self.paste_end_len] {
             self.paste_end_len += 1;
@@ -1312,6 +1329,55 @@ mod cp31_cp36_cp41_input_tests {
             .iter()
             .all(|event| matches!(event, InputEvent::Paste(_))));
     }
+
+    /// A stalled loop iteration must not abandon a paste mid-frame. Terminals
+    /// trickle bytes arbitrarily slowly, and the live render loop can block
+    /// past `ESCAPE_GRACE` between two reads; only the total frame lifetime
+    /// (`PASTE_FRAME_TIMEOUT`) may end a frame. A body split by a 1 s pause
+    /// must still arrive as one atomic paste, never as keyboard input.
+    #[test]
+    fn slow_trickled_paste_stays_framed_across_a_long_idle_gap() {
+        let mut decoder = TerminalInputDecoder::default();
+        let start = Instant::now();
+        for byte in b"\x1b[200~alpha\r\n" {
+            decoder.push(*byte, start);
+        }
+        // A whole render iteration passes with no read at all.
+        let resumed = start + Duration::from_secs(1);
+        decoder.expire(resumed);
+        assert_eq!(decoder.pop(), None, "a stalled read must not emit ESC mid-frame");
+        for byte in b"beta\r\x1b[201~" {
+            decoder.push(*byte, resumed);
+        }
+        assert_eq!(
+            decoder.pop(),
+            Some(InputEvent::Paste("alpha\nbeta\n".to_owned())),
+            "an embedded CR must stay framed instead of submitting"
+        );
+    }
+
+    /// A paint that overruns `ESCAPE_GRACE` before the first body byte is
+    /// read must not abandon the frame. The live loop then delivers that
+    /// buffered byte through `push` with a late timestamp; idle grace inside
+    /// `push` used to discard the marker and submit on the embedded CR.
+    #[test]
+    fn buffered_paste_after_slow_paint_stays_one_frame() {
+        let mut decoder = TerminalInputDecoder::default();
+        let start = Instant::now();
+        for byte in b"\x1b[200~" {
+            decoder.push(*byte, start);
+        }
+        let late = start + Duration::from_millis(200);
+        for byte in b"alpha\r\nbeta\x1b[201~" {
+            decoder.push(*byte, late);
+        }
+        assert_eq!(
+            decoder.pop(),
+            Some(InputEvent::Paste("alpha\nbeta".to_owned()))
+        );
+        assert_eq!(decoder.pop(), None);
+    }
+
 
     #[test]
     fn cp31_final_hangul_scalar_is_one_complete_ime_event() {
