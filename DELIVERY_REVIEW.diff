@@ -1,0 +1,577 @@
+diff --git a/crates/cli/src/native_status.rs b/crates/cli/src/native_status.rs
+index 252306bc..4a7d015c 100644
+--- a/crates/cli/src/native_status.rs
++++ b/crates/cli/src/native_status.rs
+@@ -370,6 +370,68 @@ pub fn status_line(
+     out
+ }
+ 
++/// STATE-003 retry-deadline bounds. A provider retry signal is only honoured
++/// when it carries a *real* deadline; absurd or absent values never become a
++/// fabricated countdown that would suppress the real error line.
++pub const MAX_RETRY_DELAY_MS: u64 = 7 * 24 * 60 * 60 * 1000; // one week
++pub const MAX_RETRY_ATTEMPT: u64 = 10_000;
++pub const MAX_RETRY_MESSAGE_CHARS: usize = 256;
++
++/// STATE-003 live retry-deadline producer: project a real `message.retry` wire
++/// fact into footer retry state. The deadline is ALWAYS taken from a real
++/// fact — an absolute `at` (Unix ms) supplied by the server, or a real
++/// provider `retryAfterMs` added to the observation time. An absent/malformed
++/// wire object, a missing deadline, or an absurd delay yields `None`, so a
++/// generic error keeps its real `Error:` line rather than a fake countdown
++/// (`native_progress::error_line` suppresses the error when a retry exists).
++#[must_use]
++pub fn retry_from_wire(wire: Option<&serde_json::Value>, now_ms: u64) -> Option<crate::native_progress::RetryState> {
++    let wire = wire?;
++    let at_ms = wire
++        .get("at")
++        .and_then(serde_json::Value::as_u64)
++        .or_else(|| {
++            let delay = wire.get("retryAfterMs").and_then(serde_json::Value::as_u64)?;
++            (delay <= MAX_RETRY_DELAY_MS).then(|| now_ms.saturating_add(delay))
++        })?;
++    let attempt = wire
++        .get("attempt")
++        .and_then(serde_json::Value::as_u64)
++        .unwrap_or(0)
++        .min(MAX_RETRY_ATTEMPT);
++    let message: String = wire
++        .get("message")
++        .and_then(serde_json::Value::as_str)
++        .unwrap_or("")
++        .chars()
++        .take(MAX_RETRY_MESSAGE_CHARS)
++        .collect();
++    Some(crate::native_progress::RetryState {
++        at_ms,
++        attempt,
++        message,
++    })
++}
++
++/// STATE-003 live turn-token diagnostics flag (`debug.turn_tokens` in the
++/// bounded CLI config JSON). A missing/malformed key stays `false`, which
++/// keeps the token row hidden rather than showing an unsolicited counter.
++#[must_use]
++pub fn turn_tokens_enabled(cli_config_json: Option<&str>) -> bool {
++    let Some(text) = cli_config_json else {
++        return false;
++    };
++    serde_json::from_str::<serde_json::Value>(text)
++        .ok()
++        .and_then(|value| {
++            value
++                .get("debug")?
++                .get("turn_tokens")
++                .and_then(serde_json::Value::as_bool)
++        })
++        .unwrap_or(false)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -641,6 +703,57 @@ mod tests {
+         assert_eq!(live_counts_label(1, 0).as_deref(), Some("1 subagent"));
+         assert_eq!(live_counts_label(0, 2).as_deref(), Some("2 shells"));
+     }
++
++    #[test]
++    fn retry_deadline_producer_uses_real_absolute_deadline() {
++        // STATE-003: an explicit `at` (server `message.retry`) is authoritative
++        // and reaches the footer verbatim; the countdown is derived from it.
++        let wire = serde_json::json!({"at": 1_700_000_060_000u64, "attempt": 2, "message": "rate limited"});
++        let retry = retry_from_wire(Some(&wire), 1_700_000_000_000).expect("real retry");
++        assert_eq!(retry.at_ms, 1_700_000_060_000);
++        assert_eq!(retry.attempt, 2);
++        assert_eq!(retry.message, "rate limited");
++        assert_eq!(crate::native_progress::retry_seconds(retry.at_ms, 1_700_000_000_000), 60);
++        // A past deadline is a real "due" label, never a fabricated future one.
++        let label = crate::native_progress::retry_label(&retry, 1_700_000_999_999);
++        assert!(label.contains("Retry due"), "{label}");
++    }
++
++    #[test]
++    fn retry_deadline_producer_derives_from_real_retry_after_only() {
++        // A real provider `retryAfterMs` is a legitimate fact; now + delay is
++        // derived from it, not invented. Absurd delays are refused.
++        let wire = serde_json::json!({"retryAfterMs": 5_000, "attempt": 1, "message": "busy"});
++        let retry = retry_from_wire(Some(&wire), 10_000).expect("derived retry");
++        assert_eq!(retry.at_ms, 15_000);
++        let absurd = serde_json::json!({"retryAfterMs": MAX_RETRY_DELAY_MS + 1});
++        assert!(retry_from_wire(Some(&absurd), 0).is_none());
++    }
++
++    #[test]
++    fn retry_deadline_producer_never_fabricates_without_a_real_fact() {
++        // STATE-003: no wire object, no deadline, or malformed input yields
++        // None so an ordinary error keeps its real `Error:` line. The error
++        // line is suppressed only when a genuine retry exists.
++        assert!(retry_from_wire(None, 1_000).is_none());
++        assert!(retry_from_wire(Some(&serde_json::json!({"attempt": 1, "message": "oops"})), 1_000).is_none());
++        assert!(retry_from_wire(Some(&serde_json::json!({"at": "tomorrow"})), 1_000).is_none());
++        assert!(crate::native_progress::error_line("boom", false, false, false)
++            == crate::native_progress::ErrorLine::Ordinary("Error: boom".into()));
++        // A real retry suppresses that error line (upstream parity).
++        assert_eq!(
++            crate::native_progress::error_line("boom", false, true, false),
++            crate::native_progress::ErrorLine::None
++        );
++    }
++
++    #[test]
++    fn retry_turn_tokens_flag_defaults_off_and_reads_real_config() {
++        assert!(!turn_tokens_enabled(None));
++        assert!(!turn_tokens_enabled(Some(r#"{"debug":{"turn_tokens":false}}"#)));
++        assert!(!turn_tokens_enabled(Some("not json")));
++        assert!(turn_tokens_enabled(Some(r#"{"debug":{"turn_tokens":true}}"#)));
++    }
+ }
+ 
+ /// Compact live subagent count for the footer rail (upstream `agents.tsx`).
+diff --git a/crates/cli/src/native_view_chat.rs b/crates/cli/src/native_view_chat.rs
+index feb8683e..575b7190 100644
+--- a/crates/cli/src/native_view_chat.rs
++++ b/crates/cli/src/native_view_chat.rs
+@@ -4695,6 +4695,58 @@ mod diff_wiring_v2_regressions {
+         );
+     }
+ 
++    #[test]
++    fn compaction_part_live_statuses_render_queued_running_failed_cancelled() {
++        // STATE-002: the live server producer now emits queued/running/failed/
++        // cancelled markers (with a partial summary). The existing painter
++        // must render each truthfully: the status label, the recorded
++        // `· cancelled` mark only for an aborted failure, the partial summary
++        // line, and never a fabricated usage/context-size claim while running.
++        let message = |status: &str, summary: &str, cancelled: bool| ChatMessage {
++            role: ChatRole::Assistant,
++            parts: vec![ChatPart::Compaction {
++                reason: summary.into(),
++                status: status.into(),
++                provider_native: false,
++                cancelled,
++                usage: None,
++            }],
++            agent: None,
++            model: None,
++            assistant_facts: None,
++            message_id: None,
++            files: Vec::new(),
++            skills: Vec::new(),
++        };
++        for status in ["queued", "running", "failed", "cancelled"] {
++            let rows = typed_message_rows(100, &message(status, "kept the last turns", false), false);
++            assert!(
++                rows.iter().any(|(row, _)| row.contains("[Compaction]")),
++                "{status} must render a compaction header: {rows:?}"
++            );
++            assert!(
++                rows.iter().any(|(row, _)| row.contains("kept the last turns")),
++                "{status} must show the partial summary: {rows:?}"
++            );
++            assert!(
++                rows.iter().all(|(row, _)| !row.contains(" in · ")),
++                "{status} never fabricates usage: {rows:?}"
++            );
++        }
++        // Only the recorded abort mark paints `· cancelled`, never a bare
++        // "cancelled" status string (which is not upstream's cancelled()).
++        let rows = typed_message_rows(100, &message("cancelled", "", true), false);
++        assert!(
++            rows.iter().any(|(row, _)| row.contains("[Compaction] · cancelled")),
++            "{rows:?}"
++        );
++        let rows = typed_message_rows(100, &message("failed", "", false), false);
++        assert!(
++            rows.iter().all(|(row, _)| !row.contains("· cancelled")),
++            "a plain failure is not marked cancelled: {rows:?}"
++        );
++    }
++
+     #[test]
+     fn status_survives_full_message_budget_and_is_truthful() {
+         // One header plus a valid hunk exceeding the render budget.
+diff --git a/crates/cli/src/tui_entry.rs b/crates/cli/src/tui_entry.rs
+index b5ee3b12..0499f8f7 100644
+--- a/crates/cli/src/tui_entry.rs
++++ b/crates/cli/src/tui_entry.rs
+@@ -1424,6 +1424,12 @@ struct LiveSnapshot {
+     session_idle_at: Option<i64>,
+     #[cfg(feature = "native")]
+     session_viewed_at: Option<i64>,
++    /// STATE-003: a REAL retry deadline from the server's `message.retry`
++    /// wire fact (`target["retry"]`), projected by
++    /// [`crate::native_status::retry_from_wire`]. `None` when the server sends
++    /// no retry — no deadline is ever fabricated from an ordinary error.
++    #[cfg(feature = "native")]
++    session_retry: Option<crate::native_progress::RetryState>,
+ }
+ 
+ /// TAB-10 producer: derive VCS facts for a session's working directory by
+@@ -2232,6 +2238,18 @@ fn snapshot_from_listing(
+         .and_then(serde_json::Value::as_str)
+         .filter(|id| !id.is_empty())
+         .map(str::to_owned);
++    // STATE-003: project the server's REAL `message.retry` wire fact. No
++    // retry object on the wire => None, never a countdown derived from the
++    // ordinary error line. `at` (absolute Unix ms) is authoritative; a real
++    // `retryAfterMs` is added to the observation time by the producer.
++    #[cfg(feature = "native")]
++    let session_retry = {
++        let now_ms = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
++            .unwrap_or(0);
++        crate::native_status::retry_from_wire(target.get("retry"), now_ms)
++    };
+     Ok(LiveSnapshot {
+         origin: origin.to_owned(),
+         session_id: id,
+@@ -2271,6 +2289,8 @@ fn snapshot_from_listing(
+         session_idle_at: crate::native_assistant_facts::created_at_ms(target, "/idle_at"),
+         #[cfg(feature = "native")]
+         session_viewed_at: crate::native_assistant_facts::created_at_ms(target, "/viewed_at"),
++        #[cfg(feature = "native")]
++        session_retry,
+     })
+ }
+ 
+@@ -12154,10 +12174,13 @@ fn native_loop(
+     // 40 ms scanner accrues delta only across consecutive frames.
+     let mut footer_frame_id: u64 = 0;
+     let mut footer_last_ms: u64 = 0;
+-    // STATE-003: the live retry deadline (`message.retry`). The Rust server
+-    // emits no retry event, so this stays `None` unless a REAL retry state
+-    // arrives; no countdown is ever fabricated from an ordinary error.
++    // STATE-003: the live retry deadline (`message.retry`). This stays `None`
++    // unless a REAL retry state arrives from the server session fact; no
++    // countdown is ever fabricated from an ordinary error.
+     let mut footer_retry: Option<crate::native_progress::RetryState> = None;
++    // STATE-003: the live turn-token diagnostic steps feeding
++    // `ShellFooter::set_tokens` only when `debug.turn_tokens` is enabled.
++    let mut footer_token_steps: Vec<crate::native_progress::TokenStep> = Vec::new();
+     // STATE-004: stable start time per running-shell subject id. Set once when
+     // a shell is first observed running and cleared when it completes, so the
+     // 3 s hint delay counts from the real start, not the frame clock.
+@@ -12190,6 +12213,16 @@ fn native_loop(
+     for diagnostic in &preferences.diagnostics {
+         append_transcript(&mut transcript, format!("error: {diagnostic}"));
+     }
++    // STATE-003: `debug.turn_tokens` diagnostics flag, read from the bounded
++    // CLI config. Off (token row hidden) unless the config opts in; a missing
++    // or malformed config never shows an unsolicited counter.
++    let footer_turn_tokens = config_paths.iter().any(|path| {
++        let mut budget = crate::native_ui_budget::ReadBudget::default();
++        matches!(
++            budget.read(path, 64 * 1024, "CLI config"),
++            Ok(Some(text)) if crate::native_status::turn_tokens_enabled(Some(&text))
++        )
++    });
+     // TAB-23: the live `session.tab.*` chord table resolved from the raw
+     // config `keybinds` object (`config/index.tsx:78`), held owned and
+     // re-borrowed as `(&str, &str)` rows for `resolve_tab_shortcut`. With no
+@@ -13352,6 +13385,30 @@ fn native_loop(
+                                     .and_then(|model| model.cost)
+                                     .and_then(|cost| cost.price(input, output)),
+                             );
++                            // STATE-003: accumulate this producer round's REAL usage
++                            // for the optional `debug.turn_tokens` footer diagnostics.
++                            // Wire `input` is inclusive of cached, so split the
++                            // non-cached input out to avoid double counting; the
++                            // producer's own provider/model identity travels with it
++                            // (absent identity stays empty, never the selected UI one).
++                            let cache_read = cached.unwrap_or(0);
++                            let provider = model.as_ref().map(|m| m.provider_id.clone()).unwrap_or_default();
++                            let model_id = model.as_ref().map(|m| m.model_id.clone()).unwrap_or_default();
++                            footer_token_steps.push(crate::native_progress::TokenStep {
++                                usage: crate::native_progress::TokenUsage {
++                                    input: input.saturating_sub(cache_read),
++                                    output,
++                                    reasoning: 0,
++                                    cache_read,
++                                    cache_write: 0,
++                                },
++                                provider,
++                                model: model_id,
++                            });
++                            const MAX_FOOTER_TOKEN_STEPS: usize = 512;
++                            if footer_token_steps.len() > MAX_FOOTER_TOKEN_STEPS {
++                                footer_token_steps.remove(0);
++                            }
+                         }
+                         native_turn::Event::ToolCall {
+                             call_id,
+@@ -14710,10 +14767,24 @@ fn native_loop(
+         let footer_delta_ms = footer_now_ms.saturating_sub(footer_last_ms);
+         footer_last_ms = footer_now_ms;
+         {
++            // STATE-003: the server's REAL `message.retry` fact (if any) is
++            // authoritative for this frame. The local edge is cleared on a
++            // settled turn; re-reading the snapshot keeps the countdown tied
++            // to the server's deadline and never fabricates one.
++            if let Some(snapshot) = live.as_ref() {
++                footer_retry = snapshot.session_retry.clone();
++            }
+             let footer = view.shell_footer_mut();
+             footer.set_running(busy_now);
+             footer.set_animations(animations);
+             footer.set_retry(footer_retry.clone());
++            // STATE-003: the turn-token diagnostics row is fed from the live
++            // `debug.turn_tokens` flag and the real producer rounds observed
++            // this turn. Disabled (or no steps) => None, so no row is shown.
++            footer.set_tokens(crate::native_progress::token_diagnostics(
++                &footer_token_steps,
++                footer_turn_tokens,
++            ));
+             // Resolved `session.background` shortcut (`keybind.ts:129` default
+             // `ctrl+b`); same hardcoded-default convention as the rail
+             // shortcuts above. An empty value hides the hint.
+@@ -22754,7 +22825,7 @@ mod tab_binding_tests {
+         let mut completion = crate::native_completion::Completion::default();
+         let models = vec![native_setup::Model { id: "child".into(), name: "Child".into(), provider_id: "fixture".into(), context_window: None, free: false, cost: None, variants: Vec::new(), provider_name: None, provider_registry_name: None }];
+         let mut selected = None;
+-        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None };
++        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None, session_retry: None };
+         commit_child_route(snapshot, "child draft".into(), 2, 8, 13, Some("fixture/child".into()), &models, &mut selected, &mut view, &mut live, &mut history, &mut generation, &mut draft, &mut cursor, &mut route, &mut completion, None);
+         assert_eq!(draft, "child draft");
+         assert_eq!(cursor, 8);
+@@ -22772,7 +22843,7 @@ mod tab_binding_tests {
+         let mut route = true;
+         let mut completion = crate::native_completion::Completion::default();
+         let mut selected = None;
+-        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None };
++        let snapshot = LiveSnapshot { origin: "http://127.0.0.1:1".into(), session_id: A.into(), title: "A".into(), state: "idle".into(), updated_at: String::new(), message_count: 0, last_text: None, history: vec![], typed_history: vec![], raw_history: vec![], history_next_before: None, history_children: 0, parent_session: true, parent_session_id: Some(B.into()), directory: None, session_titles: vec![], session_project_labels: vec![], session_vcs: vec![], session_revert: None, session_revert_boundary: None, session_idle_at: None, session_viewed_at: None, session_retry: None };
+         commit_child_route(snapshot, "child draft".into(), 2, 8, 13, Some("fixture/child".into()), &models, &mut selected, &mut view, &mut live, &mut history, &mut generation, &mut draft, &mut cursor, &mut route, &mut completion, Some("build"));
+         let frame = view.render_typed("child draft", &[], false, &[]).join("\n");
+         assert!(frame.contains("Build · Child fixture"), "agent persists across the child restore: {frame}");
+@@ -23585,6 +23656,7 @@ mod command_consumption_tests {
+             session_revert_boundary: None,
+             session_idle_at: None,
+             session_viewed_at: None,
++            session_retry: None,
+         });
+         let mut history_window = live.as_ref().map(|snapshot| crate::native_chat_projection::NativeHistoryWindow::new(
+             &snapshot.raw_history,
+@@ -23643,6 +23715,7 @@ mod command_consumption_tests {
+             session_revert_boundary: None,
+             session_idle_at: None,
+             session_viewed_at: None,
++            session_retry: None,
+         });
+         let mut history = None;
+         let mut generation = 7;
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index d722ac07..3ef96276 100644
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ -1677,11 +1677,59 @@ fn compaction_wire_part(body: &str) -> Option<Value> {
+         "type": "compaction",
+         "status": status,
+         "providerNative": parsed.get("providerNative").and_then(Value::as_bool).unwrap_or(false),
++        // STATE-002: an aborted failure is a *recorded* fact from the
++        // producer, never inferred from the status string by the projector.
++        "cancelled": parsed.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+         "reason": parsed.get("summary").and_then(Value::as_str).unwrap_or(""),
+         "usage": usage,
+     }))
+ }
+ 
++/// STATE-002 producer: build one durable compaction marker body from live
++/// status facts. This is the single source for both the persisted row (via
++/// [`append_compaction_message`]) and the public transcript part (via
++/// [`compaction_wire_part`]), so a `queued`/`running`/`failed`/`cancelled`
++/// marker reaches subscribers with its real facts. `summary` is the caller's
++/// own (possibly partial) compaction summary — `None` when none has been
++/// observed, never a fabricated string. `cancelled` records an aborted failure
++/// (upstream `cancelled()`); `usage` is the request's OWN provider totals,
++/// never the resulting context size.
++#[must_use]
++fn compaction_marker_body(
++    status: &str,
++    summary: Option<&str>,
++    provider_native: bool,
++    cancelled: bool,
++    usage: Option<Value>,
++) -> Value {
++    json!({
++        "status": status,
++        "summary": summary,
++        "providerNative": provider_native,
++        "cancelled": cancelled,
++        "usage": usage,
++    })
++}
++
++/// STATE-002 live-status emit: append one compaction marker and publish its
++/// `MessageStored` event so bound transcript subscribers re-read the row while
++/// a compaction is in flight. Best-effort by design — a status marker must
++/// never change the compaction's control flow or suppress a real terminal
++/// error (`append_compaction_message` still propagates the completed marker).
++async fn live_compaction_status(
++    state: &AppState,
++    events: &event_bus::EventBus,
++    id: SessionId,
++    status: &'static str,
++    provider_native: bool,
++    cancelled: bool,
++) {
++    let _ = append_compaction_message(
++        state, events, id, status, None, provider_native, None, cancelled,
++    )
++    .await;
++}
++
+ #[cfg(test)]
+ mod compaction_wire_part_tests {
+     use super::*;
+@@ -1726,6 +1774,39 @@ mod compaction_wire_part_tests {
+         assert_eq!(part["status"], "running");
+         assert_eq!(part["usage"]["input"], 5);
+     }
++
++    #[test]
++    fn compaction_part_live_statuses_build_distinct_producer_bodies() {
++        // STATE-002: the live producer emits each status with its own facts;
++        // only an aborted failure is marked cancelled, and only the completed
++        // marker carries the request's own usage. No status is fabricated.
++        for status in ["queued", "running", "failed", "cancelled", "completed"] {
++            let body = compaction_marker_body(status, Some("partial summary"), status == "completed", status == "cancelled", None);
++            assert_eq!(body["status"], status);
++            assert_eq!(body["summary"], "partial summary");
++            assert_eq!(body["cancelled"], status == "cancelled");
++            assert_eq!(body["providerNative"], status == "completed");
++            assert!(body["usage"].is_null(), "no usage on non-completed markers");
++        }
++    }
++
++    #[test]
++    fn compaction_part_wire_projects_cancelled_and_partial_summary() {
++        // The body the producer builds must survive the public transcript
++        // projection so the CLI projector/painter sees `cancelled` and the
++        // partial summary, not a fabricated status.
++        let body = compaction_marker_body("failed", Some("kept the last turns"), false, true, None);
++        let part = compaction_wire_part(&body.to_string()).expect("valid body");
++        assert_eq!(part["type"], "compaction");
++        assert_eq!(part["status"], "failed");
++        assert_eq!(part["cancelled"], true);
++        assert_eq!(part["reason"], "kept the last turns");
++        let queued = compaction_marker_body("queued", None, false, false, None);
++        let part = compaction_wire_part(&queued.to_string()).expect("valid body");
++        assert_eq!(part["status"], "queued");
++        assert_eq!(part["cancelled"], false);
++        assert_eq!(part["reason"], "");
++    }
+ }
+ 
+ async fn list_history_page(
+@@ -2174,34 +2255,71 @@ async fn compact_session(
+     let (provider_id, model_id) = body.model.split_once('/').filter(|(p,m)| !p.is_empty() && !m.is_empty())
+         .ok_or_else(|| ApiFailure::bad_request("model must use provider/model format"))?;
+     if strategy == "fallback" {
+-        let client = responses_client(provider_id).await.map_err(provider_failure)?;
+-        fallback_compaction::compact(&state.sessions, &client, &owner, provider_id, model_id, keep_recent_turns).await?;
+-        append_compaction_message(&state, &events, id, "completed", None, false, None).await?;
++        // STATE-002: publish the live status markers before/during fallback
++        // work. Best-effort, with no fabricated summary or usage.
++        live_compaction_status(&state, &events, id, "queued", false, false).await;
++        live_compaction_status(&state, &events, id, "running", false, false).await;
++        let client = match responses_client(provider_id).await {
++            Ok(client) => client,
++            Err(error) => {
++                live_compaction_status(&state, &events, id, "failed", false, false).await;
++                return Err(provider_failure(error));
++            }
++        };
++        if let Err(error) = fallback_compaction::compact(&state.sessions, &client, &owner, provider_id, model_id, keep_recent_turns).await {
++            live_compaction_status(&state, &events, id, "failed", false, false).await;
++            return Err(error);
++        }
++        append_compaction_message(&state, &events, id, "completed", None, false, None, false).await?;
+         // TAB-21: a completed compaction is a terminal execution; record idle.
+         let _ = state.sessions.mark_idle(id, Timestamp::now()).await;
+         return Ok(Json(json!({"compacted":true,"strategy":"fallback"})));
+     }
+-    // Capture the actual durable head before loading input. The transactional
+-    // save rejects concurrent appends instead of compacting unseen messages.
++    // Capture the actual durable head BEFORE any compaction status marker is
++    // appended: the checkpoint boundary must name the real pre-compaction head,
++    // never one of our own live markers. The transactional save rejects
++    // concurrent appends instead of compacting unseen messages.
+     let boundary = state.sessions.history_page(id, None, 1).await
+         .map_err(ApiFailure::internal)?.0.into_iter().last()
+         .ok_or_else(|| ApiFailure::unprocessable("cannot compact an empty session"))?;
++    // STATE-002: publish the live queued/running markers for native compaction
++    // with no fabricated summary or usage.
++    live_compaction_status(&state, &events, id, "queued", true, false).await;
+     let (history, previous_window) = checkpoint_provider_history(
+         &state.sessions, id, &body.model, MAX_RESPONSES_INPUT_MESSAGES, MAX_RESPONSES_INPUT_BYTES,
+     ).await?;
+-    let client = responses_client(provider_id).await.map_err(provider_failure)?;
++    let client = match responses_client(provider_id).await {
++        Ok(client) => client,
++        Err(error) => {
++            live_compaction_status(&state, &events, id, "failed", true, false).await;
++            return Err(provider_failure(error));
++        }
++    };
++    live_compaction_status(&state, &events, id, "running", true, false).await;
+     let mut cancelled = owner.cancellation_receiver();
+     let window = tokio::select! {
+         biased;
+-        _ = cancelled.changed() => return Err(ApiFailure::bad_gateway("compaction cancelled")),
++        _ = cancelled.changed() => {
++            live_compaction_status(&state, &events, id, "cancelled", true, true).await;
++            return Err(ApiFailure::bad_gateway("compaction cancelled"));
++        },
+         result = async {
+             match previous_window.as_ref() {
+                 Some(window) => client.compact_with_compaction_window(model_id, window, &history).await,
+                 None => client.compact(model_id, &history).await,
+             }
+-        } => result.map_err(provider_failure)?,
++        } => match result {
++            Ok(window) => window,
++            Err(error) => {
++                live_compaction_status(&state, &events, id, "failed", true, false).await;
++                return Err(provider_failure(error));
++            }
++        },
+     };
+-    if owner.is_cancelled() { return Err(ApiFailure::bad_gateway("compaction cancelled")); }
++    if owner.is_cancelled() {
++        live_compaction_status(&state, &events, id, "cancelled", true, true).await;
++        return Err(ApiFailure::bad_gateway("compaction cancelled"));
++    }
+     let window_json = serde_json::to_string(&json!({"id": window.id.clone(), "object":"response.compaction", "created_at":window.created_at, "usage":window.usage.clone(), "output":window.output.clone()}))
+         .map_err(ApiFailure::internal)?;
+     commit_compaction_checkpoint(state.sessions.clone(), owner.clone(), CompactionCheckpoint {
+@@ -2215,6 +2333,7 @@ async fn compact_session(
+         None,
+         true,
+         window.usage.clone(),
++        false,
+     )
+     .await?;
+     // TAB-21: a completed compaction is a terminal execution; record idle.
+@@ -2233,16 +2352,13 @@ async fn append_compaction_message(
+     summary: Option<&str>,
+     provider_native: bool,
+     usage: Option<Value>,
++    cancelled: bool,
+ ) -> Result<(), ApiFailure> {
+     // STATE-002: persist the compaction request's OWN provider usage object
+     // (never the resulting context size). The transcript part derives the
+-    // `input`/`output` totals from it (`index.tsx:2182-2190`).
+-    let part = json!({
+-        "status": status,
+-        "summary": summary,
+-        "providerNative": provider_native,
+-        "usage": usage,
+-    });
++    // `input`/`output` totals from it (`index.tsx:2182-2190`). A single body
++    // builder feeds both the durable row and the live transcript projection.
++    let part = compaction_marker_body(status, summary, provider_native, cancelled, usage);
+     let message = state
+         .sessions
+         .append_text(id, MessageRole::Compaction, part.to_string())
