@@ -548,6 +548,132 @@ pub struct FormReply { pub answer: BTreeMap<String, Value> }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FormCancel { #[serde(default, skip_serializing_if = "Option::is_none")] pub message: Option<String> }
 
+/// Largest integer that is represented exactly by JavaScript's `Number`.
+/// Persistent terminal ids use this decimal namespace so native clients and
+/// the TypeScript reference never lose identity through a JSON round trip.
+pub const MAX_SAFE_TERMINAL_NUMBER: u64 = 9_007_199_254_740_991;
+/// Prefix shared by every terminal id allocated by the daemon.
+pub const TERMINAL_ID_PREFIX: &str = "pty_persistent_";
+
+/// Opaque persistent terminal identity (`pty_persistent_<positive safe integer>`).
+///
+/// Allocation is daemon-owned. Parsing rejects zero, signs, leading zeroes,
+/// fractions, exponent notation, whitespace and values above `2^53 - 1`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct TerminalId(String);
+
+impl TerminalId {
+    /// Construct an id from its positive safe-integer allocation number.
+    pub fn new(number: u64) -> Result<Self, ContractError> {
+        if number == 0 || number > MAX_SAFE_TERMINAL_NUMBER {
+            return Err(ContractError::InvalidTerminalId);
+        }
+        Ok(Self(format!("{TERMINAL_ID_PREFIX}{number}")))
+    }
+
+    /// Parse and validate the complete wire identity.
+    pub fn parse(value: &str) -> Result<Self, ContractError> {
+        let number = value
+            .strip_prefix(TERMINAL_ID_PREFIX)
+            .ok_or(ContractError::InvalidTerminalId)?;
+        if number.is_empty()
+            || !number.bytes().all(|byte| byte.is_ascii_digit())
+            || (number.len() > 1 && number.starts_with('0'))
+        {
+            return Err(ContractError::InvalidTerminalId);
+        }
+        let number = number
+            .parse::<u64>()
+            .map_err(|_| ContractError::InvalidTerminalId)?;
+        Self::new(number)
+    }
+
+    /// Monotonic allocation number carried by this identity.
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        self.0
+            .strip_prefix(TERMINAL_ID_PREFIX)
+            .and_then(|number| number.parse().ok())
+            .expect("TerminalId invariant")
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for TerminalId {
+    type Error = ContractError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<TerminalId> for String {
+    fn from(value: TerminalId) -> Self {
+        value.0
+    }
+}
+
+impl fmt::Display for TerminalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Daemon-produced terminal metadata. `foreground_process == None` is the
+/// documented **unknown** observation; it never means "no process" and the UI
+/// must not invent a title from it. A known value is the exact bounded process
+/// label observed by the terminal producer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub id: TerminalId,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub title: Option<String>,
+    pub foreground_process: Option<String>,
+    pub command: Vec<String>,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub status: String,
+    pub exit_code: Option<i32>,
+}
+
+/// One bounded page of raw terminal output. `cursor` and `size` are byte
+/// offsets; `truncated` means the requested cursor predates retained output.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutput {
+    #[serde(rename = "terminalID")]
+    pub terminal_id: TerminalId,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub output: String,
+    pub cursor: u64,
+    pub size: u64,
+    pub truncated: bool,
+}
+
+/// Output pages carry their owner explicitly. Every client status/head/page/
+/// open/poll path must compare this identity before applying or displaying a
+/// chunk; a mismatch is handled exactly like a 404 without leaking existence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellOutputPage {
+    #[serde(rename = "shellID")]
+    pub shell_id: String,
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    pub output: String,
+    pub cursor: u64,
+    pub size: u64,
+}
+
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ContractError {
     #[error("{field} exceeds {max_bytes} bytes")]
@@ -559,6 +685,8 @@ pub enum ContractError {
     InvalidIdentifier { kind: &'static str, value: String },
     #[error("unsupported schema version {actual}; expected {expected}")]
     UnsupportedSchemaVersion { expected: u16, actual: u16 },
+    #[error("invalid persistent terminal identity")]
+    InvalidTerminalId,
 }
 
 pub fn validate_bounded_text(

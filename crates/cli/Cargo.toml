@@ -24,6 +24,7 @@ jpeg-decoder = "0.3"
 unicode-segmentation.workspace = true
 axum.workspace = true
 clap.workspace = true
+fs2.workspace = true
 opencode-rk-catalog = { path = "../catalog" }
 opencode-rk-contracts = { path = "../contracts" }
 opencode-rk-foundation = { path = "../foundation" }

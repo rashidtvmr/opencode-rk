@@ -14,7 +14,8 @@
 use crate::native_children::{SubagentSession, SubagentsTab};
 use crate::native_dock::{
     ComposerDock, DockBlock, DockBody, DockBodyRow, DockKey, DockKeyOutcome, DockStatusCell,
-    DockStyle, DockTabId, MAX_DOCK_ROWS,
+    DockStyle, DockTabId, MAX_DOCK_ROWS, PendingShellCancels, ShellOutputDialog, TerminalsTab,
+    TerminalEntry, TerminalSelection, TerminalShortcuts,
 };
 use crate::native_modal_layer::DialogRect;
 use crate::native_view_chat::ChatView;
@@ -113,6 +114,15 @@ pub type EditorSelectionFact = (
     Vec<crate::native_status_rail::EditorRange>,
     crate::native_status_rail::EditorState,
 );
+
+/// Effect produced by a real dock body-row click. IO remains in `tui_entry`.
+#[derive(Clone, Debug)]
+pub enum DockClickAction {
+    Close,
+    Subagent(crate::native_children::SubagentAction),
+    Shell(crate::native_shell::ShellAction),
+    Terminal(TerminalSelection),
+}
 
 pub struct NativeView {
     layout: Layout,
@@ -305,8 +315,8 @@ pub struct NativeView {
     image_preview_enabled: bool,
     /// Composer auxiliary dock (`routes/session/composer/index.tsx`). The
     /// always-mounted Subagents and Shell tabs are registered; the guarded
-    /// Terminals tab remains unavailable until a live terminal-list producer is
-    /// wired (see `dock_block_for`).
+    /// Terminals tab is enabled by the authenticated live terminal-list
+    /// producer (see `dock_block_for`).
     dock: ComposerDock,
     /// Active-session queued prompts shown above the composer.
     queued_prompts: crate::native_view_chat::QueueDock,
@@ -331,6 +341,19 @@ pub struct NativeView {
     live_shell_tails: Vec<(String, String)>,
     /// Painted dock pointer targets `(x, y, cells)` in frame coordinates.
     dock_hit: Vec<(u16, u16, u16)>,
+    /// Painted body-row targets `(x, y, cells, tab, local row)`.
+    dock_body_hit: Vec<(u16, u16, u16, DockTabId, usize)>,
+    /// Retained Shell-tab selection/scroll model fed by the live listing.
+    shell_tab: crate::native_shell::ShellTab,
+    shell_shortcuts: crate::native_shell::ShellShortcuts,
+    shell_up: Vec<String>,
+    shell_down: Vec<String>,
+    pending_shell_cancels: PendingShellCancels,
+    shell_output: ShellOutputDialog,
+    /// Client-local terminal list/selection. No server-global selected id.
+    terminals_tab: TerminalsTab,
+    terminal_session: Option<String>,
+    terminal_shortcuts: TerminalShortcuts,
     chat_row_classes: Vec<crate::native_view_chat::ChatRowClass>,
     chat_text_bounds: Vec<Option<(u16, u16)>>,
     chat_markdown_spans: Vec<Vec<crate::native_view_chat::ChatRunSpan>>,
@@ -1479,10 +1502,12 @@ impl NativeView {
             session_revert: None,
             notice_session: None,
             dock: {
-                // CP-23 (`composer/index.tsx:127-128`): both always-mounted
-                // tabs (Subagents, Shell) are registered in the production
-                // view, in JSX mount order; Terminals stays gated on `terminals`.
-                ComposerDock::session()
+                // CP-23/CP-27: Subagents and Shell keep JSX mount order. The
+                // terminal-list producer is now wired, so the guarded third
+                // tab is enabled in the production view.
+                let mut dock = ComposerDock::session();
+                dock.set_terminals_enabled(true);
+                dock
             },
             dock_tab: SubagentsTab::new(),
             dock_session: None,
@@ -1490,6 +1515,16 @@ impl NativeView {
             live_shell_rows: Vec::new(),
             live_shell_tails: Vec::new(),
             dock_hit: Vec::new(),
+            dock_body_hit: Vec::new(),
+            shell_tab: crate::native_shell::ShellTab::new(),
+            shell_shortcuts: crate::native_shell::ShellShortcuts::upstream_defaults(),
+            shell_up: vec!["up".into(), "k".into()],
+            shell_down: vec!["down".into(), "j".into()],
+            pending_shell_cancels: PendingShellCancels::default(),
+            shell_output: ShellOutputDialog::default(),
+            terminals_tab: TerminalsTab::new(),
+            terminal_session: None,
+            terminal_shortcuts: TerminalShortcuts::default(),
             chat_row_classes: Vec::new(),
             chat_text_bounds: Vec::new(),
             chat_markdown_spans: Vec::new(),
@@ -2303,6 +2338,7 @@ impl NativeView {
         );
         self.sync_dock_rows();
         self.dock_hit.clear();
+        self.dock_body_hit.clear();
     }
 
     /// MSG-009: install the live transcript switch notices (agent switches).
@@ -2337,6 +2373,7 @@ impl NativeView {
         self.chat.set_child_notices(Vec::new());
         self.sync_dock_rows();
         self.dock_hit.clear();
+        self.dock_body_hit.clear();
     }
 
     /// TOOL-006: retain the live background-shell projection. `entries` is the
@@ -2359,8 +2396,210 @@ impl NativeView {
         if entries == self.live_shell_rows && tails == self.live_shell_tails {
             return;
         }
-        self.live_shell_rows = entries;
+        self.live_shell_rows = entries.clone();
         self.live_shell_tails = tails;
+        self.shell_tab.set_entries(entries);
+        self.refresh_dock_hints();
+    }
+
+    /// Install the authenticated, session-scoped shell document. Owner
+    /// identity is checked at this producer boundary, not only by the dock's
+    /// running-state filter.
+    pub fn set_live_shell_document(
+        &mut self,
+        session_id: &str,
+        value: &Value,
+    ) -> Result<(), String> {
+        let rows = value
+            .get("shells")
+            .and_then(Value::as_array)
+            .ok_or("shell list missing shells array")?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let owner = row
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .ok_or("shell list row missing sessionID")?;
+            if owner != session_id {
+                continue;
+            }
+            let id = row.get("id").and_then(Value::as_str).ok_or("shell list row missing id")?;
+            if self.pending_shell_cancels.contains(session_id, id) {
+                // Keep retry state even while the daemon listing has dropped
+                // the pending-delete row.
+                continue;
+            }
+            entries.push(crate::native_shell::ShellEntry::new(
+                id,
+                row.get("command").and_then(Value::as_str).unwrap_or_default(),
+                row.get("status").and_then(Value::as_str).unwrap_or("running"),
+            ));
+        }
+        self.set_live_shell_rows(entries, &[]);
+        Ok(())
+    }
+
+    pub fn set_shell_shortcuts(&mut self, shortcuts: crate::native_shell::ShellShortcuts) {
+        self.shell_shortcuts = shortcuts;
+        self.refresh_dock_hints();
+    }
+
+    pub fn set_shell_navigation(&mut self, up: Vec<String>, down: Vec<String>) {
+        self.shell_up = up;
+        self.shell_down = down;
+    }
+
+    pub fn mark_shell_cancel(&mut self, owner: &str, shell_id: &str) -> bool {
+        let marked = self.pending_shell_cancels.mark(owner, shell_id);
+        if marked {
+            self.shell_tab.set_entries(
+                self.live_shell_rows
+                    .iter()
+                    .filter(|entry| entry.id != shell_id)
+                    .cloned()
+                    .collect(),
+            );
+            self.refresh_dock_hints();
+        }
+        marked
+    }
+
+    pub fn settle_shell_cancel(&mut self, owner: &str, shell_id: &str) -> bool {
+        self.pending_shell_cancels.settle(owner, shell_id)
+    }
+
+    #[must_use]
+    pub fn pending_shell_cancels(&self) -> Vec<(String, String)> {
+        self.pending_shell_cancels.requests()
+    }
+
+    pub fn shell_output_mut(&mut self) -> &mut ShellOutputDialog {
+        &mut self.shell_output
+    }
+
+    #[must_use]
+    pub fn shell_output(&self) -> &ShellOutputDialog {
+        &self.shell_output
+    }
+
+    /// Replace the client-local terminal list from the authenticated session
+    /// route. Foreign-owner rows are ignored rather than painted or selected.
+    pub fn set_live_terminals(
+        &mut self,
+        session_id: &str,
+        value: &Value,
+    ) -> Result<(), String> {
+        let rows = value
+            .get("terminals")
+            .and_then(Value::as_array)
+            .ok_or("terminal list missing terminals array")?;
+        let session_changed = self.terminal_session.as_deref() != Some(session_id);
+        if session_changed {
+            self.terminals_tab = TerminalsTab::new();
+            self.terminal_session = Some(session_id.to_owned());
+        }
+        let mut entries = Vec::new();
+        for row in rows {
+            let owner = row
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .ok_or("terminal row missing sessionID")?;
+            if owner != session_id {
+                continue;
+            }
+            let id = row.get("id").and_then(Value::as_str).ok_or("terminal row missing id")?;
+            opencode_rk_contracts::TerminalId::parse(id)
+                .map_err(|_| "terminal row has invalid persistent id".to_owned())?;
+            entries.push(TerminalEntry::new(
+                id,
+                row.get("foregroundProcess").and_then(Value::as_str).map(str::to_owned),
+                row.get("title").and_then(Value::as_str).map(str::to_owned),
+            ));
+        }
+        self.terminals_tab.set_entries(entries);
+        let visible = value
+            .get("visibleTerminalID")
+            .or_else(|| value.get("selectedTerminalID"))
+            .and_then(Value::as_str);
+        if session_changed {
+            self.terminals_tab.activate(visible);
+        }
+        Ok(())
+    }
+
+    pub fn add_terminal_entry(
+        &mut self,
+        session_id: &str,
+        terminal_id: &str,
+        foreground_process: Option<&str>,
+        title: Option<&str>,
+    ) -> bool {
+        if self.terminal_session.as_deref() != Some(session_id)
+            || opencode_rk_contracts::TerminalId::parse(terminal_id).is_err()
+        {
+            return false;
+        }
+        let mut entries = self.terminals_tab.entries().to_vec();
+        if let Some(existing) = entries.iter_mut().find(|terminal| terminal.id == terminal_id) {
+            existing.foreground_process = foreground_process.map(str::to_owned);
+            existing.title = title.map(str::to_owned);
+        } else {
+            entries.push(TerminalEntry::new(
+                terminal_id,
+                foreground_process.map(str::to_owned),
+                title.map(str::to_owned),
+            ));
+        }
+        self.terminals_tab.set_entries(entries);
+        true
+    }
+
+    pub fn set_terminal_shortcuts(&mut self, shortcuts: TerminalShortcuts) {
+        self.terminal_shortcuts = shortcuts;
+    }
+
+    /// Selection is deliberately client-local. The daemon list is read-only;
+    /// choosing a row updates this view and the caller's local KV store only.
+    pub fn select_terminal_local(&mut self, session_id: &str, terminal_id: &str) -> bool {
+        if self.terminal_session.as_deref() != Some(session_id)
+            || !self
+                .terminals_tab
+                .entries()
+                .iter()
+                .any(|terminal| terminal.id == terminal_id)
+        {
+            return false;
+        }
+        self.terminals_tab.hover(Some(
+            self.terminals_tab
+                .entries()
+                .iter()
+                .position(|terminal| terminal.id == terminal_id)
+                .unwrap(),
+        ));
+        self.terminals_tab.activate(Some(terminal_id));
+        true
+    }
+
+    #[must_use]
+    pub fn selected_terminal(&self) -> Option<&str> {
+        self.terminals_tab
+            .selected()
+            .and_then(|index| self.terminals_tab.entries().get(index))
+            .map(|terminal| terminal.id.as_str())
+    }
+
+    pub fn fail_terminal_selection(&mut self) {
+        self.terminals_tab.fail();
+    }
+
+    #[must_use]
+    pub fn terminal_toast(&self) -> Option<&str> {
+        self.terminals_tab.toast()
+    }
+
+    pub fn take_terminal_toast(&mut self) -> Option<String> {
+        self.terminals_tab.take_toast()
     }
 
     /// The retained live background-shell rows (`GET /api/shell` order).
@@ -2379,17 +2618,15 @@ impl NativeView {
             .set_active(self.dock.is_active(DockTabId::Subagents));
     }
 
-    /// CP-23: late-bind the live tab models to the composer's footer hints.
-    /// The shell tab has no live selection model in `NativeView` yet, so its
-    /// empty hint list is intentional (and matches upstream when nothing is
-    /// selected) rather than a fabricated output/kill row.
+    /// CP-23/CP-26: late-bind the live tab models to the composer footer.
     fn refresh_dock_hints(&mut self) {
         self.dock.set_hints(
             DockTabId::Subagents,
             self.dock_tab
                 .hints(&crate::native_children::SubagentShortcuts::upstream_defaults()),
         );
-        self.dock.set_hints(DockTabId::Shell, Vec::new());
+        let shell_hints = self.shell_tab.hints(&self.shell_shortcuts);
+        self.dock.set_hints(DockTabId::Shell, shell_hints);
     }
 
     fn sync_dock_rows(&mut self) {
@@ -2481,6 +2718,8 @@ impl NativeView {
             self.dock.open(Some(DockTabId::Subagents));
         }
         self.dock_hit.clear();
+        self.dock_body_hit.clear();
+        self.dock_body_hit.clear();
         self.sync_dock_active();
     }
 
@@ -2496,6 +2735,8 @@ impl NativeView {
         } else { outcome };
         if !matches!(outcome, DockKeyOutcome::Ignored) {
             self.dock_hit.clear();
+        self.dock_body_hit.clear();
+            self.dock_body_hit.clear();
         }
         self.sync_dock_active();
         self.refresh_dock_hints();
@@ -2515,9 +2756,50 @@ impl NativeView {
         let action = self.dock_tab.command(id);
         if !matches!(action, crate::native_children::SubagentAction::None) {
             self.dock_hit.clear();
+        self.dock_body_hit.clear();
         }
         self.refresh_dock_hints();
         Some(action)
+    }
+
+    /// CP-26: shell commands are reachable only while the Shell tab owns the
+    /// composer layer. Disabled config produces no component fallback.
+    pub fn dock_shell_command(&mut self, id: &str) -> crate::native_shell::ShellAction {
+        if !self.dock.is_active(DockTabId::Shell) {
+            return crate::native_shell::ShellAction::None;
+        }
+        let action = self.shell_tab.command(id);
+        self.refresh_dock_hints();
+        action
+    }
+
+    pub fn dock_shell_command_for_chord(
+        &mut self,
+        chord: &str,
+    ) -> crate::native_shell::ShellAction {
+        if !self.dock.is_active(DockTabId::Shell) {
+            return crate::native_shell::ShellAction::None;
+        }
+        let id = if self.shell_shortcuts.select.as_deref() == Some(chord) {
+            crate::native_shell::SHELL_SELECT_COMMAND
+        } else if self.shell_shortcuts.kill.as_deref() == Some(chord) {
+            crate::native_shell::SHELL_KILL_COMMAND
+        } else if self.shell_up.iter().any(|binding| binding == chord) {
+            crate::native_shell::SHELL_UP_COMMAND
+        } else if self.shell_down.iter().any(|binding| binding == chord) {
+            crate::native_shell::SHELL_DOWN_COMMAND
+        } else {
+            return crate::native_shell::ShellAction::None;
+        };
+        self.dock_shell_command(id)
+    }
+
+    /// CP-27: terminal up/down/New selection through the live keymap.
+    pub fn dock_terminal_command_for_chord(&mut self, chord: &str) -> crate::native_dock::TerminalAction {
+        if !self.dock.is_active(DockTabId::Terminals) {
+            return crate::native_dock::TerminalAction::None;
+        }
+        self.terminals_tab.command_for_chord(chord, &self.terminal_shortcuts)
     }
 
     /// Painted dock pointer targets `(x, y, cells)` in frame coordinates.
@@ -2526,36 +2808,48 @@ impl NativeView {
         &self.dock_hit
     }
 
-    /// Admit a dock click. The only pointer target the dock paints is the
-    /// right-aligned `esc` affordance (`composer/index.tsx:123-125`).
-    pub fn dock_click(&mut self, x: u16, y: u16) -> bool {
+    /// Admit the right-aligned close affordance or one painted body row.
+    pub fn dock_click_action(&mut self, x: u16, y: u16) -> Option<DockClickAction> {
         if !self.dock.visible() {
-            return false;
+            return None;
         }
-        let hit = self.dock_hit.iter().any(|(left, row, cells)| {
+        if self.dock_hit.iter().any(|(left, row, cells)| {
             y == *row && x >= *left && x < left.saturating_add(*cells)
-        });
-        if !hit {
-            return false;
+        }) {
+            self.dock.close();
+            self.dock_hit.clear();
+        self.dock_body_hit.clear();
+            self.dock_body_hit.clear();
+            self.sync_dock_active();
+            return Some(DockClickAction::Close);
         }
-        self.dock.close();
-        self.dock_hit.clear();
-        // CP-24: the dock closed by a hit must re-sync the active-tab mirror
-        // just like the keyboard/command paths, or the tab keeps a stale
-        // selection into the next open.
-        self.sync_dock_active();
-        true
+        let (_, _, _, tab, local_row) = self.dock_body_hit.iter().copied().find(|(left, row, cells, _, _)| {
+            y == *row && x >= *left && x < left.saturating_add(*cells)
+        })?;
+        let action = match tab {
+            DockTabId::Subagents => DockClickAction::Subagent(self.dock_tab.click(local_row)),
+            DockTabId::Shell => {
+                let index = self.shell_tab.scroll_top().saturating_add(local_row);
+                DockClickAction::Shell(self.shell_tab.click(index))
+            }
+            DockTabId::Terminals => {
+                DockClickAction::Terminal(self.terminals_tab.click(local_row, MAX_DOCK_ROWS))
+            }
+        };
+        self.refresh_dock_hints();
+        Some(action)
     }
 
-    /// Update the active composer list from a live pointer move.  The dock's
-    /// body starts after padding, title, and the separator row; output-tail
-    /// rows in the shell tab are deliberately not selectable.
+    /// Compatibility boolean used by existing pointer callers/tests.
+    pub fn dock_click(&mut self, x: u16, y: u16) -> bool {
+        self.dock_click_action(x, y).is_some()
+    }
+
+    /// Update the active composer list from the exact painted body window.
     pub fn dock_hover(&mut self, x: u16, y: u16, draft: &str) -> bool {
         let Some((_, composer_y, _, _)) = self.composer_region(draft) else { return false; };
         let inset = self.session_route_inset();
         let Some(block) = self.dock_block_for(self.presentation().main_width.saturating_sub(2 * inset)) else { return false; };
-        // The same container padding the painted dock rows receive, so the
-        // pointer rectangle always matches the painted cells.
         let padding = inset.min(self.presentation().main_width / 2);
         let body_y = composer_y.saturating_sub(block.height()).saturating_add(3);
         if y < body_y || y >= body_y.saturating_add(u16::try_from(block.body_rows).unwrap_or(u16::MAX))
@@ -2563,42 +2857,38 @@ impl NativeView {
         let row = usize::from(y - body_y);
         match self.dock.active() {
             Some(DockTabId::Subagents) => !matches!(self.dock_tab.hover(row), crate::native_children::SubagentAction::None),
-            // Shell rows are currently rendered from the live snapshot rather
-            // than a retained ShellTab model; keep their pointer seam inert
-            // until that model is wired (the painter cannot otherwise expose
-            // a selected style without inventing state).
-            Some(DockTabId::Shell) => false,
-            _ => false,
+            Some(DockTabId::Shell) => {
+                let index = self.shell_tab.scroll_top().saturating_add(row);
+                !matches!(self.shell_tab.hover(index), crate::native_shell::ShellAction::None)
+            }
+            Some(DockTabId::Terminals) => {
+                let before = self.terminals_tab.selected();
+                let index = self.terminals_tab.hit_index(row, MAX_DOCK_ROWS);
+                self.terminals_tab.hover(index);
+                before != self.terminals_tab.selected()
+            }
         }
     }
 
     fn dock_block_for(&self, width: u16) -> Option<DockBlock> {
         let body = if self.dock.is_active(DockTabId::Shell) {
-            // TOOL-006: the live background-shell rows read by the Shell tab
-            // body; a running shell shows its command, a `running` status cell
-            // and its last output line.
-            let mut rows = Vec::new();
-            for entry in &self.live_shell_rows {
-                let running = entry.is_running();
-                rows.push({
-                    let mut row = DockBodyRow::new(
-                        entry.row_label().to_owned(),
-                        if running { DockStyle::ShellActive } else { DockStyle::ShellBase },
-                        false,
-                    );
-                    if running {
-                        row = row.with_status(DockStatusCell::new("running", DockStyle::ShellActive));
-                    }
-                    row
-                });
-                if running {
-                    if let Some((_, tail)) =
-                        self.live_shell_tails.iter().find(|(id, _)| *id == entry.id)
-                    {
-                        rows.push(DockBodyRow::new(tail.clone(), DockStyle::ShellBase, false));
-                    }
-                }
-            }
+            let start = self.shell_tab.scroll_top();
+            let selected = self.shell_tab.selected();
+            let rows: Vec<DockBodyRow> = self
+                .shell_tab
+                .visible_rows(MAX_DOCK_ROWS)
+                .iter()
+                .enumerate()
+                .map(|(offset, entry)| {
+                    let row = crate::native_shell::ShellRow {
+                        id: entry.id.clone(),
+                        label: entry.row_label().to_owned(),
+                        active: start + offset == selected,
+                    };
+                    let (style, bold) = crate::native_shell::ShellTab::row_style(&row);
+                    DockBodyRow::new(row.label, style, bold)
+                })
+                .collect();
             if rows.is_empty() {
                 DockBody::Empty(crate::native_shell::SHELL_EMPTY_TEXT.to_owned())
             } else {
@@ -2626,10 +2916,13 @@ impl NativeView {
                 )
             }
         } else if self.dock.is_active(DockTabId::Terminals) {
-            // CP-27 residual: the native runtime has no live terminal-list
-            // producer yet. Do not invent rows; keep this tab body absent until
-            // the session route exposes the daemon's terminal records.
-            return None;
+            let rows: Vec<DockBodyRow> = self
+                .terminals_tab
+                .visible_rows(MAX_DOCK_ROWS)
+                .into_iter()
+                .map(|row| DockBodyRow::new(row.label, row.style, row.active))
+                .collect();
+            DockBody::Rows(rows)
         } else {
             return None;
         };
@@ -3167,6 +3460,7 @@ impl NativeView {
             self.context_usage_hit = None;
             self.live_footer_hit = None;
             self.dock_hit.clear();
+        self.dock_body_hit.clear();
             // The dock belongs to the session route; leaving it must not keep
             // the composer layer consuming keys over Home.
             if !session_route {
@@ -3324,6 +3618,7 @@ impl NativeView {
             self.footer_hit = None;
             self.live_footer_hit = None;
             self.dock_hit.clear();
+        self.dock_body_hit.clear();
         }
         // A child session never keeps the dock open: its `onClose` navigates to
         // the parent, and the footer command closes unconditionally
@@ -5140,6 +5435,7 @@ impl NativeView {
         self.context_usage_hit = None;
         self.live_footer_hit = None;
         self.dock_hit.clear();
+        self.dock_body_hit.clear();
         self.ui_regions.clear();
         self.context_usage_styles.clear();
         self.sidebar_span_styles.clear();
@@ -5504,6 +5800,18 @@ impl NativeView {
                             .unwrap_or(u16::MAX),
                         cells,
                     ));
+                }
+                if let Some(tab) = self.dock.active() {
+                    for row in 0..block.body_rows {
+                        self.dock_body_hit.push((
+                            u16::try_from(x_shift.saturating_add(2)).unwrap_or(u16::MAX),
+                            u16::try_from(y_shift.saturating_add(insert as u32 + 3 + row as u32))
+                                .unwrap_or(u16::MAX),
+                            block.width.saturating_sub(2),
+                            tab,
+                            row,
+                        ));
+                    }
                 }
                 let class = crate::native_view_chat::ChatRowClass::Metadata;
                 self.chat_row_classes
@@ -12763,8 +13071,8 @@ mod composer_dock_tests {
         );
     }
 
-    // CP-27 residual: no live terminal-list producer exists in the native
-    // session loop, so the guarded Terminals tab is not advertised or painted.
+    // CP-27: the authenticated terminal-list producer and client-local
+    // selection model are covered by the cp26_cp27_v4 tests below.
 
     // CP-24: the subagents-tab command ids dispatch through the live dock tab
     // while the Subagents tab owns the dock, and are refused (None) otherwise,
@@ -14856,5 +15164,85 @@ mod composer_metadata_reveal_tests {
         view.set_global_forms(0);
         view.set_session_location_missing(true);
         assert!(view.composer_muted(), "a missing location mutes the prompt");
+    }
+}
+
+#[cfg(test)]
+mod cp26_cp27_v4_view_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cp26_v4_shell_listing_running_session_scoped() {
+        let mut view = NativeView::new(100, 30);
+        view.set_live_shell_document(
+            "session-a",
+            &json!({"shells":[
+                {"id":"sh-a","sessionID":"session-a","command":"printf 'a\\nb'","status":"running"},
+                {"id":"sh-b","sessionID":"session-a","command":"completed","status":"completed"},
+                {"id":"sh-c","sessionID":"session-b","command":"foreign","status":"running"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(view.live_shell_count(), 2, "footer counts all owner records");
+        view.toggle_dock();
+        assert_eq!(view.dock_key(DockKey::Right, None), DockKeyOutcome::Switched(DockTabId::Shell));
+        let frame = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(frame.contains("printf 'a"), "multiline command keeps its first line");
+        assert!(!frame.contains("completed"));
+        assert!(!frame.contains("foreign"));
+    }
+
+    #[test]
+    fn cp26_v4_shell_pending_cancel_survives_listing() {
+        let mut view = NativeView::new(100, 30);
+        view.set_live_shell_document(
+            "session-a",
+            &json!({"shells":[{"id":"sh-a","sessionID":"session-a","command":"sleep 30","status":"running"}]}),
+        )
+        .unwrap();
+        assert!(view.mark_shell_cancel("session-a", "sh-a"));
+        assert!(!view.mark_shell_cancel("session-b", "sh-a"));
+        view.set_live_shell_document("session-a", &json!({"shells":[]})).unwrap();
+        assert_eq!(view.pending_shell_cancels(), vec![("session-a".into(), "sh-a".into())]);
+        assert!(view.settle_shell_cancel("session-a", "sh-a"));
+        assert!(view.pending_shell_cancels().is_empty());
+    }
+
+    #[test]
+    fn cp27_v4_terminal_selection_client_local() {
+        let mut view = NativeView::new(100, 30);
+        let listing = json!({"terminals":[
+            {"id":"pty_persistent_1","sessionID":"session-a","foregroundProcess":"vim","title":null},
+            {"id":"pty_persistent_2","sessionID":"session-a","foregroundProcess":null,"title":"server"}
+        ],"visibleTerminalID":"pty_persistent_1"});
+        view.set_live_terminals("session-a", &listing).unwrap();
+        assert!(!view.select_terminal_local("session-b", "pty_persistent_2"));
+        assert!(view.select_terminal_local("session-a", "pty_persistent_2"));
+        assert_eq!(view.selected_terminal(), Some("pty_persistent_2"));
+        // A later server listing has no authority to replace the local focus.
+        view.set_live_terminals("session-a", &json!({"terminals":listing["terminals"]})).unwrap();
+        assert_eq!(view.selected_terminal(), Some("pty_persistent_2"));
+    }
+
+    #[test]
+    fn cp27_v4_terminal_id_contract() {
+        use opencode_rk_contracts::{MAX_SAFE_TERMINAL_NUMBER, TerminalId};
+        assert_eq!(TerminalId::parse("pty_persistent_1").unwrap().number(), 1);
+        assert_eq!(
+            TerminalId::new(MAX_SAFE_TERMINAL_NUMBER).unwrap().as_str(),
+            "pty_persistent_9007199254740991"
+        );
+        for invalid in [
+            "pty_persistent_0",
+            "pty_persistent_-1",
+            "pty_persistent_+1",
+            "pty_persistent_01",
+            "pty_persistent_1.0",
+            "pty_persistent_9007199254740992",
+            "pty_1",
+        ] {
+            assert!(TerminalId::parse(invalid).is_err(), "accepted {invalid}");
+        }
     }
 }

@@ -1025,7 +1025,8 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
  "clap",
- "jpeg-decoder",
+ "fs2",
+  "jpeg-decoder",
  "opencode-rk-catalog",
  "opencode-rk-contracts",
  "opencode-rk-foundation",

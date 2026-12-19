@@ -95,6 +95,11 @@ pub const DOCK_TABS_HINT_SHORTCUT: &str = "←/→";
 pub const NEW_TERMINAL_LABEL: &str = "+ New terminal";
 /// Exact terminal failure toast text (`terminals-tab.tsx:14`).
 pub const TERMINAL_FAILURE_TOAST: &str = "Unable to load terminal";
+/// Exact shell-output close/toast used for owner mismatch or a terminal 404.
+pub const SHELL_OUTPUT_NOT_FOUND_TOAST: &str = "Shell output unavailable";
+pub const TERMINAL_UP_COMMAND: &str = "composer.terminal.up";
+pub const TERMINAL_DOWN_COMMAND: &str = "composer.terminal.down";
+pub const TERMINAL_SELECT_COMMAND: &str = "composer.terminal.select";
 /// First composer tab id/label (`subagents-tab.tsx:120-121`).
 pub const SUBAGENTS_TAB_ID: &str = "subagents";
 pub const SUBAGENTS_TAB_LABEL: &str = "Subagents";
@@ -1179,12 +1184,40 @@ pub struct TerminalSelection {
     pub effect: TerminalEffect,
 }
 
+/// Resolved `composer.terminal.*` chords. `k`/`j` are first-class aliases;
+/// a config override replaces the complete default set for that command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalShortcuts {
+    pub up: Vec<String>,
+    pub down: Vec<String>,
+    pub select: Vec<String>,
+}
+
+impl Default for TerminalShortcuts {
+    fn default() -> Self {
+        Self {
+            up: vec!["up".into(), "k".into()],
+            down: vec!["down".into(), "j".into()],
+            select: vec!["return".into()],
+        }
+    }
+}
+
+/// Result of dispatching a terminal-list command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalAction {
+    None,
+    Moved(usize),
+    Selection(TerminalSelection),
+}
+
 /// List state of the terminals tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalsTab {
     entries: Vec<TerminalEntry>,
     visible_id: Option<String>,
     selected: Option<usize>,
+    scroll_top: usize,
     toast: Option<String>,
 }
 
@@ -1200,6 +1233,7 @@ impl TerminalsTab {
     /// (`terminals-tab.tsx:24-28,30-40`).
     pub fn set_entries(&mut self, entries: Vec<TerminalEntry>) {
         self.entries = entries;
+        self.scroll_top = self.scroll_top.min(self.max_scroll(MAX_DOCK_ROWS));
     }
 
     #[must_use]
@@ -1214,6 +1248,7 @@ impl TerminalsTab {
         let index = visible_terminal_id
             .and_then(|id| self.entries.iter().position(|terminal| terminal.id == id));
         self.selected = index;
+        self.scroll_selected_into_view(MAX_DOCK_ROWS);
     }
 
     #[must_use]
@@ -1224,6 +1259,7 @@ impl TerminalsTab {
     /// Mouse move selects the hovered row (`terminals-tab.tsx:87`).
     pub fn hover(&mut self, index: Option<usize>) {
         self.selected = index;
+        self.scroll_selected_into_view(MAX_DOCK_ROWS);
     }
 
     /// `composer.terminal.up`: `((index ?? 0) + len) % (len + 1)`
@@ -1231,15 +1267,131 @@ impl TerminalsTab {
     pub fn up(&mut self) {
         let len = self.entries.len();
         let index = self.selected.map_or(0, |index| index);
-        self.selected = Some((index + len) % (len + 1));
+        self.selected = Some(index.rem_euclid(len).wrapping_add(len) % (len + 1));
+        self.scroll_selected_into_view(MAX_DOCK_ROWS);
     }
 
     /// `composer.terminal.down`: `((index ?? -1) + 1) % (len + 1)`
     /// (`terminals-tab.tsx:57`).
     pub fn down(&mut self) {
         let len = self.entries.len();
-        let index = self.selected.map_or(-1, |index| index as i64);
-        self.selected = Some(((index + 1) % (len as i64 + 1)) as usize);
+        let index = self.selected.map_or(0, |index| index.rem_euclid(len + 1));
+        self.selected = Some((index + 1) % (len + 1));
+        self.scroll_selected_into_view(MAX_DOCK_ROWS);
+    }
+
+    /// Dispatch an upstream command id. Unknown/disabled commands have no
+    /// component fallback, matching the shell and subagents tabs.
+    pub fn command(&mut self, id: &str) -> TerminalAction {
+        match id {
+            TERMINAL_UP_COMMAND => {
+                self.up();
+                TerminalAction::Moved(self.selected.unwrap_or(0))
+            }
+            TERMINAL_DOWN_COMMAND => {
+                self.down();
+                TerminalAction::Moved(self.selected.unwrap_or(0))
+            }
+            TERMINAL_SELECT_COMMAND => TerminalAction::Selection(self.select()),
+            _ => TerminalAction::None,
+        }
+    }
+
+    /// Resolve one physical chord through the live configured command table.
+    pub fn command_for_chord(&mut self, chord: &str, shortcuts: &TerminalShortcuts) -> TerminalAction {
+        if shortcuts.up.iter().any(|binding| binding == chord) {
+            self.command(TERMINAL_UP_COMMAND)
+        } else if shortcuts.down.iter().any(|binding| binding == chord) {
+            self.command(TERMINAL_DOWN_COMMAND)
+        } else if shortcuts.select.iter().any(|binding| binding == chord) {
+            self.command(TERMINAL_SELECT_COMMAND)
+        } else {
+            TerminalAction::None
+        }
+    }
+
+    #[must_use]
+    pub const fn scroll_top(&self) -> usize {
+        self.scroll_top
+    }
+
+    fn max_scroll(&self, viewport: usize) -> usize {
+        (self.entries.len() + 1).saturating_sub(viewport.min(MAX_DOCK_ROWS))
+    }
+
+    /// Keep the focused row inside the upstream five-row scrollbox. New is a
+    /// real final row, so navigation always scrolls it into reach.
+    pub fn scroll_selected_into_view(&mut self, viewport: usize) {
+        let height = viewport.min(MAX_DOCK_ROWS);
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if height == 0 {
+            return;
+        }
+        let y = selected as i64 - self.scroll_top as i64;
+        if y >= height as i64 || y < 0 {
+            let center = (height / 2) as i64;
+            let target = self.scroll_top as i64 + (y - center);
+            self.scroll_top = target.clamp(0, self.max_scroll(height) as i64) as usize;
+        }
+    }
+
+    fn row_at(&self, index: usize) -> TerminalRow {
+        if let Some(terminal) = self.entries.get(index) {
+            let active = self.selected == Some(index);
+            let current = self.visible_id.as_deref() == Some(terminal.id.as_str());
+            TerminalRow {
+                label: terminal.label().to_owned(),
+                active,
+                current,
+                style: if active {
+                    DockStyle::TerminalActive
+                } else if current {
+                    DockStyle::TerminalCurrent
+                } else {
+                    DockStyle::TerminalBase
+                },
+            }
+        } else {
+            let active = self.selected == Some(self.entries.len());
+            TerminalRow {
+                label: NEW_TERMINAL_LABEL.to_owned(),
+                active,
+                current: false,
+                style: if active {
+                    DockStyle::TerminalActive
+                } else {
+                    DockStyle::TerminalBase
+                },
+            }
+        }
+    }
+
+    /// Only the rows painted by the five-row scroll window.
+    #[must_use]
+    pub fn visible_rows(&self, viewport: usize) -> Vec<TerminalRow> {
+        let height = viewport.min(MAX_DOCK_ROWS);
+        let total = self.entries.len() + 1;
+        let start = self.scroll_top.min(total.saturating_sub(height));
+        (start..start.saturating_add(height).min(total))
+            .map(|index| self.row_at(index))
+            .collect()
+    }
+
+    /// Map a painted body-row offset back to its global terminal/New index.
+    #[must_use]
+    pub fn hit_index(&self, row: usize, viewport: usize) -> Option<usize> {
+        let index = self.scroll_top.checked_add(row)?;
+        (index <= self.entries.len()).then_some(index)
+    }
+
+    /// Pointer up selects the global row under the painted window.
+    pub fn click(&mut self, row: usize, viewport: usize) -> TerminalSelection {
+        if let Some(index) = self.hit_index(row, viewport) {
+            self.selected = Some(index);
+        }
+        self.select()
     }
 
     /// Rows in paint order: every terminal then the New-terminal row
@@ -1327,6 +1479,297 @@ impl TerminalsTab {
 
     pub fn take_toast(&mut self) -> Option<String> {
         self.toast.take()
+    }
+}
+
+/// One client output request. `generation` fences late polls after close,
+/// reopen, owner change, or cancellation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellOutputRequest {
+    pub generation: u64,
+    pub kind: ShellOutputKind,
+    pub shell_id: String,
+    pub cursor: u64,
+    pub limit: usize,
+    pub drain: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellOutputKind {
+    Status,
+    Head,
+    Page,
+    Open,
+    Poll,
+}
+
+/// Owner-checked shell output dialog projection. Every response funnels
+/// through the same identity check, including status/head/open paths that do
+/// not carry an output chunk.
+#[derive(Clone, Debug, Default)]
+pub struct ShellOutputDialog {
+    owner: Option<String>,
+    shell_id: Option<String>,
+    generation: u64,
+    pending: Option<ShellOutputRequest>,
+    status: String,
+    output: String,
+    cursor: u64,
+    size: u64,
+    retries: u8,
+    toast: Option<String>,
+}
+
+impl ShellOutputDialog {
+    const MAX_OUTPUT: usize = 1024 * 1024;
+    const MAX_TRANSIENT_RETRIES: u8 = 3;
+
+    pub fn open(&mut self, owner: &str, shell_id: &str, status: &str) -> bool {
+        if owner.is_empty() || shell_id.is_empty() {
+            self.toast = Some(SHELL_OUTPUT_NOT_FOUND_TOAST.to_owned());
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.owner = Some(owner.to_owned());
+        self.shell_id = Some(shell_id.to_owned());
+        self.status = status.to_owned();
+        self.output.clear();
+        self.cursor = 0;
+        self.size = 0;
+        self.retries = 0;
+        self.pending = None;
+        self.toast = None;
+        true
+    }
+
+    pub fn close(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.owner = None;
+        self.shell_id = None;
+        self.pending = None;
+        self.output.clear();
+        self.cursor = 0;
+        self.size = 0;
+        self.status.clear();
+    }
+
+    pub fn close_not_found(&mut self, generation: u64) {
+        if generation != self.generation || self.owner.is_none() {
+            return;
+        }
+        self.close();
+        self.toast = Some(SHELL_OUTPUT_NOT_FOUND_TOAST.to_owned());
+    }
+
+    pub fn begin(&mut self, kind: ShellOutputKind, drain: bool) -> Option<ShellOutputRequest> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let request = ShellOutputRequest {
+            generation: self.generation,
+            kind,
+            shell_id: self.shell_id.clone()?,
+            cursor: self.cursor,
+            limit: 64 * 1024,
+            drain,
+        };
+        self.pending = Some(request.clone());
+        Some(request)
+    }
+
+    /// Apply status/head metadata. Missing or foreign owner identity closes
+    /// exactly like a 404; no bytes or title are painted.
+    pub fn apply_status(&mut self, generation: u64, value: &serde_json::Value) -> Result<(), String> {
+        let request = self.take_current(generation)?;
+        self.check_owner(value, request.kind)?;
+        if let Some(status) = value.get("status").and_then(serde_json::Value::as_str) {
+            self.status = status.to_owned();
+        }
+        if let Some(size) = value.get("size").and_then(serde_json::Value::as_u64) {
+            self.size = size;
+        }
+        self.retries = 0;
+        Ok(())
+    }
+
+    /// Apply an output page from page/open/poll. Stale generations are inert.
+    pub fn apply_page(&mut self, generation: u64, value: &serde_json::Value) -> Result<(), String> {
+        let request = self.take_current(generation)?;
+        self.check_owner(value, request.kind)?;
+        let output = value.get("output").and_then(serde_json::Value::as_str).ok_or("shell output missing output")?;
+        let cursor = value.get("cursor").and_then(serde_json::Value::as_u64).ok_or("shell output missing cursor")?;
+        let size = value.get("size").and_then(serde_json::Value::as_u64).ok_or("shell output missing size")?;
+        if cursor < self.cursor {
+            return Err("shell output cursor regressed".into());
+        }
+        self.output.push_str(output);
+        if self.output.len() > Self::MAX_OUTPUT {
+            let mut start = self.output.len() - Self::MAX_OUTPUT;
+            while !self.output.is_char_boundary(start) {
+                start += 1;
+            }
+            self.output.drain(..start);
+        }
+        self.cursor = cursor;
+        self.size = size;
+        self.retries = 0;
+        Ok(())
+    }
+
+    /// Classified transport failure: retry only the bounded transient budget.
+    /// A stale failure never closes a newer dialog.
+    pub fn transient_failure(&mut self, generation: u64) -> bool {
+        if generation != self.generation || self.owner.is_none() {
+            return false;
+        }
+        self.pending = None;
+        if self.retries < Self::MAX_TRANSIENT_RETRIES {
+            self.retries += 1;
+            true
+        } else {
+            let generation = self.generation;
+            self.close_not_found(generation);
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn final_drain_needed(&self) -> bool {
+        self.owner.is_some() && self.status != "running" && self.cursor < self.size
+    }
+
+    #[must_use]
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+
+    #[must_use]
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    #[must_use]
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    #[must_use]
+    pub fn shell_id(&self) -> Option<&str> {
+        self.shell_id.as_deref()
+    }
+
+    /// Bounded modal rows for the live shell-output surface. The painter owns
+    /// wrapping/truncation; retaining only the tail mirrors the bounded output
+    /// buffer and prevents a large shell from creating an unbounded frame.
+    #[must_use]
+    pub fn overlay_rows(&self) -> Vec<String> {
+        if !self.is_open() {
+            return Vec::new();
+        }
+        let mut rows = vec!["Shell output".to_owned(), self.status.clone(), String::new()];
+        let mut lines: Vec<&str> = self.output.lines().rev().take(200).collect();
+        lines.reverse();
+        rows.extend(lines.iter().map(|line| {
+            crate::native_transcript::strip_ansi(line)
+                .chars()
+                .map(|character| if character.is_control() && character != '\t' { ' ' } else { character })
+                .collect()
+        }));
+        rows.push(String::new());
+        rows.push("esc close".to_owned());
+        rows
+    }
+
+    pub fn take_toast(&mut self) -> Option<String> {
+        self.toast.take()
+    }
+
+    fn take_current(&mut self, generation: u64) -> Result<ShellOutputRequest, String> {
+        if generation != self.generation || self.owner.is_none() {
+            return Err("stale shell output response".into());
+        }
+        self.pending.take().ok_or_else(|| "unexpected shell output response".into())
+    }
+
+    fn check_owner(&mut self, value: &serde_json::Value, kind: ShellOutputKind) -> Result<(), String> {
+        let owner = value.get("sessionID").and_then(serde_json::Value::as_str);
+        let shell = value
+            .get("shellID")
+            .or_else(|| value.get("id"))
+            .and_then(serde_json::Value::as_str);
+        if owner != self.owner.as_deref() || shell != self.shell_id.as_deref() {
+            let generation = self.generation;
+            self.close_not_found(generation);
+            return Err(format!("shell output owner rejected for {kind:?}"));
+        }
+        Ok(())
+    }
+}
+
+/// Client-side DELETE retry state. A pending cancel survives a listing that no
+/// longer contains the row; only the owner may settle it.
+#[derive(Clone, Debug, Default)]
+pub struct PendingShellCancels {
+    entries: std::collections::BTreeMap<String, (String, u8)>,
+}
+
+impl PendingShellCancels {
+    const MAX_PENDING: usize = 4096;
+
+    pub fn mark(&mut self, owner: &str, shell_id: &str) -> bool {
+        if owner.is_empty() || shell_id.is_empty() {
+            return false;
+        }
+        if self.entries.len() >= Self::MAX_PENDING && !self.entries.contains_key(shell_id) {
+            return false;
+        }
+        if self
+            .entries
+            .get(shell_id)
+            .is_some_and(|(bound_owner, _)| bound_owner != owner)
+        {
+            return false;
+        }
+        self.entries
+            .entry(shell_id.to_owned())
+            .and_modify(|(_, attempts)| *attempts = attempts.saturating_add(1))
+            .or_insert_with(|| (owner.to_owned(), 1));
+        true
+    }
+
+    pub fn settle(&mut self, owner: &str, shell_id: &str) -> bool {
+        match self.entries.get(shell_id) {
+            Some((bound_owner, _)) if bound_owner == owner => {
+                self.entries.remove(shell_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, owner: &str, shell_id: &str) -> bool {
+        self.entries
+            .get(shell_id)
+            .is_some_and(|(bound_owner, _)| bound_owner == owner)
+    }
+
+    #[must_use]
+    pub fn requests(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .map(|(shell_id, (owner, _))| (owner.clone(), shell_id.clone()))
+            .collect()
     }
 }
 
@@ -1914,5 +2357,334 @@ mod native_dock_tests {
         assert_eq!(block.body_rows, 0);
         assert_eq!(block.text_rows()[2], "┃");
         assert_eq!(block.text_rows()[3], "┃  tabs ←/→");
+    }
+}
+
+#[cfg(test)]
+mod cp26_v4_shell_output_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cp26_v4_shell_output_open_poll_404_owner() {
+        let mut dialog = ShellOutputDialog::default();
+        assert!(dialog.open("session-a", "sh-a", "running"));
+        let poll = dialog.begin(ShellOutputKind::Poll, false).unwrap();
+        assert!(dialog
+            .apply_page(
+                poll.generation,
+                &json!({"shellID":"sh-a","sessionID":"session-b","output":"secret","cursor":6,"size":6}),
+            )
+            .is_err());
+        assert!(!dialog.is_open());
+        assert!(dialog.output().is_empty());
+        assert_eq!(dialog.take_toast().as_deref(), Some(SHELL_OUTPUT_NOT_FOUND_TOAST));
+
+        assert!(dialog.open("session-a", "sh-a", "running"));
+        let head = dialog.begin(ShellOutputKind::Head, false).unwrap();
+        dialog.close_not_found(head.generation);
+        assert!(!dialog.is_open());
+        assert_eq!(dialog.take_toast().as_deref(), Some(SHELL_OUTPUT_NOT_FOUND_TOAST));
+    }
+
+    #[test]
+    fn cp26_v4_shell_output_final_drain_and_transient_retry() {
+        let mut dialog = ShellOutputDialog::default();
+        assert!(dialog.open("session-a", "sh-a", "running"));
+        let first = dialog.begin(ShellOutputKind::Open, false).unwrap();
+        dialog
+            .apply_page(
+                first.generation,
+                &json!({"shellID":"sh-a","sessionID":"session-a","output":"one","cursor":3,"size":6}),
+            )
+            .unwrap();
+        let status = dialog.begin(ShellOutputKind::Status, false).unwrap();
+        dialog
+            .apply_status(status.generation, &json!({"shellID":"sh-a","sessionID":"session-a","status":"completed","size":6}))
+            .unwrap();
+        assert!(dialog.final_drain_needed());
+        assert!(dialog.transient_failure(status.generation + 1) == false, "stale failure must be inert");
+        let retry = dialog.begin(ShellOutputKind::Page, true).unwrap();
+        assert!(dialog.transient_failure(retry.generation));
+        let drain = dialog.begin(ShellOutputKind::Poll, true).unwrap();
+        dialog
+            .apply_page(
+                drain.generation,
+                &json!({"shellID":"sh-a","sessionID":"session-a","output":"two","cursor":6,"size":6}),
+            )
+            .unwrap();
+        assert_eq!(dialog.output(), "onetwo");
+        assert!(!dialog.final_drain_needed());
+        let overlay = dialog.overlay_rows();
+        assert_eq!(overlay[0], "Shell output");
+        assert!(overlay.iter().any(|line| line == "onetwo"));
+        assert_eq!(overlay.last().map(String::as_str), Some("esc close"));
+        let stale = dialog.begin(ShellOutputKind::Poll, false).unwrap();
+        dialog.close();
+        assert!(dialog.open("session-a", "sh-a", "running"));
+        assert!(dialog.apply_page(stale.generation, &json!({"shellID":"sh-a","sessionID":"session-a","output":"stale","cursor":5,"size":5})).is_err());
+        assert!(dialog.output().is_empty(), "stale poll painted after reopen");
+    }
+
+    #[test]
+    fn cp26_v4_shell_delete_cross_session_auth() {
+        let mut pending = PendingShellCancels::default();
+        assert!(pending.mark("session-a", "sh-a"));
+        assert!(!pending.mark("session-b", "sh-a"));
+        assert!(!pending.settle("session-b", "sh-a"));
+        assert!(pending.contains("session-a", "sh-a"));
+        assert!(pending.settle("session-a", "sh-a"));
+        assert!(!pending.contains("session-a", "sh-a"));
+    }
+
+    #[test]
+    fn cp26_v4_shell_delete_timeout_tombstone_retry() {
+        let mut pending = PendingShellCancels::default();
+        assert!(pending.mark("session-a", "sh-a"));
+        assert_eq!(pending.requests(), vec![("session-a".into(), "sh-a".into())]);
+        assert!(pending.mark("session-a", "sh-a"), "timeout retry retains the same owner tombstone");
+        assert_eq!(pending.requests().len(), 1);
+        assert!(pending.settle("session-a", "sh-a"));
+        assert!(pending.requests().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cp27_v4_terminal_window_tests {
+    use super::*;
+
+    #[test]
+    fn cp27_v4_terminal_scroll_window_pointer() {
+        let mut tab = TerminalsTab::new();
+        tab.set_entries((0..8)
+            .map(|index| TerminalEntry::new(format!("pty_persistent_{}", index + 1), Some(format!("proc-{index}")), None))
+            .collect());
+        tab.activate(None);
+        for _ in 0..8 {
+            tab.down();
+        }
+        assert_eq!(tab.selected(), Some(8), "New is the ninth row");
+        let visible = tab.visible_rows(MAX_DOCK_ROWS);
+        assert_eq!(visible.len(), MAX_DOCK_ROWS);
+        assert_eq!(visible.last().unwrap().label, NEW_TERMINAL_LABEL);
+        assert_eq!(tab.hit_index(4, MAX_DOCK_ROWS), Some(8));
+        let selection = tab.click(4, MAX_DOCK_ROWS);
+        assert!(selection.close_composer);
+        assert_eq!(selection.effect, TerminalEffect::Create);
+        tab.command(TERMINAL_UP_COMMAND);
+        assert_eq!(tab.selected(), Some(7));
+        assert!(tab.visible_rows(MAX_DOCK_ROWS).iter().any(|row| row.label == "proc-7"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cp26_cp27_v4_producer_tests {
+    use super::*;
+    use opencode_rk_contracts::TerminalId;
+    use opencode_rk_server::shell_registry::{TerminalRegistry, TerminalSpec};
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    fn spec(argv: &[&str], cols: u16, rows: u16) -> TerminalSpec {
+        TerminalSpec {
+            session_id: "session-producer".into(),
+            argv: argv.iter().map(|value| (*value).to_owned()).collect(),
+            cwd: PathBuf::from("/"),
+            cols,
+            rows,
+            title: Some("producer fixture".into()),
+            env: BTreeMap::new(),
+        }
+    }
+
+    async fn output_until(
+        registry: &TerminalRegistry,
+        id: &TerminalId,
+        needle: &str,
+        timeout: Duration,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        let mut cursor = 0;
+        let mut all = String::new();
+        loop {
+            let page = registry
+                .output("session-producer", id, cursor, 64 * 1024)
+                .await
+                .unwrap();
+            cursor = page.cursor;
+            all.push_str(&page.output);
+            if all.contains(needle) {
+                return all;
+            }
+            assert!(Instant::now() < deadline, "terminal output missing {needle:?}: {all}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn process_running(pid: u32) -> bool {
+        let output = Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .expect("observe fixture process");
+        let status = String::from_utf8_lossy(&output.stdout);
+        let status = status.trim();
+        !status.is_empty() && !status.starts_with('Z')
+    }
+
+    #[tokio::test]
+    async fn cp27_v4_pty_no_stdin_injection() {
+        let registry = TerminalRegistry::default();
+        let terminal = registry
+            .create(spec(&["/bin/cat"], 80, 24))
+            .await
+            .expect("create real PTY");
+        // Quiet startup must not synthesize a setup command, newline, or any
+        // other byte into the slave. `/bin/cat` makes such injection visible.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let initial = registry
+            .output("session-producer", &terminal.id, 0, 4096)
+            .await
+            .unwrap();
+        assert!(initial.output.is_empty(), "PTY setup bytes were injected: {:?}", initial.output);
+        registry
+            .write_input("session-producer", &terminal.id, b"probe\n".to_vec())
+            .await
+            .unwrap();
+        let output = output_until(&registry, &terminal.id, "probe", Duration::from_secs(3))
+            .await;
+        assert!(!output.contains("stty") && !output.contains("exec \"$@\""));
+        assert!(registry.delete("session-producer", &terminal.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cp27_v4_pty_winsize_foreground_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = concat!(
+            "printf 'argv0=%s\\n' \"$0\"; ",
+            "printf 'argv1=%s\\n' \"$1\"; ",
+            "stty size; ",
+            "sleep 30 & printf '%s\\n' \"$!\" > \"$GRANDCHILD_PID_FILE\"; ",
+            "while IFS= read -r line; do ",
+            "[ \"$line\" = size ] && stty size; ",
+            "done"
+        );
+        let mut terminal_spec = spec(
+            &["/bin/sh", "-c", script, "exact arg with spaces", "--flag"],
+            91,
+            37,
+        );
+        terminal_spec
+            .env
+            .insert("GRANDCHILD_PID_FILE".into(), pid_file.to_string_lossy().into_owned());
+        let registry = TerminalRegistry::default();
+        let terminal = registry.create(terminal_spec).await.unwrap();
+        let initial = output_until(&registry, &terminal.id, "argv1=--flag", Duration::from_secs(4))
+            .await;
+        assert!(initial.contains("argv0=exact arg with spaces"));
+        assert!(initial.contains("37 91"), "initial PTY winsize missing: {initial:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if registry
+                .get("session-producer", &terminal.id)
+                .await
+                .unwrap()
+                .foreground_process
+                .is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "foreground process stayed unknown");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        registry
+            .resize("session-producer", &terminal.id, 101, 41)
+            .await
+            .unwrap();
+        registry
+            .write_input("session-producer", &terminal.id, b"size\n".to_vec())
+            .await
+            .unwrap();
+        let resized = output_until(&registry, &terminal.id, "41 101", Duration::from_secs(4))
+            .await;
+        assert!(resized.contains("41 101"), "resize did not reach the real slave: {resized:?}");
+
+        let grandchild = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(process_running(grandchild), "grandchild fixture was not running");
+        assert!(registry.delete("session-producer", &terminal.id).await.unwrap());
+        assert!(!process_running(grandchild), "owned grandchild survived terminal deletion");
+
+        // Removing one terminal releases both quota and the per-session epoch;
+        // a replacement terminal in the same session is valid and observable.
+        let replacement = registry
+            .create(spec(&["/bin/sleep", "30"], 80, 24))
+            .await
+            .expect("terminal quota/lifecycle was not released");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let info = registry.get("session-producer", &replacement.id).await.unwrap();
+            if info.foreground_process.as_deref().is_some_and(|label| label.contains("sleep")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "known foreground process was not observed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(registry.delete("session-producer", &replacement.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cp27_v4_lifecycle_create_delete_races() {
+        use opencode_rk_server::workspace_sessions::{LifecycleError, SessionLifecycle};
+        let mut lifecycle = SessionLifecycle::default();
+        let create = lifecycle.begin_create("session-a").unwrap();
+        let delete = lifecycle.begin_delete("session-a").unwrap();
+        assert_eq!(lifecycle.begin_delete("session-a").unwrap(), delete);
+        assert_eq!(lifecycle.commit_create(&create), Err(LifecycleError::EpochChanged));
+        assert_eq!(lifecycle.begin_create("session-a"), Err(LifecycleError::DeleteInProgress));
+        lifecycle.settle_delete(&delete).unwrap();
+        assert_eq!(lifecycle.begin_create("session-a"), Err(LifecycleError::Deleted));
+        assert_eq!(lifecycle.begin_delete("session-a").unwrap(), delete);
+
+        let create = lifecycle.begin_create("session-b").unwrap();
+        let remove = lifecycle.begin_remove("session-b").unwrap();
+        assert_eq!(lifecycle.commit_create(&create), Err(LifecycleError::EpochChanged));
+        lifecycle.settle_remove(&remove).unwrap();
+        let replacement = lifecycle.begin_create("session-b").unwrap();
+        assert_eq!(replacement.epoch(), remove.epoch());
+        lifecycle.commit_create(&replacement).unwrap();
+
+        let registry = TerminalRegistry::with_delete_wait(Duration::ZERO);
+        let terminal = registry
+            .create(spec(&["/bin/sh", "-c", "trap '' TERM; while :; do sleep 1; done"], 80, 24))
+            .await
+            .unwrap();
+        let first = registry.delete("session-producer", &terminal.id).await.unwrap();
+        if !first {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if registry.delete("session-producer", &terminal.id).await.unwrap() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "delete tombstone never settled");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert!(registry.delete("session-producer", &terminal.id).await.unwrap());
+        assert!(registry.list_for("session-producer").is_empty());
+        let replacement = registry
+            .create(spec(&["/bin/sleep", "30"], 80, 24))
+            .await
+            .expect("settled removal did not reopen the session epoch");
+        assert!(registry.delete("session-producer", &replacement.id).await.unwrap());
     }
 }

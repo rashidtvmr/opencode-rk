@@ -4,10 +4,12 @@
 //! Paths are supplied by the caller so this module never guesses a home/config
 //! directory or reads a user's files as a side effect of construction.
 
+use fs2::FileExt as _;
 use rustix::{fs as rfs, process::getuid};
 use serde_json::{Map, Value};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::MetadataExt,
@@ -34,6 +36,15 @@ const MCP_SIDEBAR_VIEW_KEY: &str = "plugin.opencode.sidebar.mcp.view";
 /// the same `kv.json` object as `theme_mode` (foreground/background + up to
 /// 16 indexed slots, alpha preserved).
 const SYSTEM_TERMINAL_PALETTE_KEY: &str = "system_terminal_palette";
+/// Upstream terminal storage namespace. Selection is client-local and keyed
+/// by session; it is never sent to the daemon as a global "current terminal".
+pub const TERMINAL_SELECTION_KEY: &str = "plugin.opencode.terminal.selection";
+const LEGACY_TERMINAL_SELECTION_KEYS: [&str; 3] = [
+    "terminal-selection",
+    "selected-terminal",
+    "plugin.opencode.terminal.selected",
+];
+const MAX_TERMINAL_SELECTION_SESSIONS: usize = 128;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 // THEME-13 production wiring. The shipped native loop resolves `state_path`
@@ -449,7 +460,317 @@ pub struct UiPreferences {
     pub diagnostics: Vec<String>,
 }
 
+/// Read the real CLI document and recursively overlay inline config. Objects
+/// merge field-by-field; arrays/scalars replace. This is the same document
+/// used by terminal/shell keybinds, not a second keymap-specific parser.
+fn merged_cli_document(cli_path: Option<&Path>, inline: Option<&str>) -> Option<Value> {
+    fn read(text: &str) -> Option<Value> {
+        if text.len() > MAX_CONFIG_BYTES {
+            return None;
+        }
+        parse_jsonc_value(text).ok()
+    }
+    let mut merged = None;
+    if let Some(path) = cli_path {
+        let mut budget = crate::native_ui_budget::ReadBudget::default();
+        if let Ok(Some(text)) = budget.read(path, MAX_CONFIG_BYTES, "CLI config") {
+            merged = read(&text);
+        }
+    }
+    if let Some(text) = inline.filter(|text| !text.is_empty()) {
+        if let Some(overlay) = read(text) {
+            match merged {
+                Some(base) => merged = Some(deep_merge(base, overlay)),
+                None => merged = Some(overlay),
+            }
+        }
+    }
+    merged
+}
+
+fn deep_merge(mut base: Value, overlay: Value) -> Value {
+    match (base.as_object_mut(), overlay) {
+        (Some(base), Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                if let Some(previous) = base.remove(&key) {
+                    base.insert(key, deep_merge(previous, value));
+                } else {
+                    base.insert(key, value);
+                }
+            }
+            Value::Object(std::mem::take(base))
+        }
+        (_, overlay) => overlay,
+    }
+}
+
+fn normalize_dock_chord(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => {
+            let key = object.get("key").and_then(Value::as_str)?;
+            let mut parts = Vec::new();
+            if object.get("ctrl").and_then(Value::as_bool).unwrap_or(false) {
+                parts.push("ctrl".to_owned());
+            }
+            if object.get("shift").and_then(Value::as_bool).unwrap_or(false) {
+                parts.push("shift".to_owned());
+            }
+            if object
+                .get("alt")
+                .or_else(|| object.get("meta"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                parts.push("alt".to_owned());
+            }
+            parts.push(key.to_owned());
+            parts.join("+")
+        }
+        _ => return None,
+    };
+    let mut modifiers = Vec::new();
+    let mut keys = Vec::new();
+    for part in text.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "ctrl" | "control" => {
+                if !modifiers.iter().any(|item| item == "ctrl") {
+                    modifiers.push("ctrl");
+                }
+            }
+            "shift" => {
+                if !modifiers.iter().any(|item| item == "shift") {
+                    modifiers.push("shift");
+                }
+            }
+            "alt" | "meta" | "option" => {
+                if !modifiers.iter().any(|item| item == "alt") {
+                    modifiers.push("alt");
+                }
+            }
+            "super" | "hyper" | "command" | "cmd" => return None,
+            key => keys.push(key.to_owned()),
+        }
+    }
+    if keys.len() != 1 || keys[0].is_empty() || keys[0].len() > 32 {
+        return None;
+    }
+    modifiers.extend(keys);
+    Some(modifiers.join("+"))
+}
+
+fn dock_binding_values(value: &Value) -> Vec<String> {
+    match value {
+        Value::Bool(false) => Vec::new(),
+        Value::String(text) if text.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Value::Array(items) => items.iter().filter_map(normalize_dock_chord).collect(),
+        value => normalize_dock_chord(value).into_iter().collect(),
+    }
+}
+
+fn dock_command_bindings(
+    overrides: Option<&Value>,
+    names: &[&str],
+    defaults: &[&str],
+) -> Vec<String> {
+    let Some(object) = overrides.and_then(Value::as_object) else {
+        return defaults.iter().map(|binding| (*binding).to_owned()).collect();
+    };
+    for name in names {
+        let normalized = name.replace('.', "_");
+        for (key, value) in object {
+            if key == name || key == &normalized {
+                return dock_binding_values(value);
+            }
+        }
+    }
+    defaults.iter().map(|binding| (*binding).to_owned()).collect()
+}
+
+fn terminal_selection_sessions(state: &Map<String, Value>) -> BTreeMap<String, String> {
+    let mut selected = BTreeMap::new();
+    if let Some(sessions) = state
+        .get(TERMINAL_SELECTION_KEY)
+        .and_then(|value| value.get("sessions"))
+        .and_then(Value::as_object)
+    {
+        for (session, terminal) in sessions {
+            if session.len() <= 128 && !session.chars().any(char::is_control) {
+                if let Some(terminal) = terminal.as_str().and_then(|value| {
+                    opencode_rk_contracts::TerminalId::parse(value).ok().map(|id| id.to_string())
+                }) {
+                    selected.insert(session.clone(), terminal);
+                }
+            }
+        }
+    }
+    for key in LEGACY_TERMINAL_SELECTION_KEYS {
+        let Some(value) = state.get(key) else {
+            continue;
+        };
+        if let Some(sessions) = value.as_object() {
+            for (session, terminal) in sessions {
+                if session.len() <= 128 && !session.chars().any(char::is_control) {
+                    if let Some(terminal) = terminal.as_str().and_then(|value| {
+                        opencode_rk_contracts::TerminalId::parse(value).ok().map(|id| id.to_string())
+                    }) {
+                        selected.entry(session.clone()).or_insert(terminal);
+                    }
+                }
+            }
+        } else if let Some(terminal) = value.as_str().and_then(|value| {
+            opencode_rk_contracts::TerminalId::parse(value).ok().map(|id| id.to_string())
+        }) {
+            // Legacy single-process shape: bind it to the caller's session at
+            // migration time rather than inventing a global selection.
+            selected.entry("*legacy*".into()).or_insert(terminal);
+        }
+    }
+    selected
+}
+
 impl UiPreferences {
+    /// Root `keybinds` from the recursively merged disk+inline CLI document.
+    #[must_use]
+    pub fn keybinds(cli_path: Option<&Path>, inline: Option<&str>) -> Option<Value> {
+        merged_cli_document(cli_path, inline)?.get("keybinds").cloned()
+    }
+
+    /// Live terminal command table, including the upstream `k`/`j` aliases.
+    #[must_use]
+    pub fn terminal_shortcuts(overrides: Option<&Value>) -> crate::native_dock::TerminalShortcuts {
+        crate::native_dock::TerminalShortcuts {
+            up: dock_command_bindings(
+                overrides,
+                &["composer.terminal.up", "composer_terminal_up"],
+                &["up", "k"],
+            ),
+            down: dock_command_bindings(
+                overrides,
+                &["composer.terminal.down", "composer_terminal_down"],
+                &["down", "j"],
+            ),
+            select: dock_command_bindings(
+                overrides,
+                &["composer.terminal.select", "composer_terminal_select"],
+                &["return"],
+            ),
+        }
+    }
+
+    /// Live shell up/down command sets from the same merged config document.
+    #[must_use]
+    pub fn shell_navigation_bindings(overrides: Option<&Value>) -> (Vec<String>, Vec<String>) {
+        (
+            dock_command_bindings(
+                overrides,
+                &["composer.shell.up", "composer_shell_up"],
+                &["up", "k"],
+            ),
+            dock_command_bindings(
+                overrides,
+                &["composer.shell.down", "composer_shell_down"],
+                &["down", "j"],
+            ),
+        )
+    }
+
+    /// Live shell output/kill table from the same merged config document.
+    #[must_use]
+    pub fn shell_shortcuts(overrides: Option<&Value>) -> crate::native_shell::ShellShortcuts {
+        let select = dock_command_bindings(
+            overrides,
+            &["composer.shell.select", "composer_shell_select"],
+            &["return"],
+        );
+        let kill = dock_command_bindings(
+            overrides,
+            &["composer.shell.kill", "composer_shell_kill"],
+            &["ctrl+d"],
+        );
+        crate::native_shell::ShellShortcuts {
+            select: select.first().cloned(),
+            kill: kill.first().cloned(),
+        }
+    }
+
+    /// Read one client-local terminal selection, migrating the old bare
+    /// namespace in memory. No daemon request is made.
+    pub fn load_terminal_selection(
+        state_path: &Path,
+        session_id: &str,
+    ) -> Result<Option<String>, String> {
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || session_id.chars().any(char::is_control)
+        {
+            return Err("invalid terminal selection session".into());
+        }
+        let state = read_state(state_path)?;
+        let mut sessions = terminal_selection_sessions(&state);
+        Ok(sessions
+            .remove(session_id)
+            .or_else(|| sessions.remove("*legacy*"))
+            .and_then(|terminal| {
+                opencode_rk_contracts::TerminalId::parse(&terminal)
+                    .ok()
+                    .map(|terminal| terminal.to_string())
+            }))
+    }
+
+    /// CAS-update one session's client-local selection under an owner-only
+    /// interprocess lock. Concurrent updates to different sessions merge;
+    /// unrelated KV keys and the upstream namespace survive every write.
+    pub fn persist_terminal_selection(
+        state_path: &Path,
+        session_id: &str,
+        terminal_id: Option<&str>,
+    ) -> Result<(), String> {
+        if session_id.is_empty()
+            || session_id.len() > 128
+            || session_id.chars().any(char::is_control)
+        {
+            return Err("invalid terminal selection session".into());
+        }
+        let terminal_id = terminal_id
+            .map(opencode_rk_contracts::TerminalId::parse)
+            .transpose()
+            .map_err(|_| "invalid terminal selection id".to_owned())?
+            .map(|terminal| terminal.to_string());
+        mutate_state(state_path, |state| {
+            let mut sessions = terminal_selection_sessions(state);
+            if let Some(legacy) = sessions.remove("*legacy*") {
+                sessions.entry(session_id.to_owned()).or_insert(legacy);
+            }
+            if let Some(terminal) = terminal_id {
+                if sessions.len() >= MAX_TERMINAL_SELECTION_SESSIONS
+                    && !sessions.contains_key(session_id)
+                {
+                    return Err("terminal selection session bound reached".into());
+                }
+                sessions.insert(session_id.to_owned(), terminal);
+            } else {
+                sessions.remove(session_id);
+                sessions.remove("*legacy*");
+            }
+            let value = Value::Object(
+                sessions
+                    .into_iter()
+                    .map(|(session, terminal)| (session, Value::String(terminal)))
+                    .collect(),
+            );
+            state.insert(
+                TERMINAL_SELECTION_KEY.into(),
+                serde_json::json!({"sessions": value}),
+            );
+            for key in LEGACY_TERMINAL_SELECTION_KEYS {
+                state.remove(key);
+            }
+            Ok(())
+        })
+    }
+
     pub fn markdown_mode(cli_path: Option<&Path>, inline: Option<&str>) -> (Option<String>, Vec<String>) {
         fn apply(text: &str, selected: &mut Option<String>, diagnostics: &mut Vec<String>, label: &str) {
             if text.len() > MAX_CONFIG_BYTES { diagnostics.push(format!("{label} configuration exceeds size limit")); return; }
@@ -1214,6 +1535,7 @@ impl UiPreferences {
         mutate_state(state_path, |state| {
             state.insert("theme".into(), Value::String(theme.into()));
             state.insert("theme_mode".into(), Value::String(mode.into()));
+            Ok(())
         })
     }
 
@@ -1315,6 +1637,7 @@ impl UiPreferences {
         mutate_state(state_path, |state| {
             let layout = state.entry("layout").or_insert_with(|| Value::Object(Map::new()));
             if let Some(layout) = layout.as_object_mut() { layout.insert("verticalTabsWidth".into(), Value::from(width)); }
+            Ok(())
         })
     }
 
@@ -1481,13 +1804,17 @@ fn update_state(path: &Path, key: &str, value: Option<Value>) -> Result<(), Stri
         } else {
             state.remove(key);
         }
+        Ok(())
     })
 }
 
-fn mutate_state(path: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
+fn mutate_state(
+    path: &Path,
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
+) -> Result<(), String> {
     let location = StateLocation::open(path, true)?.ok_or("TUI state parent unavailable")?;
     let mut state = location.read()?;
-    change(&mut state);
+    change(&mut state)?;
     location.write(state)
 }
 
@@ -1498,6 +1825,7 @@ struct StateLocation {
     directory: File,
     name: std::ffi::OsString,
     original: Option<(u64, u64)>,
+    _lock: Option<File>,
 }
 
 impl StateLocation {
@@ -1568,13 +1896,48 @@ impl StateLocation {
         if metadata.uid() != getuid().as_raw() || metadata.mode() & 0o022 != 0 {
             return Err("TUI state parent ownership or permissions refused".into());
         }
+        let lock = if create {
+            Some(Self::lock(&directory, &name)?)
+        } else {
+            None
+        };
         let original = Self::identity(&directory, &name)?;
         Ok(Some(Self {
             path,
             directory,
             name,
             original,
+            _lock: lock,
         }))
+    }
+
+    fn lock(directory: &File, name: &std::ffi::OsStr) -> Result<File, String> {
+        let lock_name = std::ffi::OsString::from(format!(".{}.lock", name.to_string_lossy()));
+        let file = File::from(
+            rfs::openat(
+                directory,
+                &lock_name,
+                rfs::OFlags::RDWR
+                    | rfs::OFlags::CREATE
+                    | rfs::OFlags::NOFOLLOW
+                    | rfs::OFlags::CLOEXEC,
+                rfs::Mode::from_raw_mode(0o600),
+            )
+            .map_err(|_| "unable to open anchored TUI state lock".to_owned())?,
+        );
+        let metadata = file
+            .metadata()
+            .map_err(|_| "unable to inspect anchored TUI state lock".to_owned())?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != getuid().as_raw()
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err("unsafe TUI state lock".into());
+        }
+        file.lock_exclusive()
+            .map_err(|_| "unable to acquire TUI state lock".to_owned())?;
+        Ok(file)
     }
 
     fn identity(directory: &File, name: &std::ffi::OsStr) -> Result<Option<(u64, u64)>, String> {
@@ -1635,6 +1998,43 @@ impl StateLocation {
         Ok(())
     }
 
+    fn create_temp(&self) -> Result<(String, File), String> {
+        for _ in 0..16 {
+            let temporary = format!(
+                ".kv.json.{}.{}.tmp",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            );
+            match rfs::openat(
+                &self.directory,
+                temporary.as_str(),
+                rfs::OFlags::WRONLY
+                    | rfs::OFlags::CREATE
+                    | rfs::OFlags::EXCL
+                    | rfs::OFlags::NOFOLLOW
+                    | rfs::OFlags::CLOEXEC,
+                rfs::Mode::from_raw_mode(0o600),
+            ) {
+                Ok(file) => return Ok((temporary, File::from(file))),
+                Err(rustix::io::Errno::EXIST) => {
+                    let stat = rfs::statat(&self.directory, temporary.as_str(), rfs::AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(|_| "unable to inspect collided TUI state temp".to_owned())?;
+                    if rfs::FileType::from_raw_mode(stat.st_mode) != rfs::FileType::RegularFile
+                        || stat.st_nlink != 1
+                        || stat.st_uid != getuid().as_raw()
+                        || stat.st_mode & 0o077 != 0
+                    {
+                        return Err("unsafe TUI state temp collision".into());
+                    }
+                    rfs::unlinkat(&self.directory, temporary.as_str(), rfs::AtFlags::empty())
+                        .map_err(|_| "unable to remove stale TUI state temp".to_owned())?;
+                }
+                Err(_) => return Err("unable to create private anchored TUI state".into()),
+            }
+        }
+        Err("TUI state temp namespace exhausted".into())
+    }
+
     fn write(&self, state: Map<String, Value>) -> Result<(), String> {
         self.write_with_limit(state, MAX_STATE_BYTES)
     }
@@ -1645,23 +2045,8 @@ impl StateLocation {
             return Err("TUI state exceeds size limit".into());
         }
         self.validate()?;
-        let temporary = format!(
-            ".kv.json.{}.{}.tmp",
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        );
-        let file = rfs::openat(
-            &self.directory,
-            temporary.as_str(),
-            rfs::OFlags::WRONLY
-                | rfs::OFlags::CREATE
-                | rfs::OFlags::EXCL
-                | rfs::OFlags::NOFOLLOW
-                | rfs::OFlags::CLOEXEC,
-            rfs::Mode::from_raw_mode(0o600),
-        )
-        .map_err(|_| "unable to create private anchored TUI state")?;
-        let mut file = File::from(file);
+        let (temporary, file) = self.create_temp()?;
+        let mut file = file;
         let result = (|| {
             file.write_all(&bytes)
                 .map_err(|_| "unable to write TUI state")?;
@@ -3192,5 +3577,147 @@ mod theme13_palette_cache_tests {
         assert_eq!(second.mode, ThemeMode::Light);
         assert_eq!(second.palette.get(Slot::Primary), [6, 6, 6, 0x80]);
         clear_active_state_path();
+    }
+}
+
+#[cfg(test)]
+mod cp26_cp27_v4_preference_tests {
+    use super::*;
+
+    #[test]
+    fn cp27_v4_terminal_kj_and_config_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cli.json");
+        fs::write(
+            &path,
+            r#"{"keybinds":{"composer.terminal.up":"x","composer.terminal.down":"down","composer.shell.kill":"ctrl+x"},"theme":{"name":"disk","mode":"dark"}}"#,
+        )
+        .unwrap();
+        let inline = r#"{"keybinds":{"composer.terminal.down":{"key":"j","ctrl":true}},"theme":{"mode":"light"}}"#;
+        let merged = UiPreferences::keybinds(Some(&path), Some(inline)).unwrap();
+        let terminal = UiPreferences::terminal_shortcuts(Some(&merged));
+        assert_eq!(terminal.up, vec!["x"]);
+        assert_eq!(terminal.down, vec!["ctrl+j"]);
+        assert_eq!(terminal.select, vec!["return"]);
+        let shell = UiPreferences::shell_shortcuts(Some(&merged));
+        assert_eq!(shell.kill.as_deref(), Some("ctrl+x"));
+        let document = merged_cli_document(Some(&path), Some(inline)).unwrap();
+        assert_eq!(document["theme"]["name"], "disk");
+        assert_eq!(document["theme"]["mode"], "light");
+        assert_eq!(document["keybinds"]["composer.terminal.up"], "x");
+        let disabled = UiPreferences::terminal_shortcuts(Some(&serde_json::json!({
+            "composer.terminal.up": false,
+            "composer.terminal.down": "none"
+        })));
+        assert!(disabled.up.is_empty() && disabled.down.is_empty());
+    }
+
+    #[test]
+    fn cp26_v4_selection_namespace_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kv.json");
+        fs::write(
+            &path,
+            br#"{"terminal-selection":{"session-a":"pty_persistent_7"},"theme":"keep"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            UiPreferences::load_terminal_selection(&path, "session-a").unwrap().as_deref(),
+            Some("pty_persistent_7")
+        );
+        UiPreferences::persist_terminal_selection(&path, "session-b", Some("pty_persistent_8")).unwrap();
+        let state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(state["theme"], "keep");
+        assert!(state.get("terminal-selection").is_none());
+        assert_eq!(state[TERMINAL_SELECTION_KEY]["sessions"]["session-a"], "pty_persistent_7");
+        assert_eq!(state[TERMINAL_SELECTION_KEY]["sessions"]["session-b"], "pty_persistent_8");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn cp26_v4_selection_stale_temp_and_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kv.json");
+        let stale = dir.path().join(format!(".kv.json.{}.0.tmp", std::process::id()));
+        fs::write(&stale, b"stale").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+            NEXT_TEMP.store(0, Ordering::Relaxed);
+        }
+        UiPreferences::persist_terminal_selection(&path, "session-a", Some("pty_persistent_1")).unwrap();
+        assert!(!stale.exists(), "safe stale temp collision must be reclaimed");
+        let before = fs::read(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let failed = UiPreferences::persist_terminal_selection(&path, "session-a", Some("pty_persistent_2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(failed.is_err(), "write refusal must be reported, not silently accepted");
+        assert_eq!(fs::read(&path).unwrap(), before, "failed write preserves last good selection");
+    }
+
+    #[test]
+    fn cp26_v4_selection_two_process_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kv.json");
+        let mut children = Vec::new();
+        for (session, terminal) in [("session-a", "pty_persistent_11"), ("session-b", "pty_persistent_12")] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cp26_cp27_v4_preference_tests::cp26_v4_selection_merge_worker",
+                    "--nocapture",
+                ])
+                .env("OC2_SELECTION_TEST_PATH", &path)
+                .env("OC2_SELECTION_TEST_SESSION", session)
+                .env("OC2_SELECTION_TEST_TERMINAL", terminal)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            children.push(child);
+        }
+        for mut child in children {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "selection worker failed: {status:?}");
+        }
+        assert_eq!(
+            UiPreferences::load_terminal_selection(&path, "session-a").unwrap().as_deref(),
+            Some("pty_persistent_11")
+        );
+        assert_eq!(
+            UiPreferences::load_terminal_selection(&path, "session-b").unwrap().as_deref(),
+            Some("pty_persistent_12")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn cp26_v4_selection_merge_worker() {
+        let Some(path) = std::env::var_os("OC2_SELECTION_TEST_PATH") else {
+            return;
+        };
+        UiPreferences::persist_terminal_selection(
+            Path::new(&path),
+            &std::env::var("OC2_SELECTION_TEST_SESSION").unwrap(),
+            Some(&std::env::var("OC2_SELECTION_TEST_TERMINAL").unwrap()),
+        )
+        .unwrap();
     }
 }

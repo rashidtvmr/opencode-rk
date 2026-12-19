@@ -629,6 +629,206 @@ impl Home {
     }
 }
 
+/// Maximum number of session lifecycle tombstones retained by one daemon.
+/// A full table fails closed rather than forgetting a deletion and allowing a
+/// stale producer to resurrect the same session identity.
+pub const MAX_LIFECYCLE_SESSIONS: usize = 4096;
+
+/// One serialized per-session create/delete lifecycle.
+///
+/// A create receives the current epoch. Starting deletion advances the epoch
+/// and closes the gate, so an already-spawning producer cannot commit after
+/// the tombstone. Delete retries return the same epoch and remain idempotent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionLifecycle {
+    sessions: std::collections::BTreeMap<String, LifecycleEntry>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LifecycleEntry {
+    epoch: u64,
+    deleting: bool,
+    deleted: bool,
+}
+
+/// Capability proving a create observed a particular open lifecycle epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatePermit {
+    session: String,
+    epoch: u64,
+}
+
+impl CreatePermit {
+    #[must_use]
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+/// Idempotent deletion receipt for one session epoch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeletePermit {
+    session: String,
+    epoch: u64,
+}
+
+impl DeletePermit {
+    #[must_use]
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleError {
+    Deleted,
+    DeleteInProgress,
+    EpochChanged,
+    Capacity,
+}
+
+impl SessionLifecycle {
+    /// Admit a producer only while the session is not deleting/deleted.
+    pub fn begin_create(&mut self, session: &str) -> Result<CreatePermit, LifecycleError> {
+        if self.sessions.len() >= MAX_LIFECYCLE_SESSIONS
+            && !self.sessions.contains_key(session)
+        {
+            return Err(LifecycleError::Capacity);
+        }
+        let entry = self.sessions.entry(session.to_owned()).or_insert(LifecycleEntry {
+            epoch: 0,
+            deleting: false,
+            deleted: false,
+        });
+        if entry.deleted {
+            return Err(LifecycleError::Deleted);
+        }
+        if entry.deleting {
+            return Err(LifecycleError::DeleteInProgress);
+        }
+        Ok(CreatePermit {
+            session: session.to_owned(),
+            epoch: entry.epoch,
+        })
+    }
+
+    /// Commit a spawned producer. A deletion that started while spawn was in
+    /// progress wins and the caller must kill/drop the uncommitted process.
+    pub fn commit_create(&self, permit: &CreatePermit) -> Result<(), LifecycleError> {
+        let entry = self
+            .sessions
+            .get(&permit.session)
+            .ok_or(LifecycleError::EpochChanged)?;
+        if entry.deleted {
+            return Err(LifecycleError::Deleted);
+        }
+        if entry.deleting || entry.epoch != permit.epoch {
+            return Err(LifecycleError::EpochChanged);
+        }
+        Ok(())
+    }
+
+    /// Close the create gate for a bounded producer removal and return the
+    /// stable removal epoch. Unlike session deletion, the gate reopens after
+    /// every removed producer in the epoch has settled.
+    pub fn begin_remove(&mut self, session: &str) -> Result<DeletePermit, LifecycleError> {
+        if self.sessions.len() >= MAX_LIFECYCLE_SESSIONS
+            && !self.sessions.contains_key(session)
+        {
+            return Err(LifecycleError::Capacity);
+        }
+        let entry = self.sessions.entry(session.to_owned()).or_insert(LifecycleEntry {
+            epoch: 0,
+            deleting: false,
+            deleted: false,
+        });
+        if entry.deleted {
+            return Err(LifecycleError::Deleted);
+        }
+        if !entry.deleting {
+            entry.epoch = entry.epoch.saturating_add(1).max(1);
+            entry.deleting = true;
+        }
+        Ok(DeletePermit {
+            session: session.to_owned(),
+            epoch: entry.epoch,
+        })
+    }
+
+    /// Reopen a bounded producer-removal epoch after its last settlement.
+    pub fn settle_remove(&mut self, permit: &DeletePermit) -> Result<(), LifecycleError> {
+        let entry = self
+            .sessions
+            .get_mut(&permit.session)
+            .ok_or(LifecycleError::EpochChanged)?;
+        if entry.epoch != permit.epoch || entry.deleted {
+            return Err(LifecycleError::EpochChanged);
+        }
+        entry.deleting = false;
+        Ok(())
+    }
+
+    /// Close the create gate permanently and return the stable deletion epoch.
+    pub fn begin_delete(&mut self, session: &str) -> Result<DeletePermit, LifecycleError> {
+        if self.sessions.len() >= MAX_LIFECYCLE_SESSIONS
+            && !self.sessions.contains_key(session)
+        {
+            return Err(LifecycleError::Capacity);
+        }
+        let entry = self.sessions.entry(session.to_owned()).or_insert(LifecycleEntry {
+            epoch: 0,
+            deleting: false,
+            deleted: false,
+        });
+        if entry.deleted {
+            return Ok(DeletePermit {
+                session: session.to_owned(),
+                epoch: entry.epoch,
+            });
+        }
+        if !entry.deleting {
+            entry.epoch = entry.epoch.saturating_add(1).max(1);
+            entry.deleting = true;
+        }
+        Ok(DeletePermit {
+            session: session.to_owned(),
+            epoch: entry.epoch,
+        })
+    }
+
+    /// Settle deletion and retain its tombstone. A stale epoch cannot settle a
+    /// newer lifecycle operation.
+    pub fn settle_delete(&mut self, permit: &DeletePermit) -> Result<(), LifecycleError> {
+        let entry = self
+            .sessions
+            .get_mut(&permit.session)
+            .ok_or(LifecycleError::EpochChanged)?;
+        if entry.epoch != permit.epoch {
+            return Err(LifecycleError::EpochChanged);
+        }
+        entry.deleting = false;
+        entry.deleted = true;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_deleted(&self, session: &str) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|entry| entry.deleted || entry.deleting)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1074,43 @@ mod tests {
         let quiet = home.release_inactive(&[workspace_a]);
         assert!(quiet.is_empty());
         assert_eq!(quiet.released_workspaces, 0);
+    }
+
+    #[test]
+    fn session_lifecycle_delete_fences_in_flight_create_and_retry_is_idempotent() {
+        let mut lifecycle = SessionLifecycle::default();
+        let create = lifecycle.begin_create("session-a").unwrap();
+        let delete = lifecycle.begin_delete("session-a").unwrap();
+        assert_eq!(lifecycle.begin_delete("session-a").unwrap(), delete);
+        assert_eq!(
+            lifecycle.begin_create("session-a"),
+            Err(LifecycleError::DeleteInProgress)
+        );
+        assert_eq!(
+            lifecycle.commit_create(&create),
+            Err(LifecycleError::EpochChanged)
+        );
+        lifecycle.settle_delete(&delete).unwrap();
+        assert_eq!(
+            lifecycle.begin_create("session-a"),
+            Err(LifecycleError::Deleted)
+        );
+        assert_eq!(lifecycle.begin_delete("session-a").unwrap(), delete);
+        assert!(lifecycle.is_deleted("session-a"));
+        assert!(!lifecycle.is_deleted("session-b"));
+    }
+
+    #[test]
+    fn bounded_removal_fences_spawn_then_reopens_the_same_session_epoch() {
+        let mut lifecycle = SessionLifecycle::default();
+        let create = lifecycle.begin_create("session-a").unwrap();
+        let remove = lifecycle.begin_remove("session-a").unwrap();
+        assert_eq!(lifecycle.begin_remove("session-a").unwrap(), remove);
+        assert_eq!(lifecycle.commit_create(&create), Err(LifecycleError::EpochChanged));
+        lifecycle.settle_remove(&remove).unwrap();
+        let replacement = lifecycle.begin_create("session-a").unwrap();
+        assert_eq!(replacement.epoch(), remove.epoch());
+        lifecycle.commit_create(&replacement).unwrap();
+        assert!(!lifecycle.is_deleted("session-a"));
     }
 }

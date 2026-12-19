@@ -112,7 +112,7 @@ use opencode_rk_catalog::{Catalog, CatalogQuery};
 use opencode_rk_contracts::{
     ArtifactId, ArtifactKind, AttachmentId, Delivery, FileDiffInfo, FileDiffStatus,
     MAX_DRAFT_ATTACHMENT_BYTES, MessageFile, MessageId, MessageRecord, MessageSkill,
-    MessageRole, PayloadRef, SessionId, SessionRevert, Timestamp, WIRE_SCHEMA_VERSION,
+    MessageRole, PayloadRef, SessionId, SessionRevert, TerminalId, Timestamp, WIRE_SCHEMA_VERSION,
 };
 use opencode_rk_providers::custom_provider::{self, CustomProviderConfig};
 use opencode_rk_providers::responses::{
@@ -196,6 +196,7 @@ pub fn router_with_events_and_integration(
     // there is no static global. Fresh router ⇒ empty registry ⇒ `{}`.
     let mcp_registry = mcp_http::McpStatusRegistry::new();
     let shells = shell_registry::ShellRegistry::default();
+    let terminals = shell_registry::TerminalRegistry::from_env();
     let children = task_children::Children::with_mcp(mcp_registry.clone());
     let forms = children.forms();
     let app = Router::new()
@@ -244,8 +245,25 @@ pub fn router_with_events_and_integration(
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/api/shell", get(list_shells))
-        .route("/api/shell/{id}", get(get_shell))
+        .route("/api/shell/{id}", get(get_shell).delete(delete_shell))
         .route("/api/shell/{id}/output", get(get_shell_output))
+        .route("/api/session/{id}/terminal", get(list_terminals).post(create_terminal))
+        .route(
+            "/api/session/{id}/terminal/{terminal}",
+            get(get_terminal).delete(delete_terminal),
+        )
+        .route(
+            "/api/session/{id}/terminal/{terminal}/output",
+            get(get_terminal_output),
+        )
+        .route(
+            "/api/session/{id}/terminal/{terminal}/input",
+            post(write_terminal_input),
+        )
+        .route(
+            "/api/session/{id}/terminal/{terminal}/resize",
+            post(resize_terminal),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/live", get(list_live_sessions))
         .route(
@@ -340,6 +358,7 @@ pub fn router_with_events_and_integration(
         )
         .fallback(web_assets::serve)
         .layer(axum::extract::Extension(shells))
+        .layer(axum::extract::Extension(terminals))
         .layer(axum::extract::Extension(integration))
         .layer(axum::extract::Extension(events))
         .layer(axum::extract::Extension(mcp_registry))
@@ -937,20 +956,74 @@ impl Drop for NativeShellReceiver {
     }
 }
 
+struct ShellSettlement {
+    registry: shell_registry::ShellRegistry,
+    id: String,
+}
+impl Drop for ShellSettlement {
+    fn drop(&mut self) {
+        self.registry.settle_delete(&self.id);
+    }
+}
+
 #[derive(Debug, Deserialize)]
-struct ShellOutputQuery { cursor: Option<u64>, limit: Option<usize> }
+struct ShellOutputQuery {
+    cursor: Option<u64>,
+    limit: Option<usize>,
+    #[serde(rename = "sessionID", alias = "session_id")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellListQuery {
+    #[serde(rename = "sessionID", alias = "session_id")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellDeleteQuery {
+    #[serde(rename = "sessionID", alias = "session_id")]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShellGetQuery {
+    #[serde(rename = "sessionID", alias = "session_id")]
+    session_id: Option<String>,
+}
 
 async fn list_shells(
     Extension(shells): Extension<shell_registry::ShellRegistry>,
+    Query(query): Query<ShellListQuery>,
 ) -> Json<Value> {
-    Json(json!({"shells": shells.list()}))
+    let rows = query
+        .session_id
+        .as_deref()
+        .map_or_else(|| shells.list(), |session| shells.list_for(session));
+    Json(json!({"shells": rows}))
 }
 
 async fn get_shell(
     Extension(shells): Extension<shell_registry::ShellRegistry>,
     Path(id): Path<String>,
+    Query(query): Query<ShellGetQuery>,
 ) -> Result<Json<Value>, ApiFailure> {
-    shells.get(&id).map(|shell| Json(json!(shell))).map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))
+    let shell = shells
+        .get(&id)
+        .map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))?;
+    if query
+        .session_id
+        .as_deref()
+        .is_some_and(|session| session != shell.session_id)
+    {
+        return Err(ApiFailure::not_found(format!("Shell command not found: {id}")));
+    }
+    let mut value = json!(shell);
+    // Status/head/open consumers use the same explicit identity as output
+    // pages; retain the legacy `id` field as an additive alias.
+    let id = value["id"].clone();
+    value["shellID"] = json!(id);
+    Ok(Json(value))
 }
 
 async fn get_shell_output(
@@ -962,7 +1035,253 @@ async fn get_shell_output(
     if limit == 0 || limit > 1024 * 1024 {
         return Err(ApiFailure::bad_request("shell output limit must be between 1 and 1048576"));
     }
-    shells.output(&id, query.cursor.unwrap_or(0), limit).map(|chunk| Json(json!(chunk))).map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))
+    // Legacy read-only callers may omit the owner query; the response still
+    // carries explicit owner identity. Owner-aware callers that present a
+    // session capability are checked before any bytes are returned.
+    if let Some(session) = query.session_id.as_deref() {
+        shells
+            .output(&id, session, query.cursor.unwrap_or(0), limit)
+            .map(|chunk| Json(json!(chunk)))
+            .map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))
+    } else {
+        let shell = shells
+            .get(&id)
+            .map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))?;
+        shells
+            .output(&id, &shell.session_id, query.cursor.unwrap_or(0), limit)
+            .map(|chunk| Json(json!(chunk)))
+            .map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))
+    }
+}
+
+fn shell_delete_caller(
+    headers: &HeaderMap,
+    query: &ShellDeleteQuery,
+    body: &[u8],
+) -> Result<String, ApiFailure> {
+    let mut candidates = Vec::new();
+    if let Some(value) = query.session_id.as_deref() {
+        candidates.push(value.to_owned());
+    }
+    for name in ["x-opencode-session-id", "x-session-id"] {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            candidates.push(value.to_owned());
+        }
+    }
+    if !body.is_empty() {
+        let value: Value = serde_json::from_slice(body)
+            .map_err(|_| ApiFailure::bad_request("invalid shell delete body"))?;
+        for key in ["sessionID", "sessionId", "session_id", "callerSessionID"] {
+            if let Some(value) = value.get(key).and_then(Value::as_str) {
+                candidates.push(value.to_owned());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(ApiFailure::forbidden("shell deletion requires a caller session capability"));
+    }
+    let first = &candidates[0];
+    if first.is_empty() || first.len() > 128 || candidates.iter().any(|candidate| candidate != first) {
+        return Err(ApiFailure::forbidden("shell deletion caller capability is invalid"));
+    }
+    Ok(first.clone())
+}
+
+async fn delete_shell(
+    Extension(shells): Extension<shell_registry::ShellRegistry>,
+    Path(id): Path<String>,
+    Query(query): Query<ShellDeleteQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiFailure> {
+    let caller = shell_delete_caller(&headers, &query, &body)?;
+    let removal = shells
+        .remove(&id, &caller)
+        .map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))?;
+    if let Some(cancel) = removal.cancel {
+        cancel();
+    }
+    if removal.settled {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let settled = shells
+        .wait_settled(&id, &caller, Duration::from_secs(2))
+        .await
+        .map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))?;
+    Ok(if settled {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::ACCEPTED
+    }
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalCreateBody {
+    command: Option<Vec<String>>,
+    argv: Option<Vec<String>>,
+    cwd: Option<String>,
+    workdir: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    title: Option<String>,
+    env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalInputBody {
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalResizeBody {
+    cols: u16,
+    rows: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct TerminalOutputQuery {
+    cursor: Option<u64>,
+    limit: Option<usize>,
+}
+
+fn terminal_failure(error: shell_registry::TerminalError) -> ApiFailure {
+    match error {
+        shell_registry::TerminalError::InvalidInput => ApiFailure::bad_request("invalid terminal input"),
+        shell_registry::TerminalError::NotFound => ApiFailure::not_found("Terminal not found"),
+        shell_registry::TerminalError::Closed => ApiFailure::conflict("Terminal is closed"),
+        shell_registry::TerminalError::Capacity => ApiFailure::too_many_requests("terminal capacity reached"),
+        shell_registry::TerminalError::Lifecycle(reason) => ApiFailure::conflict(reason),
+        shell_registry::TerminalError::Spawn(_) | shell_registry::TerminalError::Io(_) => {
+            ApiFailure::internal("terminal producer unavailable")
+        }
+    }
+}
+
+fn parse_terminal_id(value: &str) -> Result<TerminalId, ApiFailure> {
+    TerminalId::parse(value).map_err(|_| ApiFailure::bad_request("invalid terminal id"))
+}
+
+async fn create_terminal(
+    State(state): State<AppState>,
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path(id): Path<String>,
+    Json(body): Json<TerminalCreateBody>,
+) -> Result<Json<Value>, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    state.sessions.get(session).await.map_err(session_api_error)?;
+    if body.command.is_some() && body.argv.is_some() && body.command != body.argv {
+        return Err(ApiFailure::bad_request("terminal command and argv disagree"));
+    }
+    let argv = body.command.or(body.argv).unwrap_or_else(|| {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|shell| shell.starts_with('/') && !shell.contains(['\0', '\n', '\r']))
+            .unwrap_or_else(|| "/bin/sh".into());
+        vec![shell]
+    });
+    let requested = body.cwd.or(body.workdir);
+    let cwd = session_workdir(&state.sessions, session, requested.as_deref()).await?;
+    let spec = shell_registry::TerminalSpec {
+        session_id: session.to_string(),
+        argv,
+        cwd,
+        cols: body.cols.unwrap_or(80),
+        rows: body.rows.unwrap_or(24),
+        title: body.title,
+        env: body.env.unwrap_or_default(),
+    };
+    let terminal = terminals.create(spec).await.map_err(terminal_failure)?;
+    Ok(Json(json!(terminal)))
+}
+
+async fn list_terminals(
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    Ok(Json(json!({"terminals": terminals.list_for(&session.to_string())})))
+}
+
+async fn get_terminal(
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path((id, terminal)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    let terminal = parse_terminal_id(&terminal)?;
+    terminals
+        .get(&session.to_string(), &terminal)
+        .map(|terminal| Json(json!(terminal)))
+        .map_err(terminal_failure)
+}
+
+async fn get_terminal_output(
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path((id, terminal)): Path<(String, String)>,
+    Query(query): Query<TerminalOutputQuery>,
+) -> Result<Json<Value>, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    let terminal = parse_terminal_id(&terminal)?;
+    let limit = query.limit.unwrap_or(64 * 1024);
+    if limit == 0 || limit > 1024 * 1024 {
+        return Err(ApiFailure::bad_request("terminal output limit must be between 1 and 1048576"));
+    }
+    terminals
+        .output(&session.to_string(), &terminal, query.cursor.unwrap_or(0), limit)
+        .map(|output| Json(json!(output)))
+        .map_err(terminal_failure)
+}
+
+async fn write_terminal_input(
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path((id, terminal)): Path<(String, String)>,
+    Json(body): Json<TerminalInputBody>,
+) -> Result<StatusCode, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    let terminal = parse_terminal_id(&terminal)?;
+    if body.data.len() > 4 * 1024 {
+        return Err(ApiFailure::bad_request("terminal input exceeds 4096 bytes"));
+    }
+    terminals
+        .write_input(&session.to_string(), &terminal, body.data.into_bytes())
+        .await
+        .map_err(terminal_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn resize_terminal(
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path((id, terminal)): Path<(String, String)>,
+    Json(body): Json<TerminalResizeBody>,
+) -> Result<StatusCode, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    let terminal = parse_terminal_id(&terminal)?;
+    terminals
+        .resize(&session.to_string(), &terminal, body.cols, body.rows)
+        .await
+        .map_err(terminal_failure)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_terminal(
+    Extension(terminals): Extension<shell_registry::TerminalRegistry>,
+    Path((id, terminal)): Path<(String, String)>,
+) -> Result<Response, ApiFailure> {
+    let session = parse_session_id(&id)?;
+    let terminal = parse_terminal_id(&terminal)?;
+    let settled = terminals
+        .delete(&session.to_string(), &terminal)
+        .await
+        .map_err(terminal_failure)?;
+    Ok(if settled {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::ACCEPTED
+    }
+    .into_response())
 }
 
 async fn native_shell_stream(
@@ -984,7 +1303,6 @@ async fn native_shell_stream(
     }
     let cwd = session_workdir(&state.sessions, id, body.workdir.as_deref()).await?;
     let shell_id = format!("sh-{}", MessageId::new());
-    shells.start(shell_id.clone(), id.to_string(), body.command.clone(), cwd.to_string_lossy().into_owned());
     let broker = PermissionBroker::new(SecurityPolicy::lean_default(cwd.clone()));
     let sink_registry = shells.clone();
     let sink_id = shell_id.clone();
@@ -1030,10 +1348,21 @@ async fn native_shell_stream(
         )
         .await
         .map_err(ApiFailure::internal)?;
+    // Publish the shell only after durable session/tool admission succeeds.
+    // A storage failure above therefore cannot leave a running registry row
+    // with no producer or cancellation capability.
+    shells.start(shell_id.clone(), id.to_string(), body.command.clone(), cwd.to_string_lossy().into_owned());
+    let settlement = ShellSettlement {
+        registry: shells.clone(),
+        id: shell_id.clone(),
+    };
+    let cancel_owner = Arc::clone(&owner);
+    shells.attach_cancel(&shell_id, Arc::new(move || cancel_owner.cancel()));
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(16);
     let receiving_owner = Arc::clone(&owner);
     tokio::spawn(async move {
         let _permit = permit;
+        let _settlement = settlement;
         let _ = events.publish(event_bus::ServerEvent::MessageStored {
             session: id,
             message_id: user.id,
@@ -4386,6 +4715,13 @@ impl ApiFailure {
         Self {
             status: StatusCode::CONFLICT,
             code: "conflict",
+            message: message.into(),
+        }
+    }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
             message: message.into(),
         }
     }
