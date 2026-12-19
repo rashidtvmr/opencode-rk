@@ -112,7 +112,8 @@ use opencode_rk_catalog::{Catalog, CatalogQuery};
 use opencode_rk_contracts::{
     ArtifactId, ArtifactKind, AttachmentId, Delivery, FileDiffInfo, FileDiffStatus,
     MAX_DRAFT_ATTACHMENT_BYTES, MessageFile, MessageId, MessageRecord, MessageSkill,
-    MessageRole, PayloadRef, SessionId, SessionRevert, Timestamp, WIRE_SCHEMA_VERSION,
+    MessageRole, PayloadRef, SessionId, SessionRevert, TerminalCreateInput, TerminalId,
+    TerminalInfo, TerminalSize, Timestamp, WIRE_SCHEMA_VERSION,
 };
 use opencode_rk_providers::custom_provider::{self, CustomProviderConfig};
 use opencode_rk_providers::responses::{
@@ -131,6 +132,7 @@ use opencode_rk_tools::registry::ToolRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     path::PathBuf,
     str::FromStr,
@@ -148,6 +150,310 @@ pub struct AppState {
     pub sessions: SessionService,
     pub catalog: Arc<Catalog>,
 }
+
+/// Daemon-lifetime terminal metadata plus the supervised process handles.
+/// Dropping the registry drops every handle; each handle hard-kills its process
+/// group and aborts its waiter, so daemon shutdown cannot leave live shells.
+#[derive(Clone, Default)]
+struct TerminalRegistry {
+    store: Arc<std::sync::Mutex<workspace_sessions::TerminalStore>>,
+    processes: Arc<std::sync::Mutex<BTreeMap<TerminalId, TerminalProcess>>>,
+}
+
+struct SpawnedTerminal {
+    pid: u32,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    size: TerminalSize,
+}
+
+struct TerminalProcess {
+    pgid: u32,
+    stdin: Option<tokio::process::ChildStdin>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl TerminalProcess {
+    fn request_shutdown(&mut self) {
+        let finished = self
+            .task
+            .as_ref()
+            .is_some_and(|task| task.is_finished());
+        drop(self.stdin.take());
+        if !finished {
+            kill_terminal_group(self.pgid);
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        self.request_shutdown();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for TerminalProcess {
+    fn drop(&mut self) {
+        self.request_shutdown();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_terminal_group(pgid: u32) {
+    if let Some(pid) = rustix::process::Pid::from_raw(pgid as i32) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_terminal_group(_pgid: u32) {}
+
+#[cfg(not(unix))]
+fn spawn_terminal(_spec: &workspace_sessions::TerminalSpec) -> Result<SpawnedTerminal, ApiFailure> {
+    Err(ApiFailure::service_unavailable(
+        "process-backed PTY terminals require a Unix host",
+    ))
+}
+
+#[cfg(unix)]
+fn spawn_terminal(spec: &workspace_sessions::TerminalSpec) -> Result<SpawnedTerminal, ApiFailure> {
+    let broker = PermissionBroker::new(SecurityPolicy::lean_default(PathBuf::from(&spec.cwd)));
+    let intent = OperationIntent::Process {
+        program: spec.command.clone(),
+        args: spec.args.clone(),
+        cwd: PathBuf::from(&spec.cwd),
+    };
+    match broker.authorize(&intent) {
+        Decision::Allow => {}
+        Decision::Deny { reason } => {
+            return Err(ApiFailure::forbidden(format!("terminal command denied: {reason}")))
+        }
+        Decision::RequireHuman { reason, .. } => {
+            return Err(ApiFailure::forbidden(format!(
+                "terminal command requires human approval: {reason}"
+            )))
+        }
+    }
+
+    // `script` owns the PTY master/slave pair and execs the validated argv on
+    // the slave. The daemon supervises the wrapper process group, which also
+    // reaches the shell and any grandchildren it starts.
+    let mut command = tokio::process::Command::new("/usr/bin/script");
+    command
+        .arg("-e")
+        .arg("-q")
+        .arg("/dev/null")
+        .arg(&spec.command)
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("TERM", "xterm-256color");
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| ApiFailure::service_unavailable(format!("unable to spawn terminal: {error}")))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| ApiFailure::service_unavailable("terminal process exited before registration"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ApiFailure::service_unavailable("terminal stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ApiFailure::service_unavailable("terminal stdout unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ApiFailure::service_unavailable("terminal stderr unavailable"))?;
+    Ok(SpawnedTerminal {
+        pid,
+        child,
+        stdin,
+        stdout,
+        stderr,
+        size: spec.size,
+    })
+}
+
+async fn drain_terminal_output<R>(mut reader: R) -> u64
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut total = 0u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => return total,
+            Ok(count) => total = total.saturating_add(count as u64),
+            Err(_) => return total,
+        }
+    }
+}
+
+async fn start_terminal_process(
+    spawned: SpawnedTerminal,
+    store: Arc<std::sync::Mutex<workspace_sessions::TerminalStore>>,
+    id: TerminalId,
+) -> Result<TerminalProcess, ApiFailure> {
+    use tokio::io::AsyncWriteExt;
+
+    let SpawnedTerminal {
+        pid,
+        mut child,
+        mut stdin,
+        stdout,
+        stderr,
+        size,
+    } = spawned;
+    let geometry = format!("stty cols {} rows {}\r", size.cols, size.rows);
+    if let Err(error) = stdin.write_all(geometry.as_bytes()).await {
+        kill_terminal_group(pid);
+        return Err(ApiFailure::service_unavailable(format!(
+            "terminal geometry setup failed: {error}"
+        )));
+    }
+    let task = tokio::spawn(async move {
+        // Drain concurrently with the child wait so a chatty PTY can never
+        // block on a full stdout/stderr pipe before it can exit.
+        let stdout_task = tokio::spawn(drain_terminal_output(stdout));
+        let stderr_task = tokio::spawn(drain_terminal_output(stderr));
+        let status = child.wait().await;
+        // A shell can exit while descendants still hold the PTY pipes. Kill
+        // the owned group before joining readers so the waiter always settles.
+        kill_terminal_group(pid);
+        let stdout_bytes = stdout_task.await.unwrap_or(0);
+        let stderr_bytes = stderr_task.await.unwrap_or(0);
+        let exit_code = status.ok().and_then(|status| status.code()).map(|code| code as u32);
+        if let Ok(mut store) = store.lock() {
+            let _ = store.complete(id, exit_code, stdout_bytes.saturating_add(stderr_bytes));
+        }
+    });
+    Ok(TerminalProcess {
+        pgid: pid,
+        stdin: Some(stdin),
+        task: Some(task),
+    })
+}
+
+impl TerminalRegistry {
+    fn prune_finished_processes(&self) {
+        let Ok(mut registry) = self.processes.lock() else { return };
+        let finished = registry
+            .iter()
+            .filter_map(|(id, process)| {
+                process
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.is_finished())
+                    .then_some(id.clone())
+            })
+            .collect::<Vec<_>>();
+        for id in finished {
+            registry.remove(&id);
+        }
+    }
+
+    fn list(&self, session: SessionId) -> Result<Vec<TerminalInfo>, ApiFailure> {
+        self.prune_finished_processes();
+        Ok(self
+            .store
+            .lock()
+            .map_err(|_| ApiFailure::internal("terminal registry unavailable"))?
+            .list(session))
+    }
+
+    async fn create(
+        &self,
+        session: SessionId,
+        input: TerminalCreateInput,
+        cwd: String,
+    ) -> Result<TerminalInfo, ApiFailure> {
+        self.prune_finished_processes();
+        // Keep admission and registration in one short synchronous critical
+        // section. No await occurs while the store lock is held.
+        let spawned = {
+            let mut store = self
+                .store
+                .lock()
+                .map_err(|_| ApiFailure::internal("terminal registry unavailable"))?;
+            let spec = workspace_sessions::TerminalStore::prepare(input, cwd)
+                .map_err(terminal_api_error)?;
+            store.ensure_capacity(session).map_err(terminal_api_error)?;
+            store.ensure_process_capacity().map_err(terminal_api_error)?;
+            let spawned = spawn_terminal(&spec)?;
+            let info = store
+                .register(session, spec, spawned.pid)
+                .map_err(terminal_api_error)?;
+            (spawned, info)
+        };
+        let (spawned, info) = spawned;
+        match start_terminal_process(spawned, Arc::clone(&self.store), info.id.clone()).await {
+            Ok(process) => {
+                let mut registry = self.processes.lock().map_err(|_| {
+                    if let Ok(mut store) = self.store.lock() {
+                        let _ = store.remove(info.id.clone());
+                    }
+                    ApiFailure::internal("terminal process registry unavailable")
+                })?;
+                registry.insert(info.id.clone(), process);
+                Ok(info)
+            }
+            Err(error) => {
+                if let Ok(mut store) = self.store.lock() {
+                    let _ = store.remove(info.id);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn remove_session(&self, session: SessionId) -> Result<(), ApiFailure> {
+        self.prune_finished_processes();
+        let ids = self
+            .store
+            .lock()
+            .map_err(|_| ApiFailure::internal("terminal registry unavailable"))?
+            .remove_session(session);
+        let processes = {
+            let mut registry = self
+                .processes
+                .lock()
+                .map_err(|_| ApiFailure::internal("terminal process registry unavailable"))?;
+            ids.into_iter()
+                .filter_map(|id| registry.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for mut process in processes {
+            tokio::time::timeout(Duration::from_secs(5), process.shutdown())
+                .await
+                .map_err(|_| ApiFailure::service_unavailable("terminal shutdown did not settle"))?;
+        }
+        Ok(())
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     router_with_auth(state, None)
 }
@@ -196,6 +502,7 @@ pub fn router_with_events_and_integration(
     // there is no static global. Fresh router ⇒ empty registry ⇒ `{}`.
     let mcp_registry = mcp_http::McpStatusRegistry::new();
     let shells = shell_registry::ShellRegistry::default();
+    let terminals = TerminalRegistry::default();
     let children = task_children::Children::with_mcp(mcp_registry.clone());
     let forms = children.forms();
     let app = Router::new()
@@ -244,8 +551,23 @@ pub fn router_with_events_and_integration(
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
         )
         .route("/api/shell", get(list_shells))
-        .route("/api/shell/{id}", get(get_shell))
+        .route("/api/shell/{id}", get(get_shell).delete(delete_shell))
         .route("/api/shell/{id}/output", get(get_shell_output))
+        .route(
+            "/api/session/{id}/terminal",
+            get(list_session_terminals)
+                .post(create_session_terminal)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        // Pinned upstream persistent-PTY list/create paths share the same
+        // supervised process producer. Selection remains client-local and
+        // per-session, exactly as upstream's session-terminal-selection store.
+        .route(
+            "/api/experimental/session/{id}/terminal",
+            get(list_session_terminals)
+                .post(create_session_terminal)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/live", get(list_live_sessions))
         .route(
@@ -340,6 +662,7 @@ pub fn router_with_events_and_integration(
         )
         .fallback(web_assets::serve)
         .layer(axum::extract::Extension(shells))
+        .layer(axum::extract::Extension(terminals))
         .layer(axum::extract::Extension(integration))
         .layer(axum::extract::Extension(events))
         .layer(axum::extract::Extension(mcp_registry))
@@ -965,6 +1288,69 @@ async fn get_shell_output(
     shells.output(&id, query.cursor.unwrap_or(0), limit).map(|chunk| Json(json!(chunk))).map_err(|_| ApiFailure::not_found(format!("Shell command not found: {id}")))
 }
 
+fn shell_api_error(error: shell_registry::ShellError) -> ApiFailure {
+    match error {
+        shell_registry::ShellError::NotFound => {
+            ApiFailure::not_found("Shell command not found")
+        }
+        shell_registry::ShellError::OwnershipMismatch => {
+            ApiFailure::conflict("shell ownership mismatch")
+        }
+    }
+}
+
+const SHELL_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+async fn delete_shell(
+    Extension(shells): Extension<shell_registry::ShellRegistry>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiFailure> {
+    let owner = shells.remove(&id).map_err(shell_api_error)?;
+    if let Some(owner) = owner {
+        tokio::time::timeout(SHELL_CANCEL_SETTLE_TIMEOUT, owner.wait_finished())
+            .await
+            .map_err(|_| ApiFailure::service_unavailable("shell cancellation did not settle"))?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn terminal_api_error(error: workspace_sessions::TerminalError) -> ApiFailure {
+    match error {
+        workspace_sessions::TerminalError::NotFound => ApiFailure::not_found("terminal not found"),
+        workspace_sessions::TerminalError::LimitReached
+        | workspace_sessions::TerminalError::GlobalProcessLimit
+        | workspace_sessions::TerminalError::GlobalRecordLimit => {
+            ApiFailure::too_many_requests(error.to_string())
+        }
+        other => ApiFailure::bad_request(other.to_string()),
+    }
+}
+
+async fn list_session_terminals(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(terminals): Extension<TerminalRegistry>,
+) -> Result<Json<Value>, ApiFailure> {
+    let id = parse_session_id(&id)?;
+    state.sessions.get(id).await.map_err(session_api_error)?;
+    Ok(Json(json!({"data": terminals.list(id)?})))
+}
+
+async fn create_session_terminal(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Extension(terminals): Extension<TerminalRegistry>,
+    Json(body): Json<TerminalCreateInput>,
+) -> Result<Json<Value>, ApiFailure> {
+    let id = parse_session_id(&id)?;
+    state.sessions.get(id).await.map_err(session_api_error)?;
+    let cwd = session_workdir(&state.sessions, id, body.cwd.as_deref()).await?;
+    let info = terminals
+        .create(id, body, cwd.to_string_lossy().into_owned())
+        .await?;
+    Ok(Json(json!({"data": info})))
+}
+
 async fn native_shell_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -985,6 +1371,9 @@ async fn native_shell_stream(
     let cwd = session_workdir(&state.sessions, id, body.workdir.as_deref()).await?;
     let shell_id = format!("sh-{}", MessageId::new());
     shells.start(shell_id.clone(), id.to_string(), body.command.clone(), cwd.to_string_lossy().into_owned());
+    shells
+        .bind_owner(&shell_id, owner.clone())
+        .map_err(|_| ApiFailure::internal("shell owner binding failed"))?;
     let broker = PermissionBroker::new(SecurityPolicy::lean_default(cwd.clone()));
     let sink_registry = shells.clone();
     let sink_id = shell_id.clone();
@@ -1218,6 +1607,381 @@ mod generated_title_tests {
     }
 }
 
+#[cfg(test)]
+mod terminal_api_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use opencode_rk_catalog::Catalog;
+    use opencode_rk_sessions::SessionService;
+    use opencode_rk_storage::Storage;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    async fn send_with_token(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        let body = match body {
+            Some(value) => {
+                request = request.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, value)
+    }
+
+    async fn send(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        send_with_token(app, method, uri, body, None).await
+    }
+
+    fn app_state(dir: &std::path::Path) -> AppState {
+        let storage = Storage::open_in_memory(dir.join("blobs")).unwrap();
+        AppState {
+            sessions: SessionService::new(Arc::new(storage)),
+            catalog: Arc::new(Catalog::default()),
+        }
+    }
+
+    async fn create_session(
+        app: &Router,
+        dir: &std::path::Path,
+        title: &str,
+        token: Option<&str>,
+    ) -> String {
+        let (status, value) = send_with_token(
+            app.clone(),
+            "POST",
+            "/api/sessions",
+            Some(json!({"title":title,"directory":dir})),
+            token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        value["session"]["id"].as_str().unwrap().to_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cp27_terminal_routes_supervise_real_ptys_without_session_amplification() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(app_state(dir.path()));
+        let id = create_session(&app, dir.path(), "terminal owner", None).await;
+
+        let (status, value) = send(app.clone(), "POST", &format!("/api/session/{id}/terminal"), Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let first = value["data"].clone();
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        assert!(first_id.starts_with("pty_"));
+        assert_eq!(first["sessionID"], json!(id));
+        assert_eq!(first["title"], json!("Terminal"));
+        assert_eq!(first["command"], json!("/bin/sh"));
+        assert_eq!(first["cwd"], json!(dir.path().canonicalize().unwrap()));
+        assert_eq!(first["status"], json!("running"));
+        assert!(first["pid"].as_u64().unwrap() > 0, "real process pid");
+        assert_eq!(first["size"], json!({"cols":80,"rows":24}));
+        assert_eq!(first["foregroundProcess"], Value::Null);
+
+        let (status, value) = send(
+            app.clone(),
+            "POST",
+            &format!("/api/experimental/session/{id}/terminal"),
+            Some(json!({"title":"second","size":{"cols":120,"rows":40}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let second_id = value["data"]["id"].as_str().unwrap().to_owned();
+        assert_ne!(first_id, second_id);
+
+        for path in [
+            format!("/api/session/{id}/terminal"),
+            format!("/api/experimental/session/{id}/terminal"),
+        ] {
+            let (status, value) = send(app.clone(), "GET", &path, None).await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            let rows = value["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], json!(first_id));
+            assert_eq!(rows[1]["id"], json!(second_id));
+        }
+
+        let (status, _) = send(
+            app.clone(),
+            "POST",
+            &format!("/api/session/{id}/terminal"),
+            Some(json!({"size":{"cols":0,"rows":24}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, value) = send(app.clone(), "GET", &format!("/api/session/{id}/terminal"), None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"].as_array().unwrap().len(), 2, "invalid create is atomic");
+
+        // Session list serialization stays bounded: terminal records are read
+        // only through the session-scoped terminal route.
+        let (status, value) = send(app.clone(), "GET", "/api/sessions", None).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let row = value["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(id))
+            .unwrap();
+        assert!(row.get("terminals").is_none());
+
+        let missing = SessionId::new();
+        let (status, _) = send(app.clone(), "GET", &format!("/api/session/{missing}/terminal"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = send(app.clone(), "DELETE", &format!("/api/sessions/{id}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(app, "GET", &format!("/api/session/{id}/terminal"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cp27_real_sh_exit_7_preserves_exit_code_and_final_output_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("exit-7.sh");
+        std::fs::write(&script, "printf 'final-output'; exit 7\n").unwrap();
+        let app = router(app_state(dir.path()));
+        let id = create_session(&app, dir.path(), "exit lifecycle", None).await;
+        let (status, value) = send(
+            app.clone(),
+            "POST",
+            &format!("/api/experimental/session/{id}/terminal"),
+            Some(json!({
+                "command": "/bin/sh",
+                "args": [script],
+                "title": "exit 7"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let terminal_id = value["data"]["id"].as_str().unwrap().to_owned();
+        assert!(terminal_id.starts_with("pty_"));
+        assert_eq!(value["data"]["status"], json!("running"));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            let (status, value) = send(
+                app.clone(),
+                "GET",
+                &format!("/api/session/{id}/terminal"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            let terminal = &value["data"][0];
+            if terminal["status"] == json!("exited") {
+                break terminal.clone();
+            }
+            assert!(tokio::time::Instant::now() < deadline, "terminal did not exit: {value}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(exited["exitCode"], json!(7));
+        assert!(
+            exited["output"]["tail"].as_u64().unwrap() >= "final-output".len() as u64,
+            "final output was not drained before exited status: {exited}"
+        );
+        let (status, _) = send(app, "DELETE", &format!("/api/sessions/{id}"), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn cp26_delete_shell_waits_for_the_bound_owner_to_settle() {
+        let registry = shell_registry::ShellRegistry::default();
+        let session = SessionId::new();
+        let permit = TurnExecutionPermit::acquire(session).unwrap();
+        let owner = permit.owner();
+        registry.start("sh-owned".into(), session.to_string(), "sleep 30".into(), "/work".into());
+        registry.bind_owner("sh-owned", owner.clone()).unwrap();
+        let waiter_owner = owner.clone();
+        let waiter = tokio::spawn(async move {
+            let mut cancelled = waiter_owner.cancellation_receiver();
+            while !*cancelled.borrow_and_update() {
+                if cancelled.changed().await.is_err() {
+                    break;
+                }
+            }
+            drop(permit);
+        });
+        let status = delete_shell(Extension(registry.clone()), Path("sh-owned".to_string()))
+            .await
+            .unwrap();
+        waiter.await.unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(owner.is_cancelled());
+        assert!(matches!(registry.get("sh-owned"), Err(shell_registry::ShellError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn cp27_auth_denials_do_not_spawn_or_mutate_terminal_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = crate::daemon_auth::DaemonAuth::mint().unwrap();
+        let token = credential.token().to_owned();
+        let app = router_with_auth(app_state(dir.path()), Some(credential));
+        let id = create_session(&app, dir.path(), "auth owner", Some(&token)).await;
+
+        let (status, _) = send_with_token(
+            app.clone(),
+            "POST",
+            &format!("/api/session/{id}/terminal"),
+            Some(json!({})),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_with_token(
+            app.clone(),
+            "POST",
+            &format!("/api/session/{id}/terminal"),
+            Some(json!({})),
+            Some("00"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, value) = send_with_token(
+            app.clone(),
+            "GET",
+            &format!("/api/session/{id}/terminal"),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["data"], json!([]), "denied creates must not spawn");
+
+        let (status, _) = send_with_token(
+            app.clone(),
+            "DELETE",
+            "/api/shell/not-present",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_with_token(
+            app,
+            "GET",
+            "/api/shell/not-present",
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn cp26_authenticated_valid_owner_shell_delete_and_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = crate::daemon_auth::DaemonAuth::mint().unwrap();
+        let token = credential.token().to_owned();
+        let app = router_with_auth(app_state(dir.path()), Some(credential));
+        let id = create_session(&app, dir.path(), "shell owner", Some(&token)).await;
+
+        // Keep the streaming response body alive so its Drop guard cannot cancel
+        // the valid run owner before the DELETE assertions.
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/sessions/{id}/shell/stream"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"command":"sleep 30"}).to_string()))
+            .unwrap();
+        let stream_response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(stream_response.status(), StatusCode::OK);
+
+        let (status, value) = send_with_token(
+            app.clone(),
+            "GET",
+            "/api/shell",
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let shell_id = value["shells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["sessionID"] == json!(id))
+            .and_then(|row| row["id"].as_str())
+            .expect("registered shell")
+            .to_owned();
+
+        let (status, _) = send_with_token(
+            app.clone(),
+            "DELETE",
+            &format!("/api/shell/{shell_id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send_with_token(
+            app.clone(),
+            "DELETE",
+            &format!("/api/shell/{shell_id}"),
+            None,
+            Some("00"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send_with_token(
+            app.clone(),
+            "GET",
+            &format!("/api/shell/{shell_id}"),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "denied deletes must not mutate");
+
+        let (status, _) = send_with_token(
+            app.clone(),
+            "DELETE",
+            &format!("/api/shell/{shell_id}"),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send_with_token(
+            app,
+            "GET",
+            &format!("/api/shell/{shell_id}"),
+            None,
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        drop(stream_response);
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RenameSessionBody {
     title: String,
@@ -1332,6 +2096,7 @@ fn session_api_error(error: SessionError) -> ApiFailure {
 async fn delete_session(
     State(state): State<AppState>,
     Extension(events): Extension<event_bus::EventBus>,
+    Extension(terminals): Extension<TerminalRegistry>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiFailure> {
     let id = parse_session_id(&id)?;
@@ -1339,6 +2104,7 @@ async fn delete_session(
         SessionError::NotFound(_) => ApiFailure::not_found(format!("session not found: {id}")),
         other => ApiFailure::internal(other),
     })?;
+    terminals.remove_session(id).await?;
     let _ = events.publish(event_bus::ServerEvent::SessionDeleted(id));
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4372,6 +5138,13 @@ impl ApiFailure {
         Self {
             status: StatusCode::BAD_REQUEST,
             code: "bad_request",
+            message: message.into(),
+        }
+    }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
             message: message.into(),
         }
     }

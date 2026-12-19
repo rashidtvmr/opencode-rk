@@ -2,9 +2,10 @@
 //!
 //! Caller-owned workspace/session lifecycle: create/rename/archive/resume,
 //! first-session-on-empty-home marker, bounded history pagination, and an
-//! inactive-store release receipt. Pure `std` logic: no I/O, no clock, no
-//! threads, no globals beyond a process-local ID counter, no logging. The
-//! caller owns persistence (via [`HomeSnapshot`]) and any sockets/watchers.
+//! inactive-store release receipt. Pure `std` logic plus shared contract types:
+//! no I/O, no clock, no threads, no globals beyond ID generation. The caller
+//! owns persistence (via [`HomeSnapshot`]), process supervision, sockets, and
+//! watchers.
 //!
 //! Scope rule: every op takes the caller's `scope` (workspace IDs it holds).
 //! A workspace outside `scope` fails with [`WorkspaceError::ScopeRejected`];
@@ -19,8 +20,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use opencode_rk_contracts::{
+    SessionId as ContractSessionId, TerminalCreateInput, TerminalId, TerminalInfo, TerminalOutput,
+    TerminalSize, TerminalStatus, MAX_TERMINALS_PER_SESSION, MAX_TERMINAL_COMMAND_BYTES,
+    MAX_TERMINAL_TITLE_BYTES,
+};
 
 /// Byte bound for session titles.
 pub const MAX_TITLE_BYTES: usize = 512;
@@ -241,6 +249,294 @@ pub struct Session {
     pub created_seq: u64,
     pub updated_seq: u64,
     pub history: Vec<Message>,
+}
+
+const MAX_TERMINAL_ARGS: usize = 64;
+const MAX_TERMINAL_ARG_BYTES: usize = 4096;
+const MAX_TERMINAL_ENV_ENTRIES: usize = 64;
+const MAX_TERMINAL_ENV_BYTES: usize = 4096;
+const MAX_TERMINAL_CWD_BYTES: usize = 4096;
+/// Hard daemon-global cap on live PTY processes, regardless of session count.
+pub const MAX_GLOBAL_TERMINAL_PROCESSES: usize = 64;
+/// Hard daemon-global cap on retained terminal records.
+pub const MAX_GLOBAL_TERMINAL_RECORDS: usize = 128;
+/// Exited records retained per session for post-exit inspection.
+pub const MAX_EXITED_TERMINALS_PER_SESSION: usize = 8;
+/// Daemon-global exited-record retention bound.
+pub const MAX_GLOBAL_EXITED_TERMINAL_RECORDS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalError {
+    NotFound,
+    LimitReached,
+    GlobalProcessLimit,
+    GlobalRecordLimit,
+    InvalidTitle,
+    InvalidCommand,
+    InvalidArgs,
+    InvalidEnv,
+    InvalidCwd,
+    InvalidSize,
+}
+
+impl fmt::Display for TerminalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "terminal not found",
+            Self::LimitReached => "session terminal limit reached",
+            Self::GlobalProcessLimit => "daemon terminal process limit reached",
+            Self::GlobalRecordLimit => "daemon terminal record limit reached",
+            Self::InvalidTitle => "invalid terminal title",
+            Self::InvalidCommand => "invalid terminal command",
+            Self::InvalidArgs => "invalid terminal arguments",
+            Self::InvalidEnv => "invalid terminal environment",
+            Self::InvalidCwd => "invalid terminal working directory",
+            Self::InvalidSize => "invalid terminal size",
+        })
+    }
+}
+impl std::error::Error for TerminalError {}
+
+/// Validated launch description. The server authorizes and spawns this exact
+/// argv; the store never invents process state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminalSpec {
+    pub title: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: BTreeMap<String, String>,
+    pub size: TerminalSize,
+}
+
+/// Bounded daemon-lifetime metadata and process accounting for supervised PTYs.
+/// Exited records are pruned by both per-session and daemon-global retention
+/// limits and never consume live-process quota. Terminal selection is deliberately
+/// absent: upstream client-local per-session persistence is authoritative.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TerminalStore {
+    records: BTreeMap<ContractSessionId, Vec<TerminalInfo>>,
+    order: VecDeque<TerminalId>,
+    active_processes: usize,
+}
+
+impl TerminalStore {
+    #[must_use]
+    pub fn list(&self, session: ContractSessionId) -> Vec<TerminalInfo> {
+        self.records.get(&session).cloned().unwrap_or_default()
+    }
+
+    pub fn prepare(
+        input: TerminalCreateInput,
+        cwd: String,
+    ) -> Result<TerminalSpec, TerminalError> {
+        let title = input.title.unwrap_or_else(|| "Terminal".to_owned());
+        if title.len() > MAX_TERMINAL_TITLE_BYTES || title.chars().any(char::is_control) {
+            return Err(TerminalError::InvalidTitle);
+        }
+        let command = input.command.unwrap_or_else(|| "/bin/sh".to_owned());
+        if command.is_empty()
+            || !std::path::Path::new(&command).is_absolute()
+            || command.len() > MAX_TERMINAL_COMMAND_BYTES
+            || command.chars().any(char::is_control)
+        {
+            return Err(TerminalError::InvalidCommand);
+        }
+        if input.args.len() > MAX_TERMINAL_ARGS
+            || input
+                .args
+                .iter()
+                .any(|arg| arg.len() > MAX_TERMINAL_ARG_BYTES || arg.contains('\0'))
+        {
+            return Err(TerminalError::InvalidArgs);
+        }
+        if input.env.len() > MAX_TERMINAL_ENV_ENTRIES
+            || input.env.iter().any(|(key, value)| {
+                key.is_empty()
+                    || key.contains('=')
+                    || key.len() > MAX_TERMINAL_ENV_BYTES
+                    || value.len() > MAX_TERMINAL_ENV_BYTES
+                    || key.chars().any(char::is_control)
+                    || value.contains('\0')
+            })
+        {
+            return Err(TerminalError::InvalidEnv);
+        }
+        if cwd.is_empty() || cwd.len() > MAX_TERMINAL_CWD_BYTES || cwd.contains('\0') {
+            return Err(TerminalError::InvalidCwd);
+        }
+        let size = input.size.unwrap_or_default();
+        if size.cols == 0 || size.rows == 0 || size.cols > 512 || size.rows > 256 {
+            return Err(TerminalError::InvalidSize);
+        }
+        Ok(TerminalSpec {
+            title,
+            command,
+            args: input.args,
+            cwd,
+            env: input.env,
+            size,
+        })
+    }
+
+    pub fn ensure_process_capacity(&self) -> Result<(), TerminalError> {
+        if self.active_processes >= MAX_GLOBAL_TERMINAL_PROCESSES {
+            return Err(TerminalError::GlobalProcessLimit);
+        }
+        Ok(())
+    }
+
+    pub fn ensure_capacity(&mut self, session: ContractSessionId) -> Result<(), TerminalError> {
+        self.prune_exited(Some(session));
+        if self.records.get(&session).is_some_and(|rows| {
+            rows.iter()
+                .filter(|record| record.status == TerminalStatus::Running)
+                .count()
+                >= MAX_TERMINALS_PER_SESSION
+        }) {
+            return Err(TerminalError::LimitReached);
+        }
+        self.prune_exited(None);
+        if self.order.len() >= MAX_GLOBAL_TERMINAL_RECORDS {
+            return Err(TerminalError::GlobalRecordLimit);
+        }
+        Ok(())
+    }
+
+    /// Register only after the server has a real spawned process id.
+    pub fn register(
+        &mut self,
+        session: ContractSessionId,
+        spec: TerminalSpec,
+        pid: u32,
+    ) -> Result<TerminalInfo, TerminalError> {
+        self.ensure_capacity(session)?;
+        self.ensure_process_capacity()?;
+        let info = TerminalInfo {
+            id: TerminalId::generate(),
+            session_id: session,
+            title: spec.title,
+            command: spec.command,
+            args: spec.args,
+            cwd: spec.cwd,
+            status: TerminalStatus::Running,
+            pid,
+            exit_code: None,
+            foreground_process: None,
+            size: spec.size,
+            output: TerminalOutput::default(),
+        };
+        self.records.entry(session).or_default().push(info.clone());
+        self.order.push_back(info.id.clone());
+        self.active_processes += 1;
+        Ok(info)
+    }
+
+    pub fn complete(
+        &mut self,
+        id: TerminalId,
+        exit_code: Option<u32>,
+        output_bytes: u64,
+    ) -> Result<(), TerminalError> {
+        let mut completed = None;
+        for (session, records) in &mut self.records {
+            if let Some(record) = records.iter_mut().find(|record| record.id == id) {
+                if record.status == TerminalStatus::Running {
+                    record.status = TerminalStatus::Exited;
+                    record.exit_code = exit_code;
+                    record.output = TerminalOutput {
+                        head: output_bytes,
+                        tail: output_bytes,
+                    };
+                    completed = Some(*session);
+                }
+                break;
+            }
+        }
+        let Some(session) = completed else {
+            return if self.find_info(&id).is_some() {
+                Ok(())
+            } else {
+                Err(TerminalError::NotFound)
+            };
+        };
+        self.active_processes = self.active_processes.saturating_sub(1);
+        self.prune_exited(Some(session));
+        Ok(())
+    }
+
+    pub fn remove_session(&mut self, session: ContractSessionId) -> Vec<TerminalId> {
+        let records = self.records.remove(&session).unwrap_or_default();
+        let ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
+        for record in records {
+            self.forget_info(record);
+        }
+        ids
+    }
+
+    pub fn remove(&mut self, id: TerminalId) -> Result<(), TerminalError> {
+        let location = self.records.iter().find_map(|(session, records)| {
+            records
+                .iter()
+                .position(|record| record.id == id)
+                .map(|index| (*session, index))
+        });
+        let Some((session, index)) = location else {
+            return Err(TerminalError::NotFound);
+        };
+        let record = self.records.get_mut(&session).expect("located record").remove(index);
+        self.forget_info(record);
+        Ok(())
+    }
+
+    fn find_info(&self, id: &TerminalId) -> Option<&TerminalInfo> {
+        self.records
+            .values()
+            .flatten()
+            .find(|record| &record.id == id)
+    }
+
+    fn forget_info(&mut self, info: TerminalInfo) {
+        if info.status == TerminalStatus::Running {
+            self.active_processes = self.active_processes.saturating_sub(1);
+        }
+        self.order.retain(|entry| entry != &info.id);
+    }
+
+    fn prune_exited(&mut self, session: Option<ContractSessionId>) {
+        if let Some(session) = session {
+            let remove = self.records.get(&session).map(|records| {
+                let mut kept = 0usize;
+                let mut remove = Vec::new();
+                for record in records.iter().rev() {
+                    if record.status == TerminalStatus::Exited {
+                        kept += 1;
+                        if kept > MAX_EXITED_TERMINALS_PER_SESSION {
+                            remove.push(record.id.clone());
+                        }
+                    }
+                }
+                remove
+            }).unwrap_or_default();
+            for id in remove {
+                let _ = self.remove(id);
+            }
+        }
+
+        let mut kept = 0usize;
+        let mut remove = Vec::new();
+        for id in self.order.iter().rev() {
+            if self.find_info(id).is_some_and(|info| info.status == TerminalStatus::Exited) {
+                kept += 1;
+                if kept > MAX_GLOBAL_EXITED_TERMINAL_RECORDS {
+                    remove.push(id.clone());
+                }
+            }
+        }
+        for id in remove {
+            let _ = self.remove(id);
+        }
+    }
 }
 
 /// One page of session history.
@@ -874,5 +1170,266 @@ mod tests {
         let quiet = home.release_inactive(&[workspace_a]);
         assert!(quiet.is_empty());
         assert_eq!(quiet.released_workspaces, 0);
+    }
+
+    #[test]
+    fn terminal_store_tracks_real_process_lifecycle_and_session_scope() {
+        let mut store = TerminalStore::default();
+        let session = ContractSessionId::new();
+        let other = ContractSessionId::new();
+        let first_spec = TerminalStore::prepare(
+            TerminalCreateInput::default(),
+            "/work".into(),
+        )
+        .unwrap();
+        let first = store.register(session, first_spec, 123).unwrap();
+        assert!(first.id.as_str().starts_with("pty_"));
+        assert_eq!(first.status, TerminalStatus::Running);
+        assert_eq!(first.pid, 123);
+        assert_eq!(first.command, "/bin/sh");
+        assert_eq!(first.size, TerminalSize::default());
+
+        let second_spec = TerminalStore::prepare(
+            TerminalCreateInput {
+                title: Some("second".into()),
+                ..TerminalCreateInput::default()
+            },
+            "/work".into(),
+        )
+        .unwrap();
+        let second = store.register(session, second_spec, 456).unwrap();
+        assert_eq!(store.list(session), vec![first.clone(), second.clone()]);
+        store.complete(first.id.clone(), Some(7), 42).unwrap();
+        let completed = store.list(session);
+        assert_eq!(completed[0].status, TerminalStatus::Exited);
+        assert_eq!(completed[0].exit_code, Some(7));
+        assert_eq!(completed[0].output, TerminalOutput { head: 42, tail: 42 });
+        assert!(store.list(other).is_empty());
+        assert_eq!(
+            store.remove_session(session),
+            vec![first.id, second.id]
+        );
+        assert!(store.list(session).is_empty());
+    }
+
+    #[test]
+    fn terminal_store_rejects_invalid_create_without_side_effects() {
+        let session = ContractSessionId::new();
+        let invalid: Vec<(TerminalCreateInput, &str, TerminalError)> = vec![
+            (
+                TerminalCreateInput {
+                    title: Some("x".repeat(MAX_TERMINAL_TITLE_BYTES + 1)),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidTitle,
+            ),
+            (
+                TerminalCreateInput {
+                    command: Some(String::new()),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidCommand,
+            ),
+            (
+                TerminalCreateInput {
+                    command: Some("sh".into()),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidCommand,
+            ),
+            (
+                TerminalCreateInput {
+                    command: Some("/x".repeat(MAX_TERMINAL_COMMAND_BYTES + 1)),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidCommand,
+            ),
+            (
+                TerminalCreateInput {
+                    args: vec!["bad\0arg".into()],
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidArgs,
+            ),
+            (
+                TerminalCreateInput {
+                    args: vec!["x".repeat(MAX_TERMINAL_ARG_BYTES + 1)],
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidArgs,
+            ),
+            (
+                TerminalCreateInput {
+                    args: vec![String::new(); MAX_TERMINAL_ARGS + 1],
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidArgs,
+            ),
+            (
+                TerminalCreateInput {
+                    env: BTreeMap::from([("BAD=KEY".into(), "value".into())]),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidEnv,
+            ),
+            (
+                TerminalCreateInput {
+                    env: (0..=MAX_TERMINAL_ENV_ENTRIES)
+                        .map(|index| (format!("K{index}"), "value".into()))
+                        .collect(),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidEnv,
+            ),
+            (
+                TerminalCreateInput::default(),
+                "/work\0bad",
+                TerminalError::InvalidCwd,
+            ),
+            (
+                TerminalCreateInput {
+                    size: Some(TerminalSize { cols: 0, rows: 24 }),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidSize,
+            ),
+            (
+                TerminalCreateInput {
+                    size: Some(TerminalSize { cols: 513, rows: 24 }),
+                    ..TerminalCreateInput::default()
+                },
+                "/work",
+                TerminalError::InvalidSize,
+            ),
+        ];
+        let mut store = TerminalStore::default();
+        for (input, cwd, expected) in invalid {
+            assert_eq!(TerminalStore::prepare(input, cwd.into()), Err(expected));
+        }
+        assert!(store.list(session).is_empty());
+    }
+
+    #[test]
+    fn terminal_store_enforces_per_session_capacity_before_registration() {
+        let mut store = TerminalStore::default();
+        let session = ContractSessionId::new();
+        for pid in 1..=MAX_TERMINALS_PER_SESSION {
+            let spec = TerminalStore::prepare(
+                TerminalCreateInput::default(),
+                "/work".into(),
+            )
+            .unwrap();
+            store.register(session, spec, pid as u32).unwrap();
+        }
+        let spec = TerminalStore::prepare(
+            TerminalCreateInput::default(),
+            "/work".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.register(session, spec, 999),
+            Err(TerminalError::LimitReached)
+        );
+        assert_eq!(store.list(session).len(), MAX_TERMINALS_PER_SESSION);
+    }
+
+    #[test]
+    fn terminal_store_enforces_daemon_global_live_process_admission() {
+        let mut store = TerminalStore::default();
+        let mut first_id = None;
+        for index in 0..MAX_GLOBAL_TERMINAL_PROCESSES {
+            let session = ContractSessionId::new();
+            let spec = TerminalStore::prepare(
+                TerminalCreateInput::default(),
+                "/work".into(),
+            )
+            .unwrap();
+            let info = store.register(session, spec, index as u32 + 1).unwrap();
+            first_id.get_or_insert(info.id);
+        }
+        let session = ContractSessionId::new();
+        let spec = TerminalStore::prepare(
+            TerminalCreateInput::default(),
+            "/work".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.register(session, spec, 999),
+            Err(TerminalError::GlobalProcessLimit)
+        );
+        store.complete(first_id.unwrap(), Some(0), 1).unwrap();
+        let session = ContractSessionId::new();
+        let spec = TerminalStore::prepare(
+            TerminalCreateInput::default(),
+            "/work".into(),
+        )
+        .unwrap();
+        assert!(store.register(session, spec, 1000).is_ok());
+    }
+
+    #[test]
+    fn exited_terminal_records_are_pruned_and_do_not_consume_live_quota() {
+        let mut store = TerminalStore::default();
+        let session = ContractSessionId::new();
+        for _ in 0..(MAX_EXITED_TERMINALS_PER_SESSION + 3) {
+            let spec = TerminalStore::prepare(
+                TerminalCreateInput::default(),
+                "/work".into(),
+            )
+            .unwrap();
+            let info = store.register(session, spec, 1).unwrap();
+            store.complete(info.id, Some(0), 1).unwrap();
+        }
+        assert_eq!(store.list(session).len(), MAX_EXITED_TERMINALS_PER_SESSION);
+        store.ensure_process_capacity().unwrap();
+        for pid in 1..=MAX_TERMINALS_PER_SESSION {
+            let spec = TerminalStore::prepare(
+                TerminalCreateInput::default(),
+                "/work".into(),
+            )
+            .unwrap();
+            store.register(session, spec, pid as u32).unwrap();
+        }
+        assert_eq!(
+            store.list(session)
+                .iter()
+                .filter(|record| record.status == TerminalStatus::Running)
+                .count(),
+            MAX_TERMINALS_PER_SESSION
+        );
+    }
+
+    #[test]
+    fn exited_terminal_records_have_a_daemon_global_retention_bound() {
+        let mut store = TerminalStore::default();
+        for _ in 0..(MAX_GLOBAL_EXITED_TERMINAL_RECORDS / MAX_EXITED_TERMINALS_PER_SESSION + 1) {
+            let session = ContractSessionId::new();
+            for _ in 0..MAX_EXITED_TERMINALS_PER_SESSION {
+                let spec = TerminalStore::prepare(
+                    TerminalCreateInput::default(),
+                    "/work".into(),
+                )
+                .unwrap();
+                let info = store.register(session, spec, 1).unwrap();
+                store.complete(info.id, Some(0), 1).unwrap();
+            }
+        }
+        let total = store
+            .records
+            .values()
+            .map(Vec::len)
+            .sum::<usize>();
+        assert!(total <= MAX_GLOBAL_EXITED_TERMINAL_RECORDS);
+        assert_eq!(store.active_processes, 0);
     }
 }

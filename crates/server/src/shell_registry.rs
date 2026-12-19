@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 
 use serde::Serialize;
+use crate::run_owner::RunOwner;
 
 const MAX_SHELL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -12,6 +13,7 @@ pub struct ShellRegistry(Arc<Mutex<BTreeMap<String, ShellRecord>>>);
 #[serde(rename_all = "camelCase")]
 pub struct ShellRecord {
     pub id: String,
+    #[serde(rename = "sessionID")]
     pub session_id: String,
     pub command: String,
     pub cwd: String,
@@ -20,6 +22,8 @@ pub struct ShellRecord {
     pub size: u64,
     pub cursor: u64,
     pub exit_code: Option<i32>,
+    #[serde(skip)]
+    pub(crate) owner: Option<Arc<RunOwner>>,
 }
 
 #[derive(Serialize)]
@@ -29,13 +33,47 @@ pub struct ShellOutput {
     pub size: u64,
 }
 
-#[derive(Debug)]
-pub enum ShellError { NotFound }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellError { NotFound, OwnershipMismatch }
 
 impl ShellRegistry {
     pub fn start(&self, id: String, session_id: String, command: String, cwd: String) {
-        let record = ShellRecord { id: id.clone(), session_id, command, cwd, status: "running".into(), output: String::new(), size: 0, cursor: 0, exit_code: None };
+        let record = ShellRecord { id: id.clone(), session_id, command, cwd, status: "running".into(), output: String::new(), size: 0, cursor: 0, exit_code: None, owner: None };
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, record);
+    }
+
+    /// Bind the exact run owner that owns the process. A mismatched session is
+    /// rejected without mutating the record.
+    pub fn bind_owner(&self, id: &str, owner: Arc<RunOwner>) -> Result<(), ShellError> {
+        let mut shells = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shell = shells.get_mut(id).ok_or(ShellError::NotFound)?;
+        if shell.session_id != owner.session_id.to_string() {
+            return Err(ShellError::OwnershipMismatch);
+        }
+        shell.owner = Some(owner);
+        Ok(())
+    }
+
+    /// Remove one record and hard-cancel its exact owner. The caller waits for
+    /// `RunOwner::wait_finished` after the registry lock has been released.
+    pub fn remove(&self, id: &str) -> Result<Option<Arc<RunOwner>>, ShellError> {
+        let (record, owner) = {
+            let mut shells = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let shell = shells.get(id).ok_or(ShellError::NotFound)?;
+            if shell.owner.as_ref().is_some_and(|owner| {
+                owner.session_id.to_string() != shell.session_id
+            }) {
+                return Err(ShellError::OwnershipMismatch);
+            }
+            let record = shells.remove(id).expect("checked shell record");
+            let owner = record.owner.clone();
+            (record, owner)
+        };
+        drop(record);
+        if let Some(owner) = &owner {
+            owner.cancel_explicit();
+        }
+        Ok(owner)
     }
 
     /// Append a live stdout/stderr chunk while the command still runs, so a
@@ -61,6 +99,7 @@ impl ShellRegistry {
         shell.output = output;
         shell.status = "completed".into();
         shell.exit_code = Some(i32::from(!success));
+        shell.owner = None;
     }
 
     pub fn list(&self) -> Vec<ShellRecord> {
@@ -136,5 +175,40 @@ mod tests {
         assert_eq!(done.status, "completed");
         assert_eq!(done.exit_code, Some(0));
         assert_eq!(done.output, "partial more done");
+    }
+
+    #[test]
+    fn remove_cancels_the_bound_owner_and_drops_the_record() {
+        use opencode_rk_contracts::SessionId;
+        use crate::run_owner::TurnExecutionPermit;
+
+        let registry = ShellRegistry::default();
+        let session = SessionId::new();
+        let permit = TurnExecutionPermit::acquire(session).unwrap();
+        let owner = permit.owner();
+        registry.start("sh-owned".into(), session.to_string(), "sleep 30".into(), "/work".into());
+        registry.bind_owner("sh-owned", owner.clone()).unwrap();
+        let removed = registry.remove("sh-owned").unwrap().expect("bound owner");
+        assert!(Arc::ptr_eq(&removed, &owner));
+        assert!(removed.is_cancelled());
+        assert!(matches!(registry.get("sh-owned"), Err(ShellError::NotFound)));
+        drop(permit);
+    }
+
+    #[test]
+    fn bind_owner_rejects_cross_session_ownership_without_mutation() {
+        use opencode_rk_contracts::SessionId;
+        use crate::run_owner::TurnExecutionPermit;
+
+        let registry = ShellRegistry::default();
+        let session = SessionId::new();
+        let other = SessionId::new();
+        let permit = TurnExecutionPermit::acquire(other).unwrap();
+        registry.start("sh-scope".into(), session.to_string(), "sleep 30".into(), "/work".into());
+        assert_eq!(
+            registry.bind_owner("sh-scope", permit.owner()),
+            Err(ShellError::OwnershipMismatch)
+        );
+        assert!(registry.get("sh-scope").unwrap().owner.is_none());
     }
 }

@@ -204,6 +204,9 @@ impl crate::native_config_import::ConfigWritePolicy for NativeImportPolicy {
 const LIVE_MAX_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// Connect/read timeout for live snapshot calls.
 const LIVE_TIMEOUT: Duration = Duration::from_secs(2);
+// The daemon waits up to five seconds for shell-owner settlement; leave one
+// second of transport headroom so DELETE can observe either 204 or 503.
+const SHELL_DELETE_TIMEOUT: Duration = Duration::from_secs(6);
 /// Max characters shown from the last message preview.
 const LIVE_PREVIEW_CHARS: usize = 80;
 const MAX_NATIVE_DRAFT_BYTES: usize = 32 * 1024;
@@ -864,6 +867,340 @@ mod cp28_live_keymap_tests {
         assert!(!keymap_action_enabled(&disabled, A::Complete));
         assert!(!keymap_action_enabled(&disabled, A::CycleAgent));
         assert!(!keymap_action_enabled(&disabled, A::Clear));
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod cp26_cp27_dock_producer_tests {
+    use super::*;
+    use crate::tui_entry::native_input_decoder::InputEvent;
+    use serde_json::json;
+
+    const SESSION: &str = "11111111-1111-1111-1111-111111111111";
+    const OTHER: &str = "22222222-2222-2222-2222-222222222222";
+    const T1: &str = "pty_00000000000040008000000000000001";
+    const T2: &str = "pty_00000000000040008000000000000002";
+    const T3: &str = "pty_00000000000040008000000000000003";
+
+    // CP-26: `/api/shell` is daemon-global; only the active session's real
+    // `sessionID` rows may reach the dock or its output/kill actions.
+    #[test]
+    fn cp26_dock_shell_listing_scopes_the_real_session_id_field() {
+        let value = json!({"shells": [
+            {"id": "s1", "sessionID": SESSION, "command": "mine", "status": "running"},
+            {"id": "s2", "sessionID": OTHER, "command": "other", "status": "running"}
+        ]});
+        let scoped = session_shell_listing(&value, SESSION);
+        assert_eq!(scoped["shells"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["shells"][0]["id"], "s1");
+    }
+
+    // CP-26: the same running-only projection feeds paint and actions, and the
+    /// action model's output/kill hints reach the rendered dock.
+    #[test]
+    fn cp26_dock_projection_keeps_paint_actions_and_hints_in_sync() {
+        use crate::native_dock::{DockKey, DockKeyOutcome, DockTabId};
+        use crate::native_shell::{SessionDock, ShellAction};
+        use crate::native_view::NativeView;
+
+        let value = json!({"shells": [
+            {"id": "s1", "sessionID": SESSION, "command": "alpha", "status": "running"},
+            {"id": "s2", "sessionID": SESSION, "command": "beta", "status": "running"},
+            {"id": "s3", "sessionID": SESSION, "command": "done", "status": "completed"}
+        ]});
+        let mut view = NativeView::new(120, 32);
+        let mut dock = SessionDock::new();
+        apply_shell_projection(&mut view, &mut dock, &value, &[]);
+        assert_eq!(view.live_shell_rows().len(), 3);
+        assert_eq!(dock.shells().entries().len(), 2);
+        assert_eq!(view.live_shell_selected(), Some("s1"));
+
+        dock.open(Some(DockTabId::Shell));
+        assert_eq!(dock.command("composer.shell.down"), ShellAction::Selected(1));
+        sync_shell_dock_view(&mut view, &dock);
+        assert_eq!(view.live_shell_selected(), Some("s2"));
+        assert_eq!(dock.command("composer.shell.select"), ShellAction::Output("s2".into()));
+        assert_eq!(dock.command("composer.shell.kill"), ShellAction::Kill("s2".into()));
+
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        let painted = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(painted.contains("output") && painted.contains("kill"), "{painted}");
+    }
+
+    // CP-27: parse the real upstream daemon list shape (`data[]`, camelCase
+    /// foregroundProcess) and preserve JS `??` empty-string semantics.
+    #[test]
+    fn cp27_dock_terminal_projection_uses_real_daemon_fields() {
+        let value = json!({"data": [
+            {"id": T1, "foregroundProcess": "vim", "title": "editor"},
+            {"id": T2, "foregroundProcess": null, "title": "build logs"},
+            {"id": T3, "foregroundProcess": "", "title": "empty wins"},
+            {"id": "pty_short", "title": "rejected"}
+        ]});
+        let entries = live_terminal_facts(&value).expect("real terminal list");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].label(), "vim");
+        assert_eq!(entries[1].label(), "build logs");
+        assert_eq!(entries[2].label(), "");
+        assert!(live_terminal_facts(&json!({"sessions": [{"id": SESSION}]})).is_none());
+    }
+
+    // CP-27: the production projection mounts an empty real list, paints the
+    /// New-terminal row, and retains the client-local visible identity.
+    #[test]
+    fn cp27_dock_projection_mounts_empty_list_and_keeps_client_visible_id() {
+        use crate::native_dock::{DockKey, DockKeyOutcome, DockTabId};
+        use crate::native_view::NativeView;
+
+        let mut view = NativeView::new(120, 32);
+        assert!(apply_terminal_projection(&mut view, r#"{"data":[]}"#));
+        assert!(view.dock_registered_tabs().contains(&DockTabId::Terminals));
+        assert!(apply_terminal_projection(
+            &mut view,
+            r#"{"data":[{"id":"pty_00000000000040008000000000000001","title":"editor"}]}"#,
+        ));
+        view.set_visible_terminal(Some(T1));
+        assert!(apply_terminal_projection(
+            &mut view,
+            r#"{"data":[{"id":"pty_00000000000040008000000000000001","title":"editor"}]}"#,
+        ));
+        assert_eq!(view.visible_terminal_id(), Some(T1));
+        assert!(apply_terminal_projection(&mut view, r#"{"data":[]}"#));
+        assert_eq!(view.visible_terminal_id(), None, "removed visible terminal is cleared");
+
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Terminals)
+        );
+        let painted = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(painted.contains(crate::native_dock::NEW_TERMINAL_LABEL), "{painted}");
+    }
+
+    #[test]
+    fn cp26_cp27_dock_custom_keybinds_drive_actions_and_hints() {
+        use crate::native_dock::DockTabId;
+
+        let defaults = DockKeymap::from_overrides(None);
+        assert_eq!(
+            defaults.command_for_event(DockTabId::Shell, &InputEvent::Byte(13)),
+            Some("composer.shell.select")
+        );
+        assert_eq!(
+            defaults.command_for_event(DockTabId::Shell, &InputEvent::Byte(4)),
+            Some("composer.shell.kill")
+        );
+        let keymap = DockKeymap::from_overrides(Some(&json!({
+            "composer.shell.select": "ctrl+o, x",
+            "composer.shell.kill": {"key": "x", "ctrl": true},
+            "composer.shell.down": false,
+            "composer.terminal.select": "ctrl+t"
+        })));
+        assert_eq!(keymap.shortcut("composer.shell.select").as_deref(), Some("ctrl+o"));
+        assert_eq!(keymap.shortcut("composer.shell.kill").as_deref(), Some("ctrl+x"));
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(15)),
+            Some("composer.shell.select")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(24)),
+            Some("composer.shell.kill")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(b'x')),
+            Some("composer.shell.select")
+        );
+        assert_eq!(keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(4)), None);
+        assert_eq!(keymap.command_for_event(DockTabId::Shell, &InputEvent::ArrowDown), None);
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Terminals, &InputEvent::Byte(20)),
+            Some("composer.terminal.select")
+        );
+        let function_key = DockKeymap::from_overrides(Some(&json!({
+            "composer.terminal.down": "pagedown",
+            "composer.terminal.up": {"key": "g"}
+        })));
+        assert_eq!(
+            function_key.command_for_event(DockTabId::Terminals, &InputEvent::PageDown),
+            Some("composer.terminal.down")
+        );
+        assert_eq!(
+            function_key.command_for_event(DockTabId::Terminals, &InputEvent::Byte(b'g')),
+            Some("composer.terminal.up")
+        );
+        let ctrl_return = DockKeymap::from_overrides(Some(&json!({
+            "composer.shell.select": "ctrl+return"
+        })));
+        assert_eq!(
+            ctrl_return.command_for_event(DockTabId::Shell, &InputEvent::CtrlJ),
+            Some("composer.shell.select")
+        );
+    }
+
+    #[test]
+    fn cp26_cp27_dock_keystroke_objects_tab_chords_and_invalid_unbind() {
+        use crate::native_dock::DockTabId;
+
+        let keymap = DockKeymap::from_overrides(Some(&json!({
+            "composer.shell.select": {"name": "o", "ctrl": true},
+            "composer.shell.kill": {"key": {"name": "x", "ctrl": true}},
+            "composer.shell.up": {"key": {"name": "g"}, "ctrl": true},
+            "composer.shell.down": {"name": "d", "event": "press"},
+            "composer.terminal.up": {"name": "tab", "ctrl": true},
+            "composer.terminal.down": {"key": {"name": "tab", "ctrl": true, "shift": true}},
+            "composer.terminal.select": {"name": "up", "meta": true}
+        })));
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(15)),
+            Some("composer.shell.select")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(24)),
+            Some("composer.shell.kill")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(7)),
+            Some("composer.shell.up")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(b'd')),
+            Some("composer.shell.down")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Terminals, &InputEvent::TabNext),
+            Some("composer.terminal.up")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Terminals, &InputEvent::TabPrevious),
+            Some("composer.terminal.down")
+        );
+        assert_eq!(
+            keymap.command_for_event(DockTabId::Terminals, &InputEvent::AltArrowUp),
+            Some("composer.terminal.select")
+        );
+
+        for invalid in [
+            json!(true),
+            json!(7),
+            json!({}),
+            json!({"name": 3}),
+            json!({"name": "x", "ctrl": "yes"}),
+            json!({"name": "x", "super": true}),
+            json!({"name": "x", "super": false}),
+            json!({"name": "x", "hyper": true}),
+            json!({"key": {"name": "x", "super": true}}),
+            json!({"key": {"name": "x", "hyper": true}}),
+            json!({"key": "x", "super": true}),
+            json!({"name": "x", "event": "release"}),
+            json!({"key": {"name": "x", "event": "release"}}),
+            json!({"key": "x", "event": "release"}),
+            json!(["ctrl+o", "f1"]),
+            json!("ctrl+o, f1"),
+        ] {
+            let keymap = DockKeymap::from_overrides(Some(&json!({
+                "composer.shell.select": invalid
+            })));
+            assert_eq!(keymap.shortcut("composer.shell.select"), None);
+            assert_eq!(
+                keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(13)),
+                None,
+                "invalid override must unbind the default: {invalid}"
+            );
+            assert_eq!(
+                keymap.command_for_event(DockTabId::Shell, &InputEvent::Byte(4)),
+                Some("composer.shell.kill"),
+                "invalid override must not disturb another command"
+            );
+        }
+    }
+
+    #[test]
+    fn cp26_dock_output_action_builds_real_content_dialog() {
+        let model = shell_output_dialog("printf hello", "Running", "hello\nworld");
+        assert_eq!(model.code, "printf hello");
+        assert_eq!(model.output.as_deref(), Some("hello\nworld"));
+        assert_eq!(model.output_rest.as_deref(), Some("hello\nworld"));
+        assert!(model.status.contains("Shell output"));
+        let empty = shell_output_dialog("sleep 1", "Running", "");
+        assert_eq!(empty.output, None);
+        assert!(empty.output_rest.as_deref().unwrap().contains("No captured output"));
+        assert_eq!(shell_output_page(10), (0, 64 * 1024, false));
+        assert_eq!(shell_output_page(100_000), (34_464, 64 * 1024, true));
+        assert_eq!(shell_status_detail("completed", Some(7)), "Exited · code 7");
+        assert_eq!(http_error_status("daemon returned HTTP 404 for /api/shell/x"), Some(404));
+    }
+
+    #[test]
+    fn cp27_dock_create_response_rejects_malformed_terminal_ids() {
+        assert_eq!(terminal_created_id(r#"{"data":{"id":"pty_ok"}}"#), None);
+        assert_eq!(terminal_created_id(r#"{"data":{}}"#), None);
+        assert_eq!(terminal_created_id(r#"{"data":{"id":"t1"}}"#), None);
+        assert_eq!(terminal_created_id("not-json"), None);
+        assert_eq!(
+            terminal_created_id(&serde_json::json!({"data":{"id":T1}}).to_string()).as_deref(),
+            Some(T1)
+        );
+        assert!(valid_terminal_id(T1));
+        assert!(!valid_terminal_id("pty_ok"));
+        assert!(!valid_terminal_id("pty_0000000000004000800000000000000G"));
+    }
+
+    #[test]
+    fn cp27_dock_terminal_selection_persists_per_session_and_validates_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/terminal-selection.json");
+        let mut selections = TerminalSelections::new();
+        remember_terminal_selection(&path, &mut selections, SESSION, T1);
+        remember_terminal_selection(&path, &mut selections, OTHER, T2);
+        assert_eq!(load_terminal_selections(&path), selections);
+
+        std::fs::write(
+            &path,
+            serde_json::json!({"sessions": {SESSION: "pty_short", OTHER: T2}}).to_string(),
+        )
+        .unwrap();
+        let loaded = load_terminal_selections(&path);
+        assert!(!loaded.contains_key(SESSION));
+        assert_eq!(loaded.get(OTHER).map(String::as_str), Some(T2));
+    }
+
+    #[test]
+    fn cp26_dock_projection_scrolls_selected_shell_into_painted_window() {
+        use crate::native_dock::{DockKey, DockKeyOutcome, DockTabId};
+        use crate::native_shell::SessionDock;
+        use crate::native_view::NativeView;
+
+        let value = json!({"shells": (1..=7).map(|index| json!({
+            "id": format!("s{index}"),
+            "sessionID": SESSION,
+            "command": format!("command {index}"),
+            "status": "running"
+        })).collect::<Vec<_>>()});
+        let mut view = NativeView::new(120, 32);
+        let mut dock = SessionDock::new();
+        apply_shell_projection(&mut view, &mut dock, &value, &[]);
+        dock.open(Some(DockTabId::Shell));
+        for _ in 0..6 {
+            let _ = dock.command("composer.shell.down");
+        }
+        assert_eq!(dock.shells().selected(), 6);
+        sync_shell_dock_view(&mut view, &dock);
+        view.toggle_dock();
+        assert_eq!(
+            view.dock_key(DockKey::Right, None),
+            DockKeyOutcome::Switched(DockTabId::Shell)
+        );
+        let painted = view.render_typed("draft", &[], false, &[]).join("\n");
+        assert!(painted.contains("command 7"), "{painted}");
+        assert!(!painted.contains("command 1"), "{painted}");
     }
 }
 
@@ -1614,12 +1951,23 @@ fn http_request_with_status(
         "http.request",
         serde_json::json!({"method":method,"route":route,"request_bytes":body.map_or(0,str::len),"credential_present":auth.is_some()}),
     );
-    let result = http_request_with_status_inner(origin, method, path, body, auth);
+    let result = http_request_with_status_inner(origin, method, path, body, auth, LIVE_TIMEOUT);
     crate::native_debug::event(
         "http.response",
         serde_json::json!({"method":method,"route":route,"elapsed_ms":started.elapsed().as_millis(),"ok":result.is_ok(),"status":result.as_ref().ok().map(|(_,status)|status),"response_bytes":result.as_ref().ok().map(|(body,_)|body.len())}),
     );
     result
+}
+
+fn http_request_with_status_timeout(
+    origin: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    auth: Option<&str>,
+    timeout: Duration,
+) -> Result<(String, u16), String> {
+    http_request_with_status_inner(origin, method, path, body, auth, timeout)
 }
 
 fn http_request_with_status_inner(
@@ -1628,6 +1976,7 @@ fn http_request_with_status_inner(
     path: &str,
     body: Option<&str>,
     auth: Option<&str>,
+    timeout: Duration,
 ) -> Result<(String, u16), String> {
     if path.starts_with("/api/") || path.starts_with("/auth/") {
         match auth {
@@ -1652,13 +2001,13 @@ fn http_request_with_status_inner(
         .map_err(|e| format!("daemon unreachable at {origin}: {e}"))?
         .next()
         .ok_or_else(|| format!("daemon unreachable at {origin}: could not resolve address"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, LIVE_TIMEOUT)
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("daemon unreachable at {origin}: {e}"))?;
     stream
-        .set_read_timeout(Some(LIVE_TIMEOUT))
+        .set_read_timeout(Some(timeout))
         .map_err(|e| format!("daemon unreachable at {origin}: {e}"))?;
     stream
-        .set_write_timeout(Some(LIVE_TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .map_err(|e| format!("daemon unreachable at {origin}: {e}"))?;
     let payload = body.unwrap_or("");
     let auth_line = auth
@@ -11493,6 +11842,979 @@ fn subagent_key_command(event: &native_input_decoder::InputEvent) -> &'static st
     }
 }
 
+/// CP-26: scope the daemon-global shell registry to the active session using
+/// the real `ShellRecord.sessionID` field. Older snake_case payloads remain
+/// readable, but no row without a matching session identity is admitted.
+#[cfg(feature = "native")]
+fn session_shell_listing(value: &serde_json::Value, session_id: &str) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = value
+        .get("shells")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row.get("sessionID")
+                .or_else(|| row.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                == Some(session_id)
+        })
+        .cloned()
+        .collect();
+    serde_json::json!({ "shells": rows })
+}
+
+/// Resolved `composer.shell.*` / `composer.terminal.*` bindings. Defaults are
+/// upstream's; overrides replace the whole command binding and disabled
+/// commands have no component fallback.
+#[cfg(feature = "native")]
+#[derive(Clone, Debug, Default)]
+struct DockKeymap {
+    bindings: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[cfg(feature = "native")]
+impl DockKeymap {
+    fn from_overrides(overrides: Option<&serde_json::Value>) -> Self {
+        let mut keymap = Self::default();
+        for (command, chord) in [
+            ("composer.shell.up", "up"),
+            ("composer.shell.down", "down"),
+            ("composer.shell.select", "return"),
+            ("composer.shell.kill", "ctrl+d"),
+            ("composer.terminal.up", "up"),
+            ("composer.terminal.down", "down"),
+            ("composer.terminal.select", "return"),
+        ] {
+            keymap
+                .bindings
+                .insert(command.to_owned(), vec![chord.to_owned()]);
+        }
+        let Some(object) = overrides.and_then(serde_json::Value::as_object) else {
+            return keymap;
+        };
+        for (name, value) in object {
+            let Some(command) = dock_command_name(name) else { continue; };
+            let chords = dock_binding(value);
+            keymap.bindings.insert(command.to_owned(), chords);
+        }
+        keymap
+    }
+
+    fn shortcut(&self, command: &str) -> Option<String> {
+        self.bindings
+            .get(command)
+            .and_then(|chords| chords.first())
+            .cloned()
+    }
+
+    fn command_for_event(
+        &self,
+        tab: crate::native_dock::DockTabId,
+        event: &native_input_decoder::InputEvent,
+    ) -> Option<&'static str> {
+        use crate::native_dock::DockTabId;
+        let commands: &[&str] = match tab {
+            DockTabId::Shell => &[
+                "composer.shell.up",
+                "composer.shell.down",
+                "composer.shell.select",
+                "composer.shell.kill",
+            ],
+            DockTabId::Terminals => &[
+                "composer.terminal.up",
+                "composer.terminal.down",
+                "composer.terminal.select",
+            ],
+            DockTabId::Subagents => return None,
+        };
+        commands.iter().copied().find(|command| {
+            self.bindings.get(*command).is_some_and(|chords| {
+                chords
+                    .iter()
+                    .filter_map(|chord| dock_event_for_chord(chord))
+                    .any(|candidate| dock_events_equal(candidate, event))
+            })
+        })
+    }
+}
+
+#[cfg(feature = "native")]
+fn dock_command_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "composer_shell_up" | "composer.shell.up" => "composer.shell.up",
+        "composer_shell_down" | "composer.shell.down" => "composer.shell.down",
+        "composer_shell_select" | "composer.shell.select" => "composer.shell.select",
+        "composer_shell_kill" | "composer.shell.kill" => "composer.shell.kill",
+        "composer_terminal_up" | "composer.terminal.up" => "composer.terminal.up",
+        "composer_terminal_down" | "composer.terminal.down" => "composer.terminal.down",
+        "composer_terminal_select" | "composer.terminal.select" => "composer.terminal.select",
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "native")]
+fn dock_binding(value: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+    match value {
+        Value::Bool(false) => Vec::new(),
+        Value::String(text) if text.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Value::String(text) => {
+            let mut chords = Vec::new();
+            for part in text.split(',') {
+                let Some(chord) =
+                    normalize_dock_chord(&Value::String(part.trim().to_owned()))
+                else {
+                    return Vec::new();
+                };
+                if !dock_chord_supported(&chord) {
+                    return Vec::new();
+                }
+                chords.push(chord);
+            }
+            chords
+        }
+        Value::Array(items) if items.is_empty() => Vec::new(),
+        Value::Array(items) => {
+            let mut chords = Vec::new();
+            for item in items {
+                let Some(chord) = normalize_dock_chord(item) else {
+                    return Vec::new();
+                };
+                if !dock_chord_supported(&chord) {
+                    return Vec::new();
+                }
+                chords.push(chord);
+            }
+            chords
+        }
+        _ => normalize_dock_chord(value)
+            .filter(|chord| dock_chord_supported(chord))
+            .map(|chord| vec![chord])
+            .unwrap_or_default(),
+    }
+}
+
+#[cfg(feature = "native")]
+fn dock_modifier(
+    outer: &serde_json::Map<String, serde_json::Value>,
+    inner: Option<&serde_json::Map<String, serde_json::Value>>,
+    name: &str,
+) -> Option<bool> {
+    let value = inner
+        .and_then(|object| object.get(name))
+        .or_else(|| outer.get(name));
+    match value {
+        None => Some(false),
+        Some(serde_json::Value::Bool(enabled)) => Some(*enabled),
+        Some(_) => None,
+    }
+}
+
+#[cfg(feature = "native")]
+fn dock_binding_object_representable(object: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if object.contains_key("super") || object.contains_key("hyper") {
+        return false;
+    }
+    match object.get("event") {
+        None => true,
+        Some(serde_json::Value::String(event)) => event == "press",
+        Some(_) => false,
+    }
+}
+
+#[cfg(feature = "native")]
+fn normalize_dock_chord(value: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Object(object) => {
+            if !dock_binding_object_representable(object) {
+                return None;
+            }
+            let (key, inner) = match object.get("key") {
+                Some(Value::String(key)) => (key.as_str(), None),
+                Some(Value::Object(inner)) => (
+                    inner.get("name")?.as_str()?,
+                    Some(inner as &serde_json::Map<String, Value>),
+                ),
+                None => (object.get("name")?.as_str()?, None),
+                _ => return None,
+            };
+            if inner.is_some_and(|inner| !dock_binding_object_representable(inner)) {
+                return None;
+            }
+            let ctrl = dock_modifier(object, inner, "ctrl")?;
+            let shift = dock_modifier(object, inner, "shift")?;
+            let alt = dock_modifier(object, inner, "alt")?
+                || dock_modifier(object, inner, "meta")?;
+            let mut parts = Vec::new();
+            if ctrl {
+                parts.push("ctrl".to_owned());
+            }
+            if shift {
+                parts.push("shift".to_owned());
+            }
+            if alt {
+                parts.push("alt".to_owned());
+            }
+            parts.push(key.trim().to_owned());
+            parts.join("+")
+        }
+        _ => return None,
+    };
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut keys = Vec::new();
+    for part in text.split('+') {
+        let raw = part.trim();
+        match raw.to_ascii_lowercase().as_str() {
+            "" => {}
+            "ctrl" | "control" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "meta" | "option" => alt = true,
+            "super" | "hyper" | "command" | "cmd" => return None,
+            "enter" => keys.push("return".to_owned()),
+            "esc" => keys.push("escape".to_owned()),
+            "pageup" => keys.push("pageup".to_owned()),
+            "pagedown" => keys.push("pagedown".to_owned()),
+            "home" => keys.push("home".to_owned()),
+            "end" => keys.push("end".to_owned()),
+            "up" => keys.push("up".to_owned()),
+            "down" => keys.push("down".to_owned()),
+            "left" => keys.push("left".to_owned()),
+            "right" => keys.push("right".to_owned()),
+            "tab" => keys.push("tab".to_owned()),
+            "return" => keys.push("return".to_owned()),
+            "escape" => keys.push("escape".to_owned()),
+            _ if raw.chars().count() == 1 && !raw.chars().any(char::is_control) => {
+                keys.push(raw.to_owned());
+            }
+            _ => keys.push(raw.to_ascii_lowercase()),
+        }
+    }
+    if keys.len() != 1 {
+        return None;
+    }
+    let mut out = String::new();
+    if ctrl {
+        out.push_str("ctrl+");
+    }
+    if shift {
+        out.push_str("shift+");
+    }
+    if alt {
+        out.push_str("alt+");
+    }
+    out.push_str(&keys[0]);
+    Some(out)
+}
+
+/// Resolve every representable native key form, including plain characters,
+/// navigation/function keys, modified arrows, and control bytes. F1-F12 are not
+/// representable because the current decoder has no such events.
+#[cfg(feature = "native")]
+fn dock_events_equal(
+    candidate: native_input_decoder::InputEvent,
+    event: &native_input_decoder::InputEvent,
+) -> bool {
+    use native_input_decoder::InputEvent;
+    candidate == *event
+        || (matches!(&candidate, InputEvent::Byte(13)) && matches!(event, InputEvent::Byte(10)))
+        || (matches!(&candidate, InputEvent::CtrlJ) && matches!(event, InputEvent::Byte(10)))
+}
+
+#[cfg(feature = "native")]
+fn dock_event_for_chord(chord: &str) -> Option<native_input_decoder::InputEvent> {
+    use native_input_decoder::InputEvent;
+    if chord == "ctrl+j" {
+        return Some(InputEvent::CtrlJ);
+    }
+    let mut parts = chord.split('+');
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut key = None;
+    for part in parts {
+        match part {
+            "ctrl" => ctrl = true,
+            "shift" => shift = true,
+            "alt" => alt = true,
+            _ if key.is_none() => key = Some(part),
+            _ => return None,
+        }
+    }
+    let key = key?;
+    Some(match key {
+        "up" if alt && shift => InputEvent::AltShiftArrowUp,
+        "down" if alt && shift => InputEvent::AltShiftArrowDown,
+        "up" if alt => InputEvent::AltArrowUp,
+        "down" if alt => InputEvent::AltArrowDown,
+        "up" if !ctrl && !shift => InputEvent::ArrowUp,
+        "down" if !ctrl && !shift => InputEvent::ArrowDown,
+        "left" if !ctrl && !shift && !alt => InputEvent::ArrowLeft,
+        "right" if !ctrl && !shift && !alt => InputEvent::ArrowRight,
+        "return" if ctrl => InputEvent::CtrlJ,
+        "return" if shift => InputEvent::ShiftEnter,
+        "return" if alt => InputEvent::AltEnter,
+        "return" if !ctrl && !shift => InputEvent::Byte(13),
+        "escape" if !ctrl && !shift && !alt => InputEvent::Escape,
+        "tab" if ctrl && shift && !alt => InputEvent::TabPrevious,
+        "tab" if ctrl && !shift && !alt => InputEvent::TabNext,
+        "tab" if shift && !ctrl && !alt => InputEvent::AgentCycle,
+        "tab" if !ctrl && !shift && !alt => InputEvent::Byte(9),
+        "pageup" if !ctrl && !shift && !alt => InputEvent::PageUp,
+        "pagedown" if !ctrl && !shift && !alt => InputEvent::PageDown,
+        "home" if !ctrl && !shift && !alt => InputEvent::Home,
+        "end" if !ctrl && !shift && !alt => InputEvent::End,
+        _ if key.chars().count() == 1 && key.is_ascii() => {
+            let byte = key.as_bytes()[0];
+            if ctrl && !shift && !alt && byte.is_ascii_alphabetic() {
+                InputEvent::Byte(byte.to_ascii_lowercase() - b'a' + 1)
+            } else if !ctrl && !alt {
+                InputEvent::Byte(if shift { byte.to_ascii_uppercase() } else { byte })
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "native")]
+fn dock_chord_supported(chord: &str) -> bool {
+    dock_event_for_chord(chord).is_some()
+}
+
+#[cfg(feature = "native")]
+fn valid_shell_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Recent shell-output page geometry, matching upstream's 64 KiB viewer.
+#[cfg(feature = "native")]
+fn shell_output_page(size: u64) -> (u64, u64, bool) {
+    const PAGE_BYTES: u64 = 64 * 1024;
+    let start = size.saturating_sub(PAGE_BYTES);
+    (start, PAGE_BYTES, start > 0)
+}
+
+/// Fetch the real daemon output route and normalize it for the content viewer.
+#[cfg(feature = "native")]
+fn fetch_shell_output(origin: &str, id: &str, auth: Option<&str>) -> Result<String, String> {
+    if !valid_shell_id(id) {
+        return Err("invalid shell id".to_owned());
+    }
+    // Upstream first reads at MAX_SAFE_INTEGER to learn the current size, then
+    // pages the recent 64 KiB tail rather than showing only the first MiB.
+    let head_path = format!("/api/shell/{id}/output?cursor=18446744073709551615&limit=1");
+    let head_body = http_request(origin, "GET", &head_path, None, auth)?;
+    let head: serde_json::Value = serde_json::from_str(&head_body)
+        .map_err(|error| format!("invalid shell output response: {error}"))?;
+    let size = head
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "shell output response missing size".to_owned())?;
+    let (start, limit, omitted) = shell_output_page(size);
+    let path = format!("/api/shell/{id}/output?cursor={start}&limit={limit}");
+    let body = http_request(origin, "GET", &path, None, auth)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| format!("invalid shell output response: {error}"))?;
+    let output = value
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "shell output response missing output".to_owned())?;
+    let text = crate::native_transcript::strip_ansi(output)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    Ok(if omitted {
+        format!("[earlier output omitted]\n{text}")
+    } else {
+        text
+    })
+}
+
+const SHELL_OUTPUT_POLL_MS: u64 = 1000;
+
+#[cfg(feature = "native")]
+struct ShellOutputView {
+    id: String,
+    origin: String,
+    command: String,
+    output: String,
+    detail: String,
+    next_poll_ms: u64,
+}
+
+/// Reuse the native content viewer for real shell output. Plain output is put
+/// in `output_rest` because the execute renderer's plain-text channel is that
+/// field; `output` remains populated for copy-output.
+#[cfg(feature = "native")]
+fn shell_output_dialog(
+    command: &str,
+    detail: &str,
+    output: &str,
+) -> crate::tui_entry::native_turn::native_tool_rows::ExecuteDialog {
+    let empty = output.trim().is_empty();
+    let shown = if empty {
+        "No captured output. Output redirected to files is not shown here.".to_owned()
+    } else {
+        output.to_owned()
+    };
+    let lines = command.lines().count().max(output.lines().count()).max(1);
+    crate::tui_entry::native_turn::native_tool_rows::ExecuteDialog {
+        status: format!("Shell output · {detail}"),
+        failed: false,
+        code: command.to_owned(),
+        output: (!empty).then(|| output.to_owned()),
+        output_json: None,
+        output_rest: Some(shown),
+        digits: lines.to_string().len().max(1),
+    }
+}
+
+#[cfg(feature = "native")]
+fn http_error_status(error: &str) -> Option<u16> {
+    let rest = error.split("HTTP ").nth(1)?;
+    rest.get(..3)?.parse().ok()
+}
+
+#[cfg(feature = "native")]
+fn fetch_shell_status(
+    origin: &str,
+    id: &str,
+    auth: Option<&str>,
+) -> Result<(String, Option<u32>), String> {
+    if !valid_shell_id(id) {
+        return Err("invalid shell id".to_owned());
+    }
+    let body = http_request(origin, "GET", &format!("/api/shell/{id}"), None, auth)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| format!("invalid shell status response: {error}"))?;
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "shell status response missing status".to_owned())?
+        .to_owned();
+    let exit_code = value
+        .get("exitCode")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|code| u32::try_from(code).ok());
+    Ok((status, exit_code))
+}
+
+#[cfg(feature = "native")]
+fn shell_status_detail(status: &str, exit_code: Option<u32>) -> String {
+    match status {
+        "running" => "Running".to_owned(),
+        "completed" | "exited" => exit_code.map_or_else(
+            || "Exited".to_owned(),
+            |code| format!("Exited · code {code}"),
+        ),
+        other => other.to_owned(),
+    }
+}
+
+#[cfg(feature = "native")]
+fn shell_output_view_matches(
+    view: &crate::native_view::NativeView,
+    state: &ShellOutputView,
+) -> bool {
+    if view.dialogs.open_kind() != Some(crate::native_view_dialogs::DialogKind::Execute) {
+        return false;
+    }
+    let expected = (!state.output.trim().is_empty()).then(|| state.output.clone());
+    view.dialogs.execute_copy_text(false) == expected
+}
+
+/// Replace only our execute viewer, preserving the operator's scroll offset or
+/// bottom-follow position across live updates.
+#[cfg(feature = "native")]
+fn replace_shell_output_dialog(
+    view: &mut crate::native_view::NativeView,
+    command: &str,
+    detail: &str,
+    output: &str,
+) -> bool {
+    let modal = view.modal_presentation();
+    let width = usize::from(modal.content_width);
+    let height = view.modal_content_height();
+    let (current, max) = view.dialogs.execute_scroll_state(width, height);
+    let follow = current >= max;
+    view.dialogs.close();
+    let model = shell_output_dialog(command, detail, output);
+    if view.dialogs.open_execute(model).is_err() {
+        return false;
+    }
+    if follow {
+        view.dialogs.set_execute_scroll(usize::MAX);
+    } else {
+        view.dialogs.set_execute_scroll(current);
+    }
+    true
+}
+
+#[cfg(feature = "native")]
+fn open_shell_output(
+    view: &mut crate::native_view::NativeView,
+    origin: &str,
+    id: &str,
+    auth: Option<&str>,
+    toast: &mut crate::native_toast::Toast,
+    now_ms: u64,
+) -> Option<ShellOutputView> {
+    let Some(entry) = view
+        .live_shell_rows()
+        .iter()
+        .find(|entry| entry.id == id)
+        .cloned()
+    else {
+        toast.show(crate::native_toast::ToastOptions::new(
+            crate::native_toast::ToastVariant::Error,
+            format!("Unable to load shell {id}"),
+        ));
+        return None;
+    };
+    let (status, exit_code) = match fetch_shell_status(origin, &id, auth) {
+        Ok(status) => status,
+        Err(error) => {
+            let message = if http_error_status(&error) == Some(404) {
+                "Shell output is no longer available.".to_owned()
+            } else {
+                format!("Unable to read shell output: {error}")
+            };
+            toast.show(crate::native_toast::ToastOptions::new(
+                crate::native_toast::ToastVariant::Error,
+                message,
+            ));
+            return None;
+        }
+    };
+    let output = match fetch_shell_output(origin, &id, auth) {
+        Ok(output) => output,
+        Err(error) => {
+            toast.show(crate::native_toast::ToastOptions::new(
+                crate::native_toast::ToastVariant::Error,
+                format!("Unable to read shell output: {error}"),
+            ));
+            return None;
+        }
+    };
+    let detail = shell_status_detail(&status, exit_code);
+    if !replace_shell_output_dialog(view, &entry.command, &detail, &output) {
+        return None;
+    }
+    Some(ShellOutputView {
+        id: id.to_owned(),
+        origin: origin.to_owned(),
+        command: entry.command,
+        output,
+        detail,
+        next_poll_ms: now_ms.saturating_add(SHELL_OUTPUT_POLL_MS),
+    })
+}
+
+/// Poll status and output while the viewer is open. A 404 closes the viewer;
+/// transient failures remain retryable; exited shells are drained until removed.
+#[cfg(feature = "native")]
+fn poll_shell_output(
+    view: &mut crate::native_view::NativeView,
+    state: &mut ShellOutputView,
+    auth: Option<&str>,
+    toast: &mut crate::native_toast::Toast,
+    now_ms: u64,
+) -> bool {
+    if now_ms < state.next_poll_ms {
+        return true;
+    }
+    state.next_poll_ms = now_ms.saturating_add(SHELL_OUTPUT_POLL_MS);
+    let mut detail = state.detail.clone();
+    let mut output = state.output.clone();
+    let mut changed = false;
+    match fetch_shell_status(&state.origin, &state.id, auth) {
+        Ok((status, exit_code)) => {
+            let next_detail = shell_status_detail(&status, exit_code);
+            changed |= next_detail != state.detail;
+            detail = next_detail;
+            match fetch_shell_output(&state.origin, &state.id, auth) {
+                Ok(next_output) => {
+                    changed |= next_output != state.output;
+                    output = next_output;
+                }
+                Err(error) => {
+                    detail = "Unable to read shell output. Retrying…".to_owned();
+                    changed = true;
+                    crate::native_debug::event(
+                        "shell.output.poll.error",
+                        serde_json::json!({"id": state.id, "error": error}),
+                    );
+                }
+            }
+        }
+        Err(error) if http_error_status(&error) == Some(404) => {
+            view.dialogs.close();
+            toast.show(crate::native_toast::ToastOptions::new(
+                crate::native_toast::ToastVariant::Error,
+                "Shell output is no longer available.",
+            ));
+            return false;
+        }
+        Err(error) => {
+            detail = "Unable to read shell status. Retrying…".to_owned();
+            changed = true;
+            crate::native_debug::event(
+                "shell.output.poll.error",
+                serde_json::json!({"id": state.id, "error": error}),
+            );
+        }
+    }
+    state.detail = detail;
+    state.output = output;
+    if changed {
+        replace_shell_output_dialog(view, &state.command, &state.detail, &state.output);
+    }
+    true
+}
+
+/// Execute one resolved shell command for keyboard or pointer-up.
+#[cfg(feature = "native")]
+fn dispatch_shell_command(
+    view: &mut crate::native_view::NativeView,
+    shell_dock: &mut crate::native_shell::SessionDock,
+    origin: &str,
+    command: &str,
+    auth: Option<&str>,
+    toast: &mut crate::native_toast::Toast,
+    shell_scan_at_ms: &mut u64,
+    shell_output_view: &mut Option<ShellOutputView>,
+    now_ms: u64,
+) {
+    shell_dock.open(Some(crate::native_dock::DockTabId::Shell));
+    match shell_dock.command(command) {
+        crate::native_shell::ShellAction::Output(id) => {
+            *shell_output_view = open_shell_output(view, origin, &id, auth, toast, now_ms);
+        }
+        crate::native_shell::ShellAction::Kill(id) => {
+            if !valid_shell_id(&id) {
+                toast.show(crate::native_toast::ToastOptions::new(
+                    crate::native_toast::ToastVariant::Error,
+                    format!("Unable to kill shell {id}: invalid shell id"),
+                ));
+            } else {
+                match http_request_with_status_timeout(
+                    origin,
+                    "DELETE",
+                    &format!("/api/shell/{id}"),
+                    None,
+                    auth,
+                    SHELL_DELETE_TIMEOUT,
+                ) {
+                    Ok(_) => *shell_scan_at_ms = 0,
+                    Err(error) => toast.show(crate::native_toast::ToastOptions::new(
+                        crate::native_toast::ToastVariant::Error,
+                        format!("Unable to kill shell {id}: {error}"),
+                    )),
+                }
+            }
+        }
+        crate::native_shell::ShellAction::CloseComposer => view.toggle_dock(),
+        crate::native_shell::ShellAction::Selected(_) | crate::native_shell::ShellAction::None => {}
+    }
+    sync_shell_dock_view(view, shell_dock);
+}
+
+/// Mirror the action model's selected shell, scroll window and resolved hints
+/// into the one `NativeView` dock that actually paints.
+#[cfg(feature = "native")]
+fn sync_shell_dock_view(
+    view: &mut crate::native_view::NativeView,
+    shell_dock: &crate::native_shell::SessionDock,
+) {
+    let selected = shell_dock
+        .shells()
+        .selected_entry()
+        .map(|entry| entry.id.clone());
+    view.set_live_shell_selected(selected.as_deref());
+    view.set_live_shell_scroll_top(shell_dock.shells().scroll_top());
+    let hints = shell_dock.shells().hints(shell_dock.shortcuts());
+    view.set_live_shell_hints(hints);
+}
+
+/// CP-26: one production projection shared by the live `/api/shell` scan and
+/// its regression tests. Paint and output/kill actions consume the same
+/// running-only entries and selection.
+#[cfg(feature = "native")]
+fn apply_shell_projection(
+    view: &mut crate::native_view::NativeView,
+    shell_dock: &mut crate::native_shell::SessionDock,
+    value: &serde_json::Value,
+    live_shells: &[crate::native_shell::BackgroundShell],
+) {
+    let Ok(entries) = crate::native_shell::parse_live_shell_entries(value) else { return; };
+    shell_dock.set_shells(entries.clone());
+    view.set_live_shell_rows(entries, live_shells);
+    sync_shell_dock_view(view, shell_dock);
+}
+
+/// Exact upstream terminal identity: `pty_` plus 32 lowercase hex chars.
+#[cfg(feature = "native")]
+fn valid_terminal_id(id: &str) -> bool {
+    id.len() == 36
+        && id.starts_with("pty_")
+        && id[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(feature = "native")]
+type TerminalSelections = std::collections::BTreeMap<String, String>;
+
+#[cfg(feature = "native")]
+const MAX_TERMINAL_SELECTIONS: usize = 128;
+#[cfg(feature = "native")]
+const MAX_TERMINAL_SELECTION_BYTES: usize = 64 * 1024;
+
+/// Load the client-local per-session selection store. Invalid rows are skipped
+/// independently; the file and map are bounded.
+#[cfg(feature = "native")]
+fn load_terminal_selections(path: &std::path::Path) -> TerminalSelections {
+    let Some(text) = crate::native_ui_preferences::read_bounded(
+        path,
+        MAX_TERMINAL_SELECTION_BYTES,
+        "terminal selection",
+    )
+    .ok()
+    .flatten() else {
+        return TerminalSelections::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return TerminalSelections::new();
+    };
+    let Some(rows) = value.get("sessions").and_then(serde_json::Value::as_object) else {
+        return TerminalSelections::new();
+    };
+    rows.iter()
+        .take(MAX_TERMINAL_SELECTIONS)
+        .filter_map(|(session, terminal)| {
+            session.parse::<opencode_rk_contracts::SessionId>().ok()?;
+            let terminal = terminal.as_str()?;
+            valid_terminal_id(terminal).then(|| (session.clone(), terminal.to_owned()))
+        })
+        .collect()
+}
+
+/// Atomically persist the bounded client-local selection map beside `kv.json`.
+#[cfg(feature = "native")]
+fn persist_terminal_selections(
+    path: &std::path::Path,
+    selections: &TerminalSelections,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or("terminal selection parent unavailable")?;
+    std::fs::create_dir_all(parent).map_err(|error| format!("unable to create terminal selection directory: {error}"))?;
+    let bounded: TerminalSelections = selections
+        .iter()
+        .take(MAX_TERMINAL_SELECTIONS)
+        .map(|(session, terminal)| (session.clone(), terminal.clone()))
+        .collect();
+    let bytes = serde_json::json!({"sessions": bounded}).to_string();
+    if bytes.len() > MAX_TERMINAL_SELECTION_BYTES {
+        return Err("terminal selection exceeds size limit".into());
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".terminal-selection.{}.{nonce}.tmp",
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| format!("unable to create terminal selection temp file: {error}"))?;
+    file.write_all(bytes.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("unable to write terminal selection: {error}"))?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        std::fs::remove_file(path).map_err(|error| format!("unable to replace terminal selection: {error}"))?;
+    }
+    std::fs::rename(&temporary, path)
+        .map_err(|error| format!("unable to publish terminal selection: {error}"))?;
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+fn remember_terminal_selection(
+    path: &std::path::Path,
+    selections: &mut TerminalSelections,
+    session: &str,
+    terminal: &str,
+) {
+    selections.insert(session.to_owned(), terminal.to_owned());
+    while selections.len() > MAX_TERMINAL_SELECTIONS {
+        if selections.pop_first().is_none() {
+            break;
+        }
+    }
+    if let Err(error) = persist_terminal_selections(path, selections) {
+        crate::native_debug::event(
+            "terminal.selection.persist.error",
+            serde_json::json!({"session_id": session, "error": error}),
+        );
+    }
+}
+
+/// CP-27: parse the real upstream persistent-PTY list response. `data[]` is
+/// the daemon contract; no `sessions[].terminals` field is invented. Labels
+/// follow JS `??` semantics, so an empty foreground process is a real value.
+#[cfg(feature = "native")]
+fn live_terminal_facts(value: &serde_json::Value) -> Option<Vec<crate::native_dock::TerminalEntry>> {
+    use crate::native_dock::TerminalEntry;
+
+    let rows = value.get("data")?.as_array()?;
+    let safe_id = |row: &serde_json::Value| -> Option<String> {
+        let id = row.get("id")?.as_str()?;
+        if !valid_terminal_id(id) {
+            return None;
+        }
+        Some(id.to_owned())
+    };
+    let safe_label = |row: &serde_json::Value, field: &str, alias: &str| -> Option<String> {
+        row.get(field)
+            .or_else(|| row.get(alias))
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.chars().any(char::is_control))
+            .map(|text| text.chars().take(512).collect())
+    };
+    Some(
+        rows.iter()
+            .take(256)
+            .filter_map(|row| {
+                let id = safe_id(row)?;
+                let foreground_process = safe_label(row, "foregroundProcess", "foreground_process");
+                let title = safe_label(row, "title", "title");
+                Some(TerminalEntry::new(id, foreground_process, title))
+            })
+            .collect(),
+    )
+}
+
+/// Apply one real terminal-list body. The visible id is client-local and is
+/// retained across unchanged polls; removed records clear it.
+#[cfg(feature = "native")]
+fn apply_terminal_projection(
+    view: &mut crate::native_view::NativeView,
+    body: &str,
+) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { return false; };
+    let Some(entries) = live_terminal_facts(&value) else { return false; };
+    let visible = view.visible_terminal_id().map(str::to_owned);
+    view.set_terminals_available(true);
+    view.set_terminals(entries, visible.as_deref());
+    true
+}
+
+/// Upstream `newTerminal` payload (`session-terminals.tsx:102-110`).
+#[cfg(feature = "native")]
+fn terminal_create_body(directory: Option<&str>) -> String {
+    let mut body = serde_json::json!({ "args": [], "title": "Terminal", "env": {} });
+    if let Some(directory) = directory.filter(|directory| {
+        !directory.is_empty() && directory.len() <= 4096 && !directory.chars().any(char::is_control)
+    }) {
+        body["cwd"] = serde_json::json!(directory);
+    }
+    body.to_string()
+}
+
+/// Terminal id returned by the real create endpoint's `data` record.
+#[cfg(feature = "native")]
+fn terminal_created_id(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let id = value.get("data")?.get("id")?.as_str()?;
+    valid_terminal_id(id).then(|| id.to_owned())
+}
+
+/// Execute one resolved terminal command for keyboard or pointer-up. Terminal
+/// selection is client-local and persisted per session, matching upstream.
+#[cfg(feature = "native")]
+fn dispatch_terminal_command(
+    view: &mut crate::native_view::NativeView,
+    live: &Option<LiveSnapshot>,
+    command: &str,
+    auth: Option<&str>,
+    toast: &mut crate::native_toast::Toast,
+    terminal_scan_at_ms: &mut u64,
+    terminal_selection_path: &std::path::Path,
+    terminal_selections: &mut TerminalSelections,
+) {
+    let Some(selection) = view.dock_terminal_command(command) else {
+        return;
+    };
+    let Some(snapshot) = live.as_ref() else {
+        view.terminal_failure();
+        if let Some(message) = view.take_terminal_toast() {
+            toast.show(crate::native_toast::ToastOptions::new(
+                crate::native_toast::ToastVariant::Error,
+                message,
+            ));
+        }
+        return;
+    };
+    let session = snapshot.session_id.clone();
+    match selection.effect {
+        crate::native_dock::TerminalEffect::Select(id) => {
+            view.set_visible_terminal(Some(&id));
+            remember_terminal_selection(
+                terminal_selection_path,
+                terminal_selections,
+                &session,
+                &id,
+            );
+        }
+        crate::native_dock::TerminalEffect::Create => {
+            let path = format!(
+                "/api/experimental/session/{}/terminal",
+                snapshot.session_id
+            );
+            let body = terminal_create_body(snapshot.directory.as_deref());
+            match http_request(&snapshot.origin, "POST", &path, Some(&body), auth) {
+                Ok(body) => match terminal_created_id(&body) {
+                    Some(id) => {
+                        view.set_visible_terminal(Some(&id));
+                        remember_terminal_selection(
+                            terminal_selection_path,
+                            terminal_selections,
+                            &session,
+                            &id,
+                        );
+                        *terminal_scan_at_ms = 0;
+                    }
+                    None => view.terminal_failure(),
+                },
+                Err(_) => view.terminal_failure(),
+            }
+        }
+        crate::native_dock::TerminalEffect::Noop => {}
+    }
+    if let Some(message) = view.take_terminal_toast() {
+        toast.show(crate::native_toast::ToastOptions::new(
+            crate::native_toast::ToastVariant::Error,
+            message,
+        ));
+    }
+}
+
 /// CP-28: the live footer shortcut hints (`prompt/footer.tsx:99-120`). Both
 /// chords ARE dispatched live: `command.palette.show` on the hardcoded Ctrl-P
 /// byte (`16 =>` in the input loop) and `agent.cycle` on
@@ -11665,6 +12987,8 @@ fn native_loop(
     // Persisted stores live under the same data dir the rest of the TUI uses.
     let state_path = data_dir.join("state/kv.json");
     let tabs_path = data_dir.join("state/tabs.json");
+    let terminal_selection_path = data_dir.join("state/terminal-selection.json");
+    let mut terminal_selections = load_terminal_selections(&terminal_selection_path);
     // One bounded client-side roster backs both tab presentations.  It is
     // deliberately initialized from the authenticated startup binding; later
     // routes may add sessions without replacing this state machine.
@@ -12207,6 +13531,18 @@ fn native_loop(
     // `KeymapDefaults::upstream()` and preserves the frozen default keymap.
     let keymap_defaults =
         crate::native_ui_preferences::keymap_defaults(preferences.keybinds.as_ref());
+    // CP-26/CP-27: resolve customized dock command bindings once. Hints and
+    // dispatch share this table; disabled commands have no physical-key fallback.
+    let dock_keymap = DockKeymap::from_overrides(preferences.keybinds.as_ref());
+    let shell_shortcuts = crate::native_shell::ShellShortcuts {
+        select: dock_keymap.shortcut("composer.shell.select"),
+        kill: dock_keymap.shortcut("composer.shell.kill"),
+    };
+    let mut shell_dock = crate::native_shell::SessionDock::new();
+    shell_dock.set_shortcuts(shell_shortcuts.clone());
+    let mut shell_output_view: Option<ShellOutputView> = None;
+    let mut terminal_scan_at_ms = 0u64;
+    let mut dock_session: Option<String> = None;
     // SIDE-12: the getting-started box shows only while the connection list
     // is known AND no provider is connected (`footer.tsx:18-23`). The bounded
     // native credential store (`auth.json`, the document the daemon's
@@ -12560,6 +13896,40 @@ fn native_loop(
         view.set_active_session_id(
             live.as_ref().map_or("", |snapshot| snapshot.session_id.as_str()),
         );
+        let active_dock_session = live.as_ref().map(|snapshot| snapshot.session_id.clone());
+        if dock_session.as_deref() != active_dock_session.as_deref() {
+            // One atomic client transition: no shell/terminal row, cursor, hint,
+            // mounted tab or open dock from the previous session survives.
+            view.clear_session_dock_state();
+            shell_dock = crate::native_shell::SessionDock::new();
+            shell_dock.set_shortcuts(shell_shortcuts.clone());
+            live_shells.clear();
+            shell_output_view = None;
+            shell_scan_at_ms = 0;
+            terminal_scan_at_ms = 0;
+            dock_session = active_dock_session;
+            if let Some(session) = live.as_ref().map(|snapshot| snapshot.session_id.as_str()) {
+                view.set_visible_terminal(
+                    terminal_selections.get(session).map(String::as_str),
+                );
+            }
+            needs_paint = true;
+        }
+        let dock_now_ms = animation_start.now_ms() as u64;
+        if shell_output_view
+            .as_ref()
+            .is_some_and(|state| !shell_output_view_matches(&view, state))
+        {
+            shell_output_view = None;
+        }
+        if let Some(state) = shell_output_view.as_mut() {
+            if dock_now_ms >= state.next_poll_ms
+                && !poll_shell_output(&mut view, state, auth, &mut toast, dock_now_ms)
+            {
+                shell_output_view = None;
+            }
+            needs_paint = true;
+        }
         // DIALOG-20: a captured panic opens the full-screen crash surface on
         // the next frame (`app.tsx:467` reports renderer teardown failures
         // into the same ErrorComponent). The dark palette is upstream's safe
@@ -12593,6 +13963,7 @@ fn native_loop(
                 shell_scan_at_ms = shell_now.saturating_add(crate::native_shell::SHELL_POLL_INTERVAL_MS);
                 if let Ok(body) = http_request(&snapshot.origin, "GET", "/api/shell", None, auth) {
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                        let value = session_shell_listing(&value, &snapshot.session_id);
                         // TOOL-006: hold the collected shells across frames and
                         // drive each one through its own cadence state machine
                         // (`index.tsx:3071-3083`); the daemon list is the
@@ -12657,12 +14028,40 @@ fn native_loop(
                                 );
                             }
                         }
-                        // The painted seam: the dock's Shell tab reads the
-                        // live rows (command + status + output tail) that this
-                        // scan just advanced.
-                        if let Ok(entries) = crate::native_shell::parse_live_shell_entries(&value) {
-                            view.set_live_shell_rows(entries, &live_shells);
+                        // The painted seam and the output/kill action model
+                        // consume the same scoped running-only projection.
+                        apply_shell_projection(&mut view, &mut shell_dock, &value, &live_shells);
+                    }
+                }
+            }
+            if let Some(snapshot) = live.as_ref() {
+                if shell_now >= terminal_scan_at_ms {
+                    terminal_scan_at_ms =
+                        shell_now.saturating_add(crate::native_shell::SHELL_POLL_INTERVAL_MS);
+                    let path = format!(
+                        "/api/experimental/session/{}/terminal",
+                        snapshot.session_id
+                    );
+                    match http_request(&snapshot.origin, "GET", &path, None, auth) {
+                        Ok(body) => {
+                            let before = view.visible_terminal_id().map(str::to_owned);
+                            if apply_terminal_projection(&mut view, &body)
+                                && before.is_some()
+                                && view.visible_terminal_id().is_none()
+                            {
+                                terminal_selections.remove(&snapshot.session_id);
+                                if let Err(error) = persist_terminal_selections(
+                                    &terminal_selection_path,
+                                    &terminal_selections,
+                                ) {
+                                    crate::native_debug::event(
+                                        "terminal.selection.persist.error",
+                                        serde_json::json!({"session_id": snapshot.session_id, "error": error}),
+                                    );
+                                }
+                            }
                         }
+                        Err(_) => view.set_terminals_available(false),
                     }
                 }
             }
@@ -15793,6 +17192,44 @@ fn native_loop(
             && matches!(dialog, native_setup::Dialog::None)
             && import_dialog.as_ref().is_none_or(|import| !import.is_open())
         {
+            if let (Some(tab), Some(command)) = (
+                view.dock_active_tab(),
+                view
+                    .dock_active_tab()
+                    .and_then(|tab| dock_keymap.command_for_event(tab, &event)),
+            ) {
+                match tab {
+                    crate::native_dock::DockTabId::Shell => {
+                        let origin = live
+                            .as_ref()
+                            .map_or(daemon_origin.unwrap_or(""), |snapshot| snapshot.origin.as_str());
+                        dispatch_shell_command(
+                            &mut view,
+                            &mut shell_dock,
+                            origin,
+                            command,
+                            auth,
+                            &mut toast,
+                            &mut shell_scan_at_ms,
+                            &mut shell_output_view,
+                            animation_start.now_ms() as u64,
+                        );
+                    }
+                    crate::native_dock::DockTabId::Terminals => dispatch_terminal_command(
+                        &mut view,
+                        &live,
+                        command,
+                        auth,
+                        &mut toast,
+                        &mut terminal_scan_at_ms,
+                        &terminal_selection_path,
+                        &mut terminal_selections,
+                    ),
+                    crate::native_dock::DockTabId::Subagents => {}
+                }
+                needs_paint = true;
+                continue;
+            }
             match &event {
                 native_input_decoder::InputEvent::Escape => {
                     let result = view.dock_key(crate::native_dock::DockKey::Escape, live.as_ref().and_then(|s| s.parent_session_id.as_deref()));
@@ -16838,6 +18275,23 @@ fn native_loop(
                         // only on a fresh move (scroll/resize/mutation).
                         last_pointer = Some((x, y));
                         if view.dock_hover(x, y, &draft) {
+                            // Shell hover changes the same action-model cursor
+                            // that Enter/Ctrl+D use; mirror it immediately so the
+                            // next key cannot target a different row than paint.
+                            if view.dock_active_tab() == Some(crate::native_dock::DockTabId::Shell) {
+                                let selected = view.live_shell_selected().map(str::to_owned);
+                                if let Some(id) = selected {
+                                    if let Some(index) = shell_dock
+                                        .shells()
+                                        .entries()
+                                        .iter()
+                                        .position(|entry| entry.id == id)
+                                    {
+                                        let _ = shell_dock.hover(index);
+                                        sync_shell_dock_view(&mut view, &shell_dock);
+                                    }
+                                }
+                            }
                             needs_paint = true;
                         }
                         // Whole-card user-message hover: record the raw
@@ -17574,18 +19028,64 @@ fn native_loop(
                     needs_paint = true;
                     continue;
                 }
-                // The dock paints exactly one pointer target (the right-aligned
-                // `esc`), and only while open. Admit it before the footer label
-                // so the two surfaces can never share a cell.
-                if kind == 0 && modifiers == 0 && !help_open
+                // Dock pointer-up: esc closes, Shell rows open real output,
+                // and Terminals rows select/create. Admit it before the footer
+                // label so the two surfaces can never share a cell.
+                if kind == 2 && modifiers == 0 && !help_open
                     && !view.command_palette_open()
                     && !permission_editor.open && !appearance.open
                     && matches!(dialog, native_setup::Dialog::None)
                     && import_dialog.as_ref().is_none_or(|import| !import.is_open())
-                    && view.dock_click(x, y)
                 {
-                    needs_paint = true;
-                    continue;
+                    let click = view.dock_click(x, y, &draft);
+                    if click != crate::native_view::DockClick::None {
+                        match click {
+                        crate::native_view::DockClick::None => {},
+                        crate::native_view::DockClick::Close => {}
+                        crate::native_view::DockClick::ShellOutput => {
+                            let selected = view.live_shell_selected().map(str::to_owned);
+                            if let Some(id) = selected {
+                                if let Some(index) = shell_dock
+                                    .shells()
+                                    .entries()
+                                    .iter()
+                                    .position(|entry| entry.id == id)
+                                {
+                                    let _ = shell_dock.hover(index);
+                                    sync_shell_dock_view(&mut view, &shell_dock);
+                                }
+                            }
+                            let origin = live
+                                .as_ref()
+                                .map_or(daemon_origin.unwrap_or(""), |snapshot| snapshot.origin.as_str());
+                            dispatch_shell_command(
+                                &mut view,
+                                &mut shell_dock,
+                                origin,
+                                "composer.shell.select",
+                                auth,
+                                &mut toast,
+                                &mut shell_scan_at_ms,
+                                &mut shell_output_view,
+                                animation_start.now_ms() as u64,
+                            );
+                        }
+                        crate::native_view::DockClick::TerminalSelect => {
+                            dispatch_terminal_command(
+                                &mut view,
+                                &live,
+                                crate::native_view::TERMINAL_SELECT_COMMAND,
+                                auth,
+                                &mut toast,
+                                &mut terminal_scan_at_ms,
+                                &terminal_selection_path,
+                                &mut terminal_selections,
+                            );
+                        }
+                        }
+                        needs_paint = true;
+                        continue;
+                    }
                 }
                 if kind == 0 && modifiers == 0 && !help_open
                     && !view.command_palette_open()

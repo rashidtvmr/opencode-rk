@@ -504,6 +504,122 @@ impl fmt::Display for FormId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt(f) }
 }
 
+/// Maximum number of daemon-owned terminal records retained for one session.
+pub const MAX_TERMINALS_PER_SESSION: usize = 64;
+/// Maximum UTF-8 bytes accepted for a terminal title.
+pub const MAX_TERMINAL_TITLE_BYTES: usize = 512;
+/// Maximum UTF-8 bytes accepted for a terminal command.
+pub const MAX_TERMINAL_COMMAND_BYTES: usize = 4096;
+
+/// Terminal identifiers use the upstream `pty_` namespace and a 128-bit
+/// lowercase hexadecimal identity. Deserialization validates the same shape so
+/// malformed request bodies cannot allocate opaque lookup keys.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct TerminalId(String);
+impl TerminalId {
+    pub fn new(value: impl Into<String>) -> Result<Self, ContractError> {
+        let value = value.into();
+        let valid = value.len() == 36
+            && value.starts_with("pty_")
+            && value[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        if valid {
+            Ok(Self(value))
+        } else {
+            Err(ContractError::InvalidIdentifier {
+                kind: "terminal",
+                value,
+            })
+        }
+    }
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(format!("pty_{}", Uuid::new_v4().simple()))
+    }
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl fmt::Display for TerminalId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl<'de> Deserialize<'de> for TerminalId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Terminal geometry in physical terminal cells.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+impl Default for TerminalSize {
+    fn default() -> Self {
+        Self { cols: 80, rows: 24 }
+    }
+}
+
+/// Retained-output offsets reported by the supervised PTY reader.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalOutput {
+    pub head: u64,
+    pub tail: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalStatus {
+    Running,
+    Exited,
+}
+
+/// Daemon-owned metadata for one supervised process-backed PTY.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalInfo {
+    pub id: TerminalId,
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionId,
+    pub title: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub status: TerminalStatus,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    #[serde(default)]
+    pub foreground_process: Option<String>,
+    pub size: TerminalSize,
+    pub output: TerminalOutput,
+}
+
+/// Upstream `PersistentPty.CreateInput`, with defaults for the native dock's
+/// empty `{}` create request.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TerminalCreateInput {
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub size: Option<TerminalSize>,
+}
+
 /// User-facing form field, matching the server-produced OpenCode Form.Field schema.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -642,6 +758,56 @@ mod tests {
         assert!(summary.revert.is_none());
         let value = serde_json::to_value(&summary).unwrap();
         assert!(value.get("revert").is_none());
+    }
+    #[test]
+    fn terminal_info_round_trips_real_lifecycle_fields() {
+        let session = SessionId::from_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let info = TerminalInfo {
+            id: TerminalId::generate(),
+            session_id: session,
+            title: "Terminal".into(),
+            command: "/bin/sh".into(),
+            args: Vec::new(),
+            cwd: "/work".into(),
+            status: TerminalStatus::Running,
+            pid: 123,
+            exit_code: None,
+            foreground_process: None,
+            size: TerminalSize::default(),
+            output: TerminalOutput::default(),
+        };
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["sessionID"], json!(info.session_id));
+        assert_eq!(value["foregroundProcess"], Value::Null);
+        assert_eq!(value["status"], json!("running"));
+        assert_eq!(value["pid"], json!(123));
+        assert_eq!(value["size"], json!({"cols":80,"rows":24}));
+        assert_eq!(value["output"], json!({"head":0,"tail":0}));
+        assert!(value.get("exitCode").is_none());
+        let decoded: TerminalInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, info);
+    }
+    #[test]
+    fn terminal_id_validation_is_enforced_on_construction_and_decode() {
+        let valid = "pty_00000000000040008000000000000001";
+        assert!(TerminalId::new(valid).is_ok());
+        for invalid in [
+            "pty_",
+            "pty_valid",
+            "pty_0000000000004000800000000000000g",
+            "ses_00000000000040008000000000000001",
+            "pty_00000000000040008000000000000001\n",
+        ] {
+            assert!(TerminalId::new(invalid).is_err(), "accepted {invalid:?}");
+            assert!(serde_json::from_value::<TerminalId>(json!(invalid)).is_err());
+        }
+        let decoded: TerminalId = serde_json::from_value(json!(valid)).unwrap();
+        assert_eq!(decoded.as_str(), valid);
+    }
+    #[test]
+    fn terminal_create_defaults_support_native_empty_request() {
+        let input: TerminalCreateInput = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(input, TerminalCreateInput::default());
     }
     #[test]
     fn session_summary_with_revert_round_trips_message_id() {
