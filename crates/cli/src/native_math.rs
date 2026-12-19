@@ -101,6 +101,9 @@ pub const MAX_MATH_LAYOUT_CELLS: usize = 250_000;
 pub const MAX_CACHE_ENTRIES: usize = 32;
 /// Maximum retained last-good frames (OC2 bound).
 pub const MAX_LAST_GOOD_BLOCKS: usize = 32;
+/// Maximum block-scoped math renderers retained at once (OC2 bound). Upstream
+/// keeps one `lastGood` entry per live Markdown block (`latex/src/markdown.ts:31-35`).
+pub const MAX_BLOCK_RENDERERS: usize = 32;
 /// Horizontal scrollbar is hidden (`packages/latex/src/markdown.ts:96`).
 pub const HORIZONTAL_SCROLL_BAR_VISIBLE: bool = false;
 /// Vertical scrollbar is hidden (`packages/latex/src/markdown.ts:97`).
@@ -485,6 +488,42 @@ impl MathLayout {
         }
         output.trim_end().to_owned()
     }
+
+    /// Horizontal window of one laid-out row: the cells whose display columns
+    /// fall inside `[start, start + width)`. This is what the scroll box paints
+    /// after the formula has scrolled right (`scrollX`), so a wide formula
+    /// shows its requested columns instead of the full canvas. A wide glyph
+    /// that straddles either edge contributes blanks for its visible columns.
+    /// Trailing blank columns are trimmed, like [`row_text`](Self::row_text).
+    #[must_use]
+    pub fn row_window(&self, y: usize, start: usize, width: usize) -> String {
+        let end = start.saturating_add(width.max(1));
+        let mut output = String::new();
+        let mut column = 0usize;
+        let mut x = 0usize;
+        while x < self.width && column < end {
+            let cell = self
+                .cells
+                .get(y)
+                .and_then(|row| row.get(x))
+                .and_then(|cell| cell.as_ref());
+            let ch = cell.map_or(' ', |cell| cell.ch);
+            let glyph_width = cell_width(ch).max(1);
+            let glyph_end = column + glyph_width;
+            if column >= start && glyph_end <= end {
+                output.push(ch);
+            } else if glyph_end > start && column < end {
+                // A wide glyph partially inside the window paints blanks for
+                // exactly the columns that are visible.
+                for _ in 0..(glyph_end.min(end) - column.max(start)) {
+                    output.push(' ');
+                }
+            }
+            column = glyph_end;
+            x += glyph_width;
+        }
+        output.trim_end().to_owned()
+    }
 }
 
 /// Upstream `cellWidth` (`packages/latex/src/layout.ts:617-645`): zero-width
@@ -601,6 +640,15 @@ impl MathFrame {
     #[must_use]
     pub fn scroll_box(&self, container_width: usize) -> MathScrollBox {
         MathScrollBox::new(self.layout.width, container_width)
+    }
+
+    /// Rows the scroll box actually paints for this frame: each layout row is
+    /// sliced at the box's `scroll_x` offset and clipped to its viewport
+    /// (`packages/latex/src/markdown.ts:80-98`). Both scrollbars stay hidden,
+    /// so no bar glyph is ever added to these rows.
+    #[must_use]
+    pub fn window_rows(&self, scroll_box: &MathScrollBox) -> Vec<String> {
+        scroll_box.window(&self.layout)
     }
 }
 
@@ -769,6 +817,12 @@ impl<E: MathLayoutEngine> MathRenderer<E> {
     #[must_use]
     pub fn theme(&self) -> &MathTheme {
         &self.theme
+    }
+
+    /// The layout engine this renderer calls.
+    #[must_use]
+    pub fn engine(&self) -> &E {
+        &self.engine
     }
 
     /// Theme colors are part of the cache key (`plugin.ts:7-10`).
@@ -943,6 +997,162 @@ fn validate_layout(layout: MathLayout) -> Result<MathLayout, MathFallbackReason>
     Ok(layout)
 }
 
+// ── Per-block renderer ownership (MD-009) ─────────────────────────────
+
+#[derive(Debug)]
+struct MathBlockState<E: MathLayoutEngine> {
+    renderer: MathRenderer<E>,
+    scroll: Option<MathScrollBox>,
+}
+
+/// One [`MathRenderer`] **per math block id**, retained across frames.
+///
+/// Upstream keys `lastGood` by the stable Markdown block id and keeps it for
+/// the renderable's lifetime (`packages/latex/src/markdown.ts:27-51,99-108`).
+/// The live transcript repaints every block on each frame, so rebuilding the
+/// renderer per frame throws away both the `lastGood` retention used by
+/// streaming and the render cache. This owner also keeps each block's
+/// [`MathScrollBox`], so `scroll_x` survives repaint, and exposes the painted
+/// window rows (`window_rows`).
+#[derive(Debug)]
+pub struct MathRendererSet<E: MathLayoutEngine + Clone> {
+    engine: E,
+    theme: MathTheme,
+    blocks: BTreeMap<usize, MathBlockState<E>>,
+    order: Vec<usize>,
+}
+
+impl<E: MathLayoutEngine + Clone> MathRendererSet<E> {
+    #[must_use]
+    pub fn new(engine: E, theme: MathTheme) -> Self {
+        Self {
+            engine,
+            theme,
+            blocks: BTreeMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn theme(&self) -> &MathTheme {
+        &self.theme
+    }
+
+    /// Re-theme every retained block renderer (their caches re-key by theme).
+    pub fn set_theme(&mut self, theme: MathTheme) {
+        self.theme = theme.clone();
+        for block in self.blocks.values_mut() {
+            block.renderer.set_theme(theme.clone());
+        }
+    }
+
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn ensure_block(&mut self, block_id: usize) -> &mut MathBlockState<E> {
+        if !self.blocks.contains_key(&block_id) {
+            self.order.push(block_id);
+            while self.order.len() > MAX_BLOCK_RENDERERS {
+                let oldest = self.order.remove(0);
+                self.blocks.remove(&oldest);
+            }
+            self.blocks.insert(
+                block_id,
+                MathBlockState {
+                    renderer: MathRenderer::new(self.engine.clone(), self.theme.clone()),
+                    scroll: None,
+                },
+            );
+        }
+        self.blocks.get_mut(&block_id).expect("inserted math renderer")
+    }
+
+    /// Render one fence through its block's retained renderer; the formula's
+    /// scroll box is refit to the new layout without losing `scroll_x`.
+    pub fn render(&mut self, fence: &MathFence, container_width: usize) -> MathOutcome {
+        let block = self.ensure_block(fence.block_id);
+        let outcome = block.renderer.render(fence, container_width);
+        if let MathOutcome::Rendered(frame) = &outcome {
+            match block.scroll.as_mut() {
+                Some(scroll) => scroll.fit(frame.layout.width, container_width),
+                None => {
+                    let mut scroll = MathScrollBox::new(frame.layout.width, container_width);
+                    scroll.fit(frame.layout.width, container_width);
+                    block.scroll = Some(scroll);
+                }
+            }
+        }
+        outcome
+    }
+
+    #[must_use]
+    pub fn renderer(&self, block_id: usize) -> Option<&MathRenderer<E>> {
+        self.blocks.get(&block_id).map(|block| &block.renderer)
+    }
+
+    #[must_use]
+    pub fn cache_len(&self, block_id: usize) -> usize {
+        self.blocks
+            .get(&block_id)
+            .map_or(0, |block| block.renderer.cache_len())
+    }
+
+    #[must_use]
+    pub fn last_good_source(&self, block_id: usize) -> Option<&str> {
+        self.blocks.get(&block_id)?.renderer.last_good_source(block_id)
+    }
+
+    #[must_use]
+    pub fn scroll_box(&self, block_id: usize) -> Option<&MathScrollBox> {
+        self.blocks.get(&block_id)?.scroll.as_ref()
+    }
+
+    #[must_use]
+    pub fn scroll_x(&self, block_id: usize) -> usize {
+        self.scroll_box(block_id).map_or(0, MathScrollBox::scroll_x)
+    }
+
+    /// Painted window rows for a rendered frame (`MathScrollBox` slice,
+    /// hidden scrollbars). The caller paints them after `MATH_MARGIN_TOP`.
+    #[must_use]
+    pub fn window_rows(&self, block_id: usize, frame: &MathFrame) -> Option<Vec<String>> {
+        let scroll = self.blocks.get(&block_id)?.scroll.as_ref()?;
+        Some(frame.window_rows(scroll))
+    }
+
+    /// Apply a horizontal scroll delta to the block's box.
+    pub fn scroll_by(&mut self, block_id: usize, delta: isize) -> bool {
+        self.blocks
+            .get_mut(&block_id)
+            .and_then(|block| block.scroll.as_mut())
+            .is_some_and(|scroll| {
+                scroll.scroll_by(delta);
+                true
+            })
+    }
+
+    /// `onMouseScroll` for the block; consumed events move the window.
+    pub fn on_mouse_scroll(
+        &mut self,
+        block_id: usize,
+        direction: ScrollDirection,
+        shift: bool,
+    ) -> bool {
+        self.blocks
+            .get_mut(&block_id)
+            .and_then(|block| block.scroll.as_mut())
+            .is_some_and(|scroll| scroll.on_mouse_scroll(direction, shift))
+    }
+
+    /// Drop a destroyed block's renderer (`markdown.ts:99-108`).
+    pub fn forget_block(&mut self, block_id: usize) {
+        self.blocks.remove(&block_id);
+        self.order.retain(|id| *id != block_id);
+    }
+}
+
 // ── Horizontal scroll box ─────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -977,8 +1187,26 @@ impl MathScrollBox {
     }
 
     #[must_use]
+    pub fn content_width(&self) -> usize {
+        self.content_width
+    }
+
+    #[must_use]
+    pub fn viewport_width(&self) -> usize {
+        self.viewport_width
+    }
+
+    #[must_use]
     pub fn max_scroll_x(&self) -> usize {
         self.content_width.saturating_sub(self.viewport_width)
+    }
+
+    /// Refit the box to a re-laid-out formula/container while keeping the
+    /// current horizontal offset (clamped to the new content).
+    pub fn fit(&mut self, content_width: usize, viewport_width: usize) {
+        self.content_width = content_width;
+        self.viewport_width = viewport_width.max(1);
+        self.scroll_x = self.scroll_x.min(self.max_scroll_x());
     }
 
     /// Apply a horizontal scroll delta (clamped; the base ScrollBox owns the
@@ -993,13 +1221,32 @@ impl MathScrollBox {
     }
 
     /// `onMouseScroll` (`packages/latex/src/markdown.ts:89-95`): shift-modified
-    /// or horizontal wheel events are consumed; plain vertical wheel events
-    /// pass through so the transcript keeps scrolling.
+    /// or horizontal wheel events are consumed **and** move the window one
+    /// column per tick; plain vertical wheel events pass through so the
+    /// transcript keeps scrolling.
     pub fn on_mouse_scroll(&mut self, direction: ScrollDirection, shift: bool) -> bool {
-        shift || matches!(direction, ScrollDirection::Left | ScrollDirection::Right)
+        let delta = match (direction, shift) {
+            (ScrollDirection::Left, _) => -1,
+            (ScrollDirection::Right, _) => 1,
+            (ScrollDirection::Up, true) => -1,
+            (ScrollDirection::Down, true) => 1,
+            _ => return false,
+        };
+        self.scroll_by(delta);
+        true
     }
 
-    /// `viewport.horizontalScrollBar.visible = false` (`markdown.ts:96`).
+    /// Paint the visible window of `layout`: each row sliced at `scroll_x` and
+    /// clipped to the viewport width. Callers prepend the one-row `marginTop`.
+    #[must_use]
+    pub fn window(&self, layout: &MathLayout) -> Vec<String> {
+        (0..layout.height)
+            .map(|y| layout.row_window(y, self.scroll_x, self.viewport_width))
+            .collect()
+    }
+
+    /// `viewport.horizontalScrollBar.visible = false` (`markdown.ts:96`): the
+    /// painted window never reserves or draws a scrollbar row/glyph.
     #[must_use]
     pub fn horizontal_scroll_bar_visible(&self) -> bool {
         HORIZONTAL_SCROLL_BAR_VISIBLE
@@ -1019,6 +1266,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[derive(Clone)]
     struct StubEngine {
         responses: RefCell<Vec<Result<MathLayout, MathFailure>>>,
         calls: RefCell<Vec<(String, usize)>>, // (source, char count)
@@ -1348,5 +1596,307 @@ mod tests {
             renderer.render(&f, 80).fallback().map(|fallback| fallback.reason),
             Some(MathFallbackReason::InvalidLayout)
         );
+    }
+
+    // ── MD-009: the scroll-box window and per-block ownership ─────────
+
+    fn digit_layout(width: usize, height: usize) -> MathLayout {
+        let mut cells = vec![vec![None; width]; height];
+        for (column, cell) in cells[0].iter_mut().enumerate() {
+            *cell = Some(MathCell::new(char::from(b'0' + (column % 10) as u8)));
+        }
+        MathLayout::with_cells(width, height, 0, cells)
+    }
+
+    fn digit_frame(width: usize, height: usize) -> MathFrame {
+        MathFrame {
+            source: "digits".to_owned(),
+            layout: digit_layout(width, height),
+            margin_top: MATH_MARGIN_TOP,
+            retained: false,
+            from_cache: false,
+        }
+    }
+
+    /// MD-009. Upstream: `packages/latex/src/markdown.ts:80-98` – the formula
+    /// is painted through a horizontal-only `ScrollBox`; the visible window is
+    /// the `scroll_x` slice of the laid-out rows and the scrollbars are hidden.
+    #[test]
+    fn md_009_scroll_box_paints_the_scrolled_window() {
+        let frame = digit_frame(10, 2);
+        let mut scroll = frame.scroll_box(4);
+        assert_eq!((scroll.content_width(), scroll.viewport_width()), (10, 4));
+        assert_eq!(scroll.max_scroll_x(), 6);
+
+        assert_eq!(frame.window_rows(&scroll), vec!["0123".to_owned(), String::new()]);
+        scroll.scroll_by(3);
+        assert_eq!(scroll.scroll_x(), 3);
+        assert_eq!(frame.window_rows(&scroll), vec!["3456".to_owned(), String::new()]);
+        scroll.scroll_by(500);
+        assert_eq!(scroll.scroll_x(), 6);
+        assert_eq!(frame.window_rows(&scroll), vec!["6789".to_owned(), String::new()]);
+        scroll.scroll_by(-500);
+        assert_eq!(scroll.scroll_x(), 0);
+
+        // Wheel: shift-modified vertical and horizontal events both consume
+        // and move; plain vertical wheel passes through untouched.
+        assert!(scroll.on_mouse_scroll(ScrollDirection::Right, false));
+        assert_eq!(scroll.scroll_x(), 1);
+        assert_eq!(frame.window_rows(&scroll)[0], "1234");
+        assert!(scroll.on_mouse_scroll(ScrollDirection::Up, true));
+        assert_eq!(scroll.scroll_x(), 0);
+        assert!(!scroll.on_mouse_scroll(ScrollDirection::Up, false));
+        assert!(!scroll.on_mouse_scroll(ScrollDirection::Down, false));
+        assert_eq!(scroll.scroll_x(), 0);
+        assert!(scroll.on_mouse_scroll(ScrollDirection::Down, true));
+        assert_eq!(scroll.scroll_x(), 1);
+        assert!(scroll.on_mouse_scroll(ScrollDirection::Left, false));
+        assert_eq!(scroll.scroll_x(), 0);
+
+        // Both scrollbars are hidden, so the painted window is exactly the
+        // layout height with no bar row or bar glyph.
+        assert!(!scroll.horizontal_scroll_bar_visible());
+        assert!(!scroll.vertical_scroll_bar_visible());
+        let window = frame.window_rows(&scroll);
+        assert_eq!(window.len(), frame.layout.height);
+        assert!(!window.iter().any(|row| row.contains('█') || row.contains('▄')));
+    }
+
+    /// MD-009. When a block is re-laid-out on a later frame, `fit` refits its
+    /// retained scroll box to the new content/container without losing the
+    /// horizontal offset (only clamped to the new bound). This is the path
+    /// `MathRendererSet::render` takes on every later frame.
+    #[test]
+    fn md_009_scroll_box_fit_retains_scroll_within_bounds() {
+        let mut scroll = MathScrollBox::new(20, 6);
+        scroll.scroll_by(5);
+        assert_eq!(scroll.scroll_x(), 5);
+
+        scroll.fit(20, 6); // same geometry: offset kept
+        assert_eq!(scroll.scroll_x(), 5);
+        scroll.fit(50, 6); // wider formula: offset kept
+        assert_eq!(scroll.scroll_x(), 5);
+        scroll.fit(8, 6); // narrower formula: clamped to max 2
+        assert_eq!(scroll.max_scroll_x(), 2);
+        assert_eq!(scroll.scroll_x(), 2);
+        assert_eq!(scroll.viewport_width(), 6);
+    }
+
+    /// MD-009. Wide glyphs straddling a window edge paint blanks for their
+    /// visible columns, keeping the window's column geometry (`cellWidth`,
+    /// `layout.ts:617-645`).
+    #[test]
+    fn md_009_scroll_window_slices_wide_glyphs_by_column() {
+        let cells = vec![vec![Some(MathCell::new('界')), None, Some(MathCell::new('a'))]];
+        let layout = MathLayout::with_cells(3, 1, 0, cells);
+        assert_eq!(layout.row_text(0), "界a");
+        assert_eq!(layout.row_window(0, 0, 2), "界");
+        assert_eq!(layout.row_window(0, 1, 2), " a");
+        assert_eq!(layout.row_window(0, 2, 1), "a");
+        // The visible left column of a wide glyph paints one blank; like every
+        // painted row, trailing blank columns are trimmed.
+        assert_eq!(layout.row_window(0, 0, 1), "");
+    }
+
+    /// MD-009. The scroll box slices *each* laid-out row independently at the
+    /// shared `scroll_x` offset (`packages/latex/src/markdown.ts:80-98`): rows
+    /// with no glyph inside the window paint blank, while the digits row shows
+    /// its offset slice. This is the multi-row counterpart of the single-row
+    /// wide-glyph test and proves the window is a true per-row column slice.
+    #[test]
+    fn md_009_scroll_window_slices_each_layout_row() {
+        let mut cells = vec![vec![None; 8]; 2];
+        for (column, cell) in cells[0].iter_mut().enumerate() {
+            *cell = Some(MathCell::new(char::from(b'0' + column as u8)));
+        }
+        cells[1][0] = Some(MathCell::new('x'));
+        let layout = MathLayout::with_cells(8, 2, 0, cells);
+        assert_eq!(layout.row_text(0), "01234567");
+        assert_eq!(layout.row_text(1), "x");
+
+        let mut scroll = MathScrollBox::new(8, 4);
+        assert_eq!(scroll.window(&layout), vec!["0123".to_owned(), "x".to_owned()]);
+        scroll.scroll_by(4);
+        assert_eq!(scroll.scroll_x(), 4);
+        assert_eq!(scroll.window(&layout), vec!["4567".to_owned(), String::new()]);
+        assert!(!scroll.horizontal_scroll_bar_visible());
+    }
+
+    /// MD-009. The scroll box paints exactly the visible window for every
+    /// horizontal offset: one row per layout row, never a scrollbar glyph
+    /// (`packages/latex/src/markdown.ts:80-98`, hidden bars at `96-97`).
+    #[test]
+    fn md_009_window_rows_are_exactly_layout_height_at_every_offset() {
+        let frame = digit_frame(10, 3);
+        let mut scroll = frame.scroll_box(4);
+        for offset in [0usize, 1, 3, 6] {
+            let delta = offset as isize - scroll.scroll_x() as isize;
+            scroll.scroll_by(delta);
+            assert_eq!(scroll.scroll_x(), offset);
+            let window = frame.window_rows(&scroll);
+            assert_eq!(window.len(), frame.layout.height);
+            assert!(
+                window.iter().all(|row| !row.contains('█') && !row.contains('▄')),
+                "no bar glyph at offset {offset}: {window:?}"
+            );
+        }
+    }
+
+    /// MD-009. `MathRendererSet` owns one renderer per math block id: the
+    /// render cache, the streaming `lastGood` frame and the scroll offset all
+    /// survive a later frame (`packages/latex/src/markdown.ts:27-51,99-108`).
+    #[test]
+    fn md_009_block_renderers_keep_cache_last_good_and_scroll() {
+        let wide = digit_layout(20, 2);
+        let engine = StubEngine::new(vec![Ok(wide.clone()), Err(MathFailure::Parse { offset: 0 })]);
+        let mut blocks = MathRendererSet::new(engine, MathTheme::new("#abcdef", "#667788"));
+
+        let first_fence = fence("long", "```latex\nlong\n```\n", 4, false);
+        let first = blocks.render(&first_fence, 6);
+        let frame = first.frame().expect("wide formula").clone();
+        assert_eq!(frame.layout.width, 20);
+        assert_eq!(blocks.cache_len(4), 1);
+        assert_eq!(blocks.scroll_box(4).expect("scroll box").max_scroll_x(), 14);
+        assert!(blocks.scroll_by(4, 5));
+        assert_eq!(blocks.scroll_x(4), 5);
+        assert_eq!(
+            blocks.window_rows(4, &frame).expect("window")[0],
+            "567890"
+        );
+
+        // Same frame again: the retained renderer serves the cache and keeps
+        // the scroll offset.
+        let cached = blocks.render(&first_fence, 6);
+        assert!(cached.frame().expect("cached frame").from_cache);
+        assert_eq!(blocks.scroll_x(4), 5);
+        assert_eq!(
+            blocks.renderer(4).expect("renderer").engine().call_count(),
+            1
+        );
+
+        // The next streaming frame extends the source but fails to parse, so
+        // the previous good layout is retained instead of falling back.
+        let extended = fence("long tail", "```latex\nlong tail", 4, true);
+        let retained = blocks.render(&extended, 6);
+        let retained = retained.frame().expect("retained frame");
+        assert!(retained.retained);
+        assert_eq!(retained.source, "long");
+        assert_eq!(retained.layout, wide);
+        assert_eq!(blocks.last_good_source(4), Some("long"));
+        assert_eq!(blocks.scroll_x(4), 5, "scroll offset survives the frame");
+        assert_eq!(
+            blocks.renderer(4).expect("renderer").engine().call_count(),
+            2
+        );
+
+        // A second block gets a fresh renderer with independent cache and
+        // retained state. `ensure_block` clones the configured engine, so this
+        // block starts from the engine's own response queue (the same wide
+        // layout the first block saw), not the first block's consumed queue.
+        let other = fence("x", "```latex\nx\n```\n", 8, false);
+        let other_frame = blocks.render(&other, 40).frame().expect("second layout").clone();
+        assert_eq!(other_frame.layout, wide);
+        assert_eq!(blocks.block_count(), 2);
+        assert_eq!(blocks.cache_len(8), 1);
+        assert_eq!(blocks.last_good_source(8), Some("x"));
+        assert_eq!(blocks.scroll_x(8), 0);
+        assert_eq!(blocks.scroll_x(4), 5);
+
+        blocks.forget_block(4);
+        assert_eq!(blocks.block_count(), 1);
+        assert_eq!(blocks.cache_len(4), 0);
+        assert_eq!(blocks.last_good_source(4), None);
+        assert_eq!(blocks.window_rows(4, &frame), None);
+    }
+
+    /// MD-009. Two interleaved math blocks keep independent cached layouts and
+    /// scroll offsets; re-rendering either block is a cache hit on its own
+    /// retained renderer and never resets the other's window
+    /// (`packages/latex/src/markdown.ts:27-51,99-108`). This is the observable
+    /// reason the owner keeps one `MathRenderer` per block id.
+    #[test]
+    fn md_009_interleaved_blocks_keep_independent_scroll_and_cache() {
+        let engine = StubEngine::new(vec![Ok(digit_layout(20, 2))]);
+        let mut blocks = MathRendererSet::new(engine, MathTheme::new("#abc", "#def"));
+        let a = fence("digits-a", "```latex\ndigits-a\n```\n", 1, false);
+        let b = fence("digits-b", "```latex\ndigits-b\n```\n", 2, false);
+
+        blocks.render(&a, 6);
+        blocks.render(&b, 6);
+        assert_eq!(blocks.scroll_box(1).expect("box 1").max_scroll_x(), 14);
+        assert_eq!(blocks.scroll_box(2).expect("box 2").max_scroll_x(), 14);
+
+        assert!(blocks.scroll_by(1, 5));
+        assert_eq!(blocks.scroll_x(1), 5);
+        assert_eq!(blocks.scroll_x(2), 0);
+
+        assert!(blocks.render(&a, 6).frame().expect("cached a").from_cache);
+        assert!(blocks.render(&b, 6).frame().expect("cached b").from_cache);
+        assert_eq!(blocks.scroll_x(1), 5);
+        assert_eq!(blocks.scroll_x(2), 0);
+        assert_eq!(blocks.block_count(), 2);
+    }
+
+    /// MD-009. A formula narrower than its viewport has no horizontal travel:
+    /// the window is the full (trimmed) row, wheel events stay consumed but the
+    /// offset is clamped at zero, and no scrollbar row/glyph is painted. This
+    /// is the `width: "100%"`, hidden-scrollbar window of
+    /// `packages/latex/src/markdown.ts:53-98`.
+    #[test]
+    fn md_009_narrow_formula_window_has_no_scroll_travel() {
+        let frame = digit_frame(3, 2);
+        let mut scroll = frame.scroll_box(6);
+        assert_eq!(scroll.max_scroll_x(), 0);
+        assert_eq!(frame.window_rows(&scroll), vec!["012".to_owned(), String::new()]);
+
+        scroll.scroll_by(9);
+        assert_eq!(scroll.scroll_x(), 0);
+        // Wheel direction is still consumed (it never reaches the transcript),
+        // but the offset cannot leave [0, max_scroll_x] = [0, 0].
+        assert!(scroll.on_mouse_scroll(ScrollDirection::Right, false));
+        assert_eq!(scroll.scroll_x(), 0);
+        assert!(scroll.on_mouse_scroll(ScrollDirection::Down, true));
+        assert_eq!(scroll.scroll_x(), 0);
+        assert!(!scroll.on_mouse_scroll(ScrollDirection::Down, false));
+        assert_eq!(frame.window_rows(&scroll), vec!["012".to_owned(), String::new()]);
+        assert!(!scroll.horizontal_scroll_bar_visible());
+        assert!(!scroll.vertical_scroll_bar_visible());
+    }
+
+    /// MD-009. The per-block owner (`MathRendererSet::on_mouse_scroll`) consumes
+    /// shift-modified vertical wheel and horizontal wheel events **and** moves
+    /// the retained block's window one column per tick, while a plain vertical
+    /// wheel passes through to the transcript without moving the window
+    /// (`packages/latex/src/markdown.ts:89-98`). The window slice and offset
+    /// live on the retained block, so they survive the repaint that follows.
+    #[test]
+    fn md_009_owner_shift_scroll_moves_the_retained_window() {
+        let engine = StubEngine::new(vec![Ok(digit_layout(20, 2))]);
+        let mut blocks = MathRendererSet::new(engine, MathTheme::new("#abc", "#def"));
+        let f = fence("digits", "```latex\ndigits\n```\n", 41, false);
+        let frame = blocks.render(&f, 4).frame().expect("frame").clone();
+        assert_eq!(blocks.scroll_x(41), 0);
+        assert_eq!(blocks.window_rows(41, &frame).expect("window")[0], "0123");
+
+        // A plain vertical wheel is not consumed and does not move the window.
+        assert!(!blocks.on_mouse_scroll(41, ScrollDirection::Down, false));
+        assert!(!blocks.on_mouse_scroll(41, ScrollDirection::Up, false));
+        assert_eq!(blocks.scroll_x(41), 0);
+
+        // Shift + down is consumed and moves the window one column right.
+        assert!(blocks.on_mouse_scroll(41, ScrollDirection::Down, true));
+        assert_eq!(blocks.scroll_x(41), 1);
+        assert_eq!(blocks.window_rows(41, &frame).expect("window")[0], "1234");
+
+        // A horizontal wheel is consumed too, in both directions.
+        assert!(blocks.on_mouse_scroll(41, ScrollDirection::Right, false));
+        assert_eq!(blocks.scroll_x(41), 2);
+        assert!(blocks.on_mouse_scroll(41, ScrollDirection::Left, false));
+        assert_eq!(blocks.scroll_x(41), 1);
+
+        // A later cache-hit repaint keeps the retained offset and window.
+        assert!(blocks.render(&f, 4).frame().expect("cached").from_cache);
+        assert_eq!(blocks.scroll_x(41), 1);
+        assert_eq!(blocks.window_rows(41, &frame).expect("window")[0], "1234");
     }
 }

@@ -8,11 +8,24 @@
 //! plain code block, last-good/partial recovery, a render-output cache keyed by
 //! `(source, width, theme)` and the row/cell footprint of the resulting block.
 //!
-//! It deliberately does **not** model a full Mermaid grammar. Flowchart
-//! detection/layout/paint is implemented by [`CellDiagramPainter`] below; the
-//! remaining kinds fail closed. Without any painter every fence falls back to
-//! the plain code block (fail-closed), which is also what upstream does
-//! whenever the diagram cannot be produced.
+//! [`CellDiagramPainter`] below is the live painter for all six kinds the
+//! pinned TUI registers (`packages/merman/src/detect.ts:9-16`): a flowchart
+//! rail layout, plus bounded, syntax-aware layouts for gantt, sequence, state,
+//! gitGraph and timeline (MD-008). These are deliberately **bounded ports**,
+//! not a copy of the upstream graph/dagre geometry: each kind parses its own
+//! statement grammar, reports the 1-based offending line, and draws a
+//! deterministic cell diagram inside the same canvas/width bounds. Without any
+//! painter every fence falls back to the plain code block (fail-closed), which
+//! is also what upstream does whenever the diagram cannot be produced.
+//!
+//! Block-scoped state (MD-008)
+//! ---------------------------
+//! Upstream's `lastGood` map (`packages/merman/src/markdown.ts:268-277`) is
+//! keyed by the stable Markdown block id and lives as long as the renderable
+//! does. [`MermaidBlockRenderers`] is the OC2 owner of that state: one
+//! [`MermaidRenderer`] **per block id** across frames, so the render cache,
+//! the streaming `lastGood` frame and the horizontal drag offset all persist
+//! when the same block is repainted on a later frame.
 //!
 //! Evidence pins (OpenCode pin `450e7b92412c780a7b5a75226bb8d49aaca24e22`)
 //! --------------------------------------------------------------------
@@ -451,14 +464,17 @@ impl DiagramPainter for NoDiagramPainter {
     }
 }
 
-// ── OC2 live painter: flowchart cells ─────────────────────────────────
+// ── OC2 live painter ──────────────────────────────────────────────────
 
 /// OC2's live [`DiagramPainter`] for the native transcript. The renderer owns
 /// the fence lifecycle (detection, cache, recovery); this painter owns the
-/// glyphs: it lays a detected flowchart out on a bounded ASCII rail grid.
-/// Any other detected kind fails closed with
-/// [`MermaidFailure::UnsupportedSyntax`], so its fence keeps the plain code
-/// block (upstream `markdown.ts:289-318`).
+/// glyphs: a detected flowchart is laid out on a bounded ASCII rail grid, and
+/// the five other detected kinds (gantt, sequenceDiagram, stateDiagram-v2,
+/// gitGraph, timeline) each get a bounded, syntax-aware layout
+/// ([`layout_diagram`]). A syntax error in the chosen layout is reported as
+/// [`MermaidFailure::UnsupportedSyntax`] with its 1-based line, so the
+/// renderer's prefix/`lastGood` recovery (`markdown.ts:289-318`) applies; when
+/// recovery also fails the fence keeps the plain code block.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CellDiagramPainter;
 
@@ -764,14 +780,18 @@ fn buffer_to_row(buffer: Vec<char>) -> String {
 /// the 1-based offending line; a header-only fence yields no rows so the
 /// renderer falls back to the code block (`markdown.ts:307`).
 fn layout_diagram(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
-    // Mermaid registers all six kinds at the pinned TUI.  Flowcharts have a
-    // structured cell layout below; the other registered kinds still need a
-    // diagram surface rather than leaking back to the fenced source block.
-    // Their full parsers belong to the upstream merman package, so OC2 uses a
-    // bounded, syntax-preserving text diagram until those grammars are ported.
-    if request.kind != MermaidDiagramKind::Flowchart {
-        return layout_text_diagram(request);
+    match request.kind {
+        MermaidDiagramKind::Flowchart => layout_flowchart(request),
+        MermaidDiagramKind::Gantt => layout_gantt(request),
+        MermaidDiagramKind::GitGraph => layout_git_graph(request),
+        MermaidDiagramKind::Sequence => layout_sequence(request),
+        MermaidDiagramKind::State => layout_state(request),
+        MermaidDiagramKind::Timeline => layout_timeline(request),
     }
+}
+
+/// Flowchart rail layout (original OC2 painter).
+fn layout_flowchart(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
     let mut nodes: Vec<FlowNode> = Vec::new();
     let mut edges: Vec<FlowEdge> = Vec::new();
     let mut header_seen = false;
@@ -796,36 +816,838 @@ fn layout_diagram(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFa
     Ok(compose_flow(&nodes, &edges, request.width))
 }
 
-/// Render a supported non-flow Mermaid kind as a bounded diagram card.  This
-/// deliberately does not pretend to implement that kind's grammar: malformed
-/// input is still represented as a diagram (matching the dedicated upstream
-/// renderer's replacement semantics), while the source remains readable and
-/// the canvas stays within the same width bound as flowcharts.
-fn layout_text_diagram(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
+// ── Shared layout helpers ─────────────────────────────────────────────
+
+/// Right-pad `text` to `width` cells (the text is clipped first).
+fn pad_right(text: &str, width: usize) -> String {
+    let mut value = clip_label(text, width);
+    value.push_str(&" ".repeat(width.saturating_sub(value.chars().count())));
+    value
+}
+
+/// Push one bounded row: trailing blanks are never painted, and the row is
+/// clipped to the layout width.
+fn push_row(rows: &mut Vec<String>, text: &str, width: usize) {
+    rows.push(clip_label(text.trim_end(), width));
+}
+
+/// First word plus its optional tail (same split as [`word_and_tail`]).
+fn head_lower(line: &str) -> String {
+    word_and_tail(line).0.to_ascii_lowercase()
+}
+
+fn is_tag(field: &str) -> bool {
+    matches!(
+        field.to_ascii_lowercase().as_str(),
+        "done" | "active" | "crit" | "milestone" | "vert"
+    )
+}
+
+// ── gantt ─────────────────────────────────────────────────────────────
+//
+// Grammar subset (`packages/mermaid/src/gantt/parser.ts`): `title`, the
+// formatting/directive lines, `section` headings and
+// `label : [tag,] [id,] [start,] end` task statements. Durations are
+// `N[d|w|h|m|s]`; `after <id>` starts a task when another ends; two dates
+// give an explicit span. Anything else on a task line fails closed with the
+// 1-based line number (`diagnostics.ts:9-18`), which drives the renderer's
+// prefix/streaming recovery.
+
+#[derive(Clone, Debug)]
+struct GanttTask {
+    label: String,
+    start: usize,
+    days: usize,
+}
+
+fn parse_gantt_day(field: &str) -> Option<usize> {
+    let mut parts = field.trim().split('-');
+    let year: usize = parts.next()?.parse().ok()?;
+    let month: usize = parts.next()?.parse().ok()?;
+    let day: usize = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || month == 0 || month > 12 || day == 0 || day > 31 {
+        return None;
+    }
+    Some(year * 372 + month * 31 + day)
+}
+
+fn parse_gantt_duration(field: &str) -> Option<usize> {
+    let field = field.trim();
+    let digits: String = field.chars().take_while(|ch: &char| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let value: usize = digits.parse().ok()?;
+    match field[digits.len()..].trim() {
+        "" | "d" | "D" => Some(value.max(1)),
+        "w" | "W" => Some((value.saturating_mul(7)).max(1)),
+        // Sub-day units collapse to one layout tick (bounded port).
+        "h" | "H" | "m" | "M" | "s" | "S" => Some(1),
+        _ => None,
+    }
+}
+
+fn parse_gantt(source: &str) -> Result<(Option<String>, Vec<GanttTask>), MermaidFailure> {
+    let mut title: Option<String> = None;
+    let mut tasks: Vec<GanttTask> = Vec::new();
+    let mut ids: Vec<(String, usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut base_day: Option<usize> = None;
+    let mut header_seen = false;
+    for (index, raw) in source.split('\n').enumerate() {
+        let number = index + 1;
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
+        if !header_seen {
+            if !is_gantt_header(line) {
+                return Err(flow_failure(number));
+            }
+            header_seen = true;
+            continue;
+        }
+        match head_lower(line).as_str() {
+            "title" => {
+                let text = word_and_tail(line).1.unwrap_or("").trim();
+                title = (!text.is_empty()).then(|| text.to_owned());
+                continue;
+            }
+            "dateformat" | "axisformat" | "tickinterval" | "excludes" | "todaymarker"
+            | "weekday" | "weekend" | "acctitle" | "accdescr" | "section" => continue,
+            _ => {}
+        }
+        let Some((label, fields)) = line.split_once(':') else {
+            return Err(flow_failure(number));
+        };
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(flow_failure(number));
+        }
+        let mut date_start: Option<usize> = None;
+        let mut date_end: Option<usize> = None;
+        let mut duration: Option<usize> = None;
+        let mut after: Option<String> = None;
+        let mut id: Option<String> = None;
+        for field in fields.split(',') {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let lower = field.to_ascii_lowercase();
+            if let Some(reference) = lower.strip_prefix("after ") {
+                after = Some(reference.trim().to_owned());
+            } else if let Some(day) = parse_gantt_day(field) {
+                let base = *base_day.get_or_insert(day);
+                let offset = day.saturating_sub(base);
+                if date_start.is_none() && date_end.is_none() {
+                    date_start = Some(offset);
+                } else {
+                    date_end = Some(offset);
+                }
+            } else if let Some(days) = parse_gantt_duration(field) {
+                duration = Some(days);
+            } else if !is_tag(field) && id.is_none() {
+                id = Some(field.to_owned());
+            }
+        }
+        let start = if let Some(reference) = after {
+            ids.iter()
+                .find(|(known, _, _)| *known == reference)
+                .map(|(_, start, days)| *start + *days)
+                .ok_or_else(|| flow_failure(number))?
+        } else if let Some(start) = date_start {
+            start
+        } else {
+            cursor
+        };
+        let days = match (date_end, duration) {
+            (Some(end), _) if end > start => end - start,
+            (_, Some(days)) => days,
+            (Some(_), None) => 1,
+            (None, None) => return Err(flow_failure(number)),
+        };
+        let id = id.unwrap_or_else(|| format!("task{number}"));
+        ids.push((id, start, days));
+        cursor = cursor.max(start + days);
+        tasks.push(GanttTask {
+            label: label.to_owned(),
+            start,
+            days,
+        });
+    }
+    Ok((title, tasks))
+}
+
+fn compose_gantt(title: Option<&str>, tasks: &[GanttTask], width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut header = String::from("gantt");
+    if let Some(title) = title {
+        header.push(' ');
+        header.push_str(title);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    push_row(&mut rows, &header, width);
+    push_row(&mut rows, &"─".repeat(width), width);
+    if tasks.is_empty() {
+        push_row(&mut rows, "no tasks", width);
+        return rows;
+    }
+    let label_width = tasks
+        .iter()
+        .map(|task| task.label.chars().count())
+        .max()
+        .unwrap_or(1)
+        .min(width.saturating_sub(4))
+        .max(1);
+    let bar_width = width.saturating_sub(label_width + 2).max(1);
+    let span = tasks
+        .iter()
+        .map(|task| task.start + task.days)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    for task in tasks {
+        let mut line = pad_right(&task.label, label_width);
+        line.push(' ');
+        line.push('│');
+        let start = task.start.saturating_mul(bar_width) / span;
+        let length = (task.days.saturating_mul(bar_width) / span).max(1);
+        let end = (start + length).min(bar_width);
+        let mut bar = vec![' '; bar_width];
+        for cell in bar.iter_mut().take(end).skip(start) {
+            *cell = '█';
+        }
+        line.extend(bar);
+        push_row(&mut rows, &line, width);
+    }
+    rows
+}
+
+/// gantt layout (`packages/mermaid/src/gantt/parser.ts`).
+fn layout_gantt(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
     let width = request.width.max(1);
-    let mut lines = request
-        .source
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("%%"));
-    let _header = lines.next().ok_or_else(|| flow_failure(1))?;
-    let title = format!("{} diagram", request.kind.as_str());
-    let inner = width.saturating_sub(4).max(1);
-    let mut rows = vec![format!("┌{}┐", boxed_fill(&title, inner))];
-    for line in lines {
-        rows.push(format!("│{}│", boxed_fill(line, inner)));
+    let (title, tasks) = parse_gantt(request.source)?;
+    Ok(compose_gantt(title.as_deref(), &tasks, width))
+}
+
+// ── sequenceDiagram ───────────────────────────────────────────────────
+//
+// Grammar subset (`packages/mermaid/src/sequence/parser.ts`):
+// `participant|actor <id> as <label>`, message statements
+// `A <arrow> B: text` (solid `->`/`->>`/`-)` and dashed `-->`/`-->>`/`--x`),
+// `Note over|left of|right of A[,B]: text` and the block/activation control
+// lines, which are accepted and do not paint.
+
+#[derive(Clone, Debug)]
+struct SeqMessage {
+    from: String,
+    to: String,
+    text: String,
+    dashed: bool,
+    note: bool,
+}
+
+fn sequence_participant(line: &str) -> Option<(String, String)> {
+    let (head, tail) = word_and_tail(line);
+    if !head.eq_ignore_ascii_case("participant") && !head.eq_ignore_ascii_case("actor") {
+        return None;
     }
-    if rows.len() == 1 {
-        rows.push(format!("│{}│", " ".repeat(inner)));
+    let tail = tail?;
+    let (alias, label) = match tail.split_once(" as ") {
+        Some((alias, label)) => (alias.trim(), label.trim()),
+        None => (tail.trim(), tail.trim()),
+    };
+    if alias.is_empty() {
+        return None;
     }
-    rows.push(format!("└{}┘", "─".repeat(inner)));
+    Some((
+        alias.to_owned(),
+        if label.is_empty() { alias.to_owned() } else { label.to_owned() },
+    ))
+}
+
+fn parse_sequence_arrow(line: &str) -> Option<(String, String, String, bool)> {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == b'-' {
+            let mut cursor = index;
+            while cursor < bytes.len() && bytes[cursor] == b'-' {
+                cursor += 1;
+            }
+            let dashes = cursor - index;
+            if cursor < bytes.len() && matches!(bytes[cursor], b'>' | b'x' | b')') {
+                let mut end = cursor + 1;
+                if bytes[cursor] == b'>' && bytes.get(end) == Some(&b'>') {
+                    end += 1;
+                }
+                let sender = line[..index].trim();
+                if sender.is_empty() {
+                    return None;
+                }
+                let rest = line[end..].trim_start();
+                let rest = rest
+                    .strip_prefix('+')
+                    .or_else(|| rest.strip_prefix('-'))
+                    .unwrap_or(rest)
+                    .trim_start();
+                let (receiver, text) = rest.split_once(':')?;
+                let receiver = receiver.trim();
+                if receiver.is_empty() {
+                    return None;
+                }
+                return Some((
+                    sender.to_owned(),
+                    receiver.to_owned(),
+                    text.trim().to_owned(),
+                    dashes >= 2,
+                ));
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn parse_sequence_note(line: &str) -> Option<(String, String, String)> {
+    let lower = line.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("note over ")
+        .map(|_| &line["note over ".len()..])
+        .or_else(|| {
+            lower
+                .strip_prefix("note left of ")
+                .map(|_| &line["note left of ".len()..])
+        })
+        .or_else(|| {
+            lower
+                .strip_prefix("note right of ")
+                .map(|_| &line["note right of ".len()..])
+        })?;
+    let (targets, text) = rest.split_once(':')?;
+    let mut names = targets.split(',').map(str::trim).filter(|name| !name.is_empty());
+    let from = names.next()?.to_owned();
+    let to = names.next().map_or_else(|| from.clone(), str::to_owned);
+    Some((from, to, text.trim().to_owned()))
+}
+
+fn is_sequence_control(line: &str) -> bool {
+    matches!(
+        head_lower(line).as_str(),
+        "loop"
+            | "alt"
+            | "else"
+            | "opt"
+            | "par"
+            | "and"
+            | "end"
+            | "rect"
+            | "critical"
+            | "break"
+            | "activate"
+            | "deactivate"
+            | "destroy"
+            | "autonumber"
+            | "title"
+            | "acctitle"
+            | "accdescr"
+            | "box"
+    )
+}
+
+fn parse_sequence(
+    source: &str,
+) -> Result<(Option<String>, Vec<(String, String)>, Vec<SeqMessage>), MermaidFailure> {
+    let mut title: Option<String> = None;
+    let mut participants: Vec<(String, String)> = Vec::new();
+    let mut messages: Vec<SeqMessage> = Vec::new();
+    let mut header_seen = false;
+    for (index, raw) in source.split('\n').enumerate() {
+        let number = index + 1;
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
+        if !header_seen {
+            if !is_sequence_header(line) {
+                return Err(flow_failure(number));
+            }
+            header_seen = true;
+            continue;
+        }
+        if let Some((alias, label)) = sequence_participant(line) {
+            if !participants.iter().any(|(known, _)| *known == alias) {
+                participants.push((alias, label));
+            }
+            continue;
+        }
+        if head_lower(line) == "title" {
+            let text = word_and_tail(line).1.unwrap_or("").trim();
+            title = (!text.is_empty()).then(|| text.to_owned());
+            continue;
+        }
+        if is_sequence_control(line) {
+            continue;
+        }
+        if let Some((from, to, text)) = parse_sequence_note(line) {
+            messages.push(SeqMessage {
+                from,
+                to,
+                text,
+                dashed: true,
+                note: true,
+            });
+            continue;
+        }
+        let Some((from, to, text, dashed)) = parse_sequence_arrow(line) else {
+            return Err(flow_failure(number));
+        };
+        messages.push(SeqMessage {
+            from,
+            to,
+            text,
+            dashed,
+            note: false,
+        });
+    }
+    // Participant order: declarations first, then first appearance in a
+    // message (upstream draws one lane per participant).
+    for message in &messages {
+        for name in [&message.from, &message.to] {
+            if !participants.iter().any(|(known, _)| known == name) {
+                participants.push((name.clone(), name.clone()));
+            }
+        }
+    }
+    Ok((title, participants, messages))
+}
+
+fn sequence_label<'a>(participants: &'a [(String, String)], alias: &'a str) -> &'a str {
+    participants
+        .iter()
+        .find(|(known, _)| known == alias)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or(alias)
+}
+
+fn compose_sequence(
+    title: Option<&str>,
+    participants: &[(String, String)],
+    messages: &[SeqMessage],
+    width: usize,
+) -> Vec<String> {
+    let width = width.max(1);
+    let mut header = String::from("sequenceDiagram");
+    if let Some(title) = title {
+        header.push(' ');
+        header.push_str(title);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    push_row(&mut rows, &header, width);
+    let lanes: Vec<&str> = participants.iter().map(|(_, label)| label.as_str()).collect();
+    push_row(&mut rows, &lanes.join(" · "), width);
+    for message in messages {
+        let from = sequence_label(participants, &message.from);
+        let to = sequence_label(participants, &message.to);
+        let line = if message.note {
+            format!("note over {from}, {to}: {}", message.text)
+        } else {
+            let arrow = if message.dashed { "┄┄▶" } else { "──▶" };
+            format!("{from} {arrow} {to}: {}", message.text)
+        };
+        push_row(&mut rows, &line, width);
+    }
+    if messages.is_empty() {
+        push_row(&mut rows, "no messages", width);
+    }
+    rows
+}
+
+/// sequenceDiagram layout (`packages/mermaid/src/sequence/parser.ts`).
+fn layout_sequence(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
+    let width = request.width.max(1);
+    let (title, participants, messages) = parse_sequence(request.source)?;
+    Ok(compose_sequence(
+        title.as_deref(),
+        &participants,
+        &messages,
+        width,
+    ))
+}
+
+// ── stateDiagram ──────────────────────────────────────────────────────
+//
+// Grammar subset (`packages/mermaid/src/state/parser.ts`): `state X {`/`}`,
+// `X : description`, `direction`/`classDef`/`note`/`style` directives and
+// `A --> B` / `A --> B : label` transitions. `[*]` is the start/end marker.
+
+fn state_node_label(id: &str) -> String {
+    if id == "[*]" {
+        "●".to_owned()
+    } else {
+        id.to_owned()
+    }
+}
+
+fn parse_state(source: &str) -> Result<(Vec<FlowNode>, Vec<FlowEdge>), MermaidFailure> {
+    let mut nodes: Vec<FlowNode> = Vec::new();
+    let mut edges: Vec<FlowEdge> = Vec::new();
+    let mut header_seen = false;
+    for (index, raw) in source.split('\n').enumerate() {
+        let number = index + 1;
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with("%%") || line == "}" {
+            continue;
+        }
+        if !header_seen {
+            if !is_state_header(line) {
+                return Err(flow_failure(number));
+            }
+            header_seen = true;
+            continue;
+        }
+        match head_lower(line).as_str() {
+            "direction" | "classdef" | "class" | "click" | "note" | "style" | "hide"
+            | "acctitle" | "accdescr" => continue,
+            "state" => {
+                let tail = word_and_tail(line).1.unwrap_or("").trim();
+                let id = tail
+                    .split(|ch: char| ch.is_whitespace() || ch == '{')
+                    .find(|token| !token.is_empty())
+                    .unwrap_or("");
+                if id.is_empty() {
+                    return Err(flow_failure(number));
+                }
+                flow_node_index(&mut nodes, id.to_owned(), state_node_label(id));
+                continue;
+            }
+            _ => {}
+        }
+        if let Some((left, right)) = line.split_once("-->") {
+            let (to, _label) = match right.split_once(':') {
+                Some((to, label)) => (to.trim(), label.trim()),
+                None => (right.trim(), ""),
+            };
+            let from = left.trim();
+            if from.is_empty() || to.is_empty() {
+                return Err(flow_failure(number));
+            }
+            let from_index = flow_node_index(&mut nodes, from.to_owned(), state_node_label(from));
+            let to_index = flow_node_index(&mut nodes, to.to_owned(), state_node_label(to));
+            if from_index != to_index {
+                edges.push(FlowEdge {
+                    from: from_index,
+                    to: to_index,
+                });
+            }
+            continue;
+        }
+        if let Some((id, description)) = line.split_once(':') {
+            let id = id.trim();
+            let description = description.trim();
+            if id.is_empty() {
+                return Err(flow_failure(number));
+            }
+            let label = if description.is_empty() {
+                state_node_label(id)
+            } else {
+                description.to_owned()
+            };
+            flow_node_index(&mut nodes, id.to_owned(), label);
+            continue;
+        }
+        return Err(flow_failure(number));
+    }
+    Ok((nodes, edges))
+}
+
+/// stateDiagram layout (`packages/mermaid/src/state/parser.ts`) reusing the
+/// bounded flow rail geometry.
+fn layout_state(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
+    let width = request.width.max(1);
+    let (mut nodes, edges) = parse_state(request.source)?;
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    assign_flow_levels(&mut nodes, &edges);
+    let mut rows = vec![clip_label("stateDiagram-v2", width)];
+    rows.extend(compose_flow(&nodes, &edges, width));
     Ok(rows)
 }
 
-fn boxed_fill(text: &str, width: usize) -> String {
-    let mut value: String = text.chars().take(width).collect();
-    value.push_str(&" ".repeat(width.saturating_sub(value.chars().count())));
-    value
+// ── gitGraph ──────────────────────────────────────────────────────────
+//
+// Grammar subset (`packages/mermaid/src/gitgraph/parser.ts`): `commit`,
+// `branch <name>`, `checkout`/`switch <name>`, `merge <name>` and
+// `cherry-pick`. Commit options (`id:`, `tag:`, `msg:`, `type:`) follow the
+// command and are accepted without changing the lane count.
+
+#[derive(Clone, Debug)]
+struct GitBranch {
+    name: String,
+    commits: usize,
+}
+
+fn git_command(line: &str) -> (String, Option<String>) {
+    let (head, tail) = word_and_tail(line);
+    let head = head.to_ascii_lowercase();
+    let name = tail.map(|tail| {
+        tail.split(|ch: char| ch.is_whitespace() || ch == ':')
+            .find(|token| !token.is_empty())
+            .unwrap_or("")
+            .to_owned()
+    });
+    (head, name)
+}
+
+fn parse_git_graph(source: &str) -> Result<(Option<String>, Vec<GitBranch>), MermaidFailure> {
+    let mut title: Option<String> = None;
+    let mut branches: Vec<GitBranch> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut header_seen = false;
+    let mut statements = 0usize;
+    let ensure_main = |branches: &mut Vec<GitBranch>, current: &mut Option<usize>| -> usize {
+        if let Some(index) = branches.iter().position(|branch| branch.name == "main") {
+            *current = Some(index);
+            return index;
+        }
+        branches.push(GitBranch {
+            name: "main".to_owned(),
+            commits: 0,
+        });
+        *current = Some(branches.len() - 1);
+        branches.len() - 1
+    };
+    for (index, raw) in source.split('\n').enumerate() {
+        let number = index + 1;
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
+        if !header_seen {
+            if !is_gitgraph_header(line) {
+                return Err(flow_failure(number));
+            }
+            header_seen = true;
+            continue;
+        }
+        let (command, argument) = git_command(line);
+        match command.as_str() {
+            "title" => {
+                let text = word_and_tail(line).1.unwrap_or("").trim();
+                title = (!text.is_empty()).then(|| text.to_owned());
+            }
+            "commit" => {
+                statements += 1;
+                let index = match current {
+                    Some(index) => index,
+                    None => ensure_main(&mut branches, &mut current),
+                };
+                branches[index].commits += 1;
+            }
+            "cherry-pick" => {
+                statements += 1;
+                let index = match current {
+                    Some(index) => index,
+                    None => ensure_main(&mut branches, &mut current),
+                };
+                branches[index].commits += 1;
+            }
+            "branch" => {
+                statements += 1;
+                let name = argument.unwrap_or_default();
+                if name.is_empty() {
+                    return Err(flow_failure(number));
+                }
+                if !branches.iter().any(|branch| branch.name == name) {
+                    ensure_main(&mut branches, &mut current);
+                    branches.push(GitBranch {
+                        name: name.clone(),
+                        commits: 0,
+                    });
+                }
+                current = branches.iter().position(|branch| branch.name == name);
+            }
+            "checkout" | "switch" => {
+                statements += 1;
+                let name = argument.unwrap_or_default();
+                if name.is_empty() {
+                    return Err(flow_failure(number));
+                }
+                if !branches.iter().any(|branch| branch.name == name) {
+                    branches.push(GitBranch {
+                        name: name.clone(),
+                        commits: 0,
+                    });
+                }
+                current = branches.iter().position(|branch| branch.name == name);
+            }
+            "merge" => {
+                statements += 1;
+                let name = argument.unwrap_or_default();
+                if name.is_empty() {
+                    return Err(flow_failure(number));
+                }
+                if !branches.iter().any(|branch| branch.name == name) {
+                    branches.push(GitBranch {
+                        name: name.clone(),
+                        commits: 0,
+                    });
+                }
+                let index = match current {
+                    Some(index) => index,
+                    None => ensure_main(&mut branches, &mut current),
+                };
+                branches[index].commits += 1;
+            }
+            _ => {}
+        }
+    }
+    if statements == 0 {
+        return Ok((title, Vec::new()));
+    }
+    Ok((title, branches))
+}
+
+fn compose_git_graph(title: Option<&str>, branches: &[GitBranch], width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut header = String::from("gitGraph");
+    if let Some(title) = title {
+        header.push(' ');
+        header.push_str(title);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    push_row(&mut rows, &header, width);
+    push_row(&mut rows, "branch   commits", width);
+    let name_width = branches
+        .iter()
+        .map(|branch| branch.name.chars().count())
+        .max()
+        .unwrap_or(1)
+        .min(width.saturating_sub(2))
+        .max(1);
+    let lane_width = width.saturating_sub(name_width + 1).max(1);
+    for branch in branches {
+        let mut line = pad_right(&branch.name, name_width);
+        line.push(' ');
+        let mut lane: Vec<char> = Vec::new();
+        let capacity = ((lane_width + 1) / 2).max(1);
+        let shown = branch.commits.min(capacity);
+        for commit in 0..shown {
+            if commit > 0 {
+                lane.push('─');
+            }
+            lane.push('●');
+        }
+        if branch.commits > shown {
+            lane.push('+');
+        }
+        line.extend(lane);
+        push_row(&mut rows, &line, width);
+    }
+    rows
+}
+
+/// gitGraph layout (`packages/mermaid/src/gitgraph/parser.ts`).
+fn layout_git_graph(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
+    let width = request.width.max(1);
+    let (title, branches) = parse_git_graph(request.source)?;
+    Ok(compose_git_graph(title.as_deref(), &branches, width))
+}
+
+// ── timeline ──────────────────────────────────────────────────────────
+//
+// Grammar subset (`packages/mermaid/src/timeline/parser.ts`): `title`,
+// `section` headings and `period : event [: event…]` entries.
+
+#[derive(Clone, Debug)]
+struct TimelineEntry {
+    period: String,
+    events: Vec<String>,
+}
+
+fn parse_timeline(source: &str) -> Result<(Option<String>, Vec<TimelineEntry>), MermaidFailure> {
+    let mut title: Option<String> = None;
+    let mut entries: Vec<TimelineEntry> = Vec::new();
+    let mut header_seen = false;
+    for (index, raw) in source.split('\n').enumerate() {
+        let number = index + 1;
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
+        if !header_seen {
+            if !is_timeline_header(line) {
+                return Err(flow_failure(number));
+            }
+            header_seen = true;
+            continue;
+        }
+        match head_lower(line).as_str() {
+            "title" => {
+                let text = word_and_tail(line).1.unwrap_or("").trim();
+                title = (!text.is_empty()).then(|| text.to_owned());
+            }
+            "section" | "acctitle" | "accdescr" => {}
+            _ => {
+                let (period, rest) = match line.split_once(':') {
+                    Some((period, rest)) => (period.trim(), rest),
+                    None => (line, ""),
+                };
+                if period.is_empty() {
+                    return Err(flow_failure(number));
+                }
+                let events = rest
+                    .split(':')
+                    .map(str::trim)
+                    .filter(|event| !event.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                entries.push(TimelineEntry {
+                    period: period.to_owned(),
+                    events,
+                });
+            }
+        }
+    }
+    Ok((title, entries))
+}
+
+fn compose_timeline(
+    title: Option<&str>,
+    entries: &[TimelineEntry],
+    width: usize,
+) -> Vec<String> {
+    let width = width.max(1);
+    let mut header = String::from("timeline");
+    if let Some(title) = title {
+        header.push(' ');
+        header.push_str(title);
+    }
+    let mut rows: Vec<String> = Vec::new();
+    push_row(&mut rows, &header, width);
+    push_row(&mut rows, &"─".repeat(width), width);
+    if entries.is_empty() {
+        push_row(&mut rows, "no entries", width);
+        return rows;
+    }
+    for entry in entries {
+        let line = if entry.events.is_empty() {
+            entry.period.clone()
+        } else {
+            format!("{} ── {}", entry.period, entry.events.join(" · "))
+        };
+        push_row(&mut rows, &line, width);
+    }
+    rows
+}
+
+/// timeline layout (`packages/mermaid/src/timeline/parser.ts`).
+fn layout_timeline(request: &DiagramRequest<'_>) -> Result<Vec<String>, MermaidFailure> {
+    let width = request.width.max(1);
+    let (title, entries) = parse_timeline(request.source)?;
+    Ok(compose_timeline(title.as_deref(), &entries, width))
 }
 
 // ── Outcome ───────────────────────────────────────────────────────────
@@ -1310,6 +2132,220 @@ fn validate_size(size: DiagramFrameSize) -> Result<DiagramFrameSize, MermaidFall
     Ok(size)
 }
 
+// ── Per-block renderer ownership (MD-008) ─────────────────────────────
+
+/// Maximum block-scoped renderers retained at once (OC2 bound). Upstream
+/// keeps one `lastGood` entry per live Markdown block; this bound only
+/// caps the renderer objects, not correctness.
+pub const MAX_BLOCK_RENDERERS: usize = 32;
+
+#[derive(Debug)]
+struct BlockRenderer<P: DiagramPainter> {
+    renderer: MermaidRenderer<P>,
+    viewport: Option<DiagramViewport>,
+    /// Terminal width of the last render, so glyph cells can be re-requested
+    /// without the caller re-supplying the width.
+    last_terminal_width: usize,
+}
+
+/// One [`MermaidRenderer`] **per Markdown block id**, retained across frames.
+///
+/// Upstream `lastGood` (`packages/merman/src/markdown.ts:268-277,322-336`) is
+/// keyed by the stable block id and lives as long as the renderable. The live
+/// transcript repaints every block on every frame, so the renderer (and its
+/// render cache + retained frame + horizontal drag offset) must be owned
+/// outside a single paint call. `MermaidBlockRenderers` is that owner: call
+/// [`render`](Self::render) with the block's fence on each frame and keep the
+/// returned [`DiagramFrame`] for the row footprint.
+#[derive(Debug)]
+pub struct MermaidBlockRenderers<P: DiagramPainter> {
+    painter: P,
+    theme: MermaidTheme,
+    layout_max_width: usize,
+    blocks: BTreeMap<usize, BlockRenderer<P>>,
+    order: Vec<usize>,
+}
+
+impl MermaidBlockRenderers<CellDiagramPainter> {
+    /// The live OC2 configuration: [`CellDiagramPainter`] with the native
+    /// theme, matching the values the live fence path uses.
+    #[must_use]
+    pub fn live() -> Self {
+        Self::new(CellDiagramPainter, MermaidTheme::dark("oc2-native"))
+    }
+
+    /// Glyph rows for a rendered frame, using the block renderer's effective
+    /// layout width. The caller paints them after the one-row `marginTop`
+    /// (`markdown.ts:66-75`).
+    #[must_use]
+    pub fn cells(&self, block_id: usize, frame: &DiagramFrame) -> Option<Vec<String>> {
+        let block = self.blocks.get(&block_id)?;
+        let request = DiagramRequest {
+            kind: frame.kind,
+            source: &frame.source,
+            width: block.renderer.effective_width(block.last_terminal_width),
+            theme: &self.theme,
+        };
+        block.renderer.painter().cells(&request)
+    }
+}
+
+impl<P: DiagramPainter + Clone> MermaidBlockRenderers<P> {
+    #[must_use]
+    pub fn new(painter: P, theme: MermaidTheme) -> Self {
+        Self {
+            painter,
+            theme,
+            layout_max_width: DEFAULT_LAYOUT_MAX_WIDTH,
+            blocks: BTreeMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_layout_max_width(mut self, width: usize) -> Self {
+        self.layout_max_width = width.max(1);
+        self
+    }
+
+    #[must_use]
+    pub fn theme(&self) -> &MermaidTheme {
+        &self.theme
+    }
+
+    /// Re-theme every retained block renderer (their caches re-key by theme).
+    pub fn set_theme(&mut self, theme: MermaidTheme) {
+        self.theme = theme.clone();
+        for block in self.blocks.values_mut() {
+            block.renderer.set_theme(theme.clone());
+        }
+    }
+
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn ensure_block(&mut self, block_id: usize) -> &mut BlockRenderer<P> {
+        if !self.blocks.contains_key(&block_id) {
+            self.order.push(block_id);
+            while self.order.len() > MAX_BLOCK_RENDERERS {
+                let oldest = self.order.remove(0);
+                self.blocks.remove(&oldest);
+            }
+            let renderer = MermaidRenderer::new(self.painter.clone(), self.theme.clone())
+                .with_layout_max_width(self.layout_max_width);
+            self.blocks.insert(
+                block_id,
+                BlockRenderer {
+                    renderer,
+                    viewport: None,
+                    last_terminal_width: 1,
+                },
+            );
+        }
+        self.blocks.get_mut(&block_id).expect("inserted block renderer")
+    }
+
+    /// Render one fence through its block's retained renderer. Cache hits,
+    /// retained streaming frames and the error-recovery path therefore
+    /// survive across frames.
+    pub fn render(&mut self, fence: &MermaidFence, terminal_width: usize) -> MermaidOutcome {
+        let block_id = fence.block_id;
+        let block = self.ensure_block(block_id);
+        block.last_terminal_width = terminal_width.max(1);
+        let outcome = block.renderer.render(fence, terminal_width);
+        if let MermaidOutcome::Rendered(frame) = &outcome {
+            match block.viewport.as_mut() {
+                Some(viewport) => viewport.resize(frame.width, terminal_width.max(1)),
+                None => {
+                    let mut viewport = DiagramViewport::new(frame.width, terminal_width.max(1));
+                    viewport.resize(frame.width, terminal_width.max(1));
+                    block.viewport = Some(viewport);
+                }
+            }
+        }
+        outcome
+    }
+
+    #[must_use]
+    pub fn painter(&self, block_id: usize) -> Option<&P> {
+        self.blocks.get(&block_id).map(|block| block.renderer.painter())
+    }
+
+    #[must_use]
+    pub fn last_good_kind(&self, block_id: usize) -> Option<MermaidDiagramKind> {
+        self.blocks.get(&block_id)?.renderer.last_good_kind(block_id)
+    }
+
+    #[must_use]
+    pub fn cache_len(&self, block_id: usize) -> usize {
+        self.blocks
+            .get(&block_id)
+            .map_or(0, |block| block.renderer.cache_len())
+    }
+
+    #[must_use]
+    pub fn scroll_x(&self, block_id: usize) -> usize {
+        self.blocks
+            .get(&block_id)
+            .and_then(|block| block.viewport.as_ref())
+            .map_or(0, DiagramViewport::scroll_x)
+    }
+
+    #[must_use]
+    pub fn viewport(&self, block_id: usize) -> Option<&DiagramViewport> {
+        self.blocks.get(&block_id)?.viewport.as_ref()
+    }
+
+    /// `onMouseDown` at the block's retained viewport.
+    pub fn mouse_down(&mut self, block_id: usize, button: MouseButton, x: usize) -> MouseEventOutcome {
+        match self.blocks.get_mut(&block_id).and_then(|block| block.viewport.as_mut()) {
+            Some(viewport) => viewport.mouse_down(button, x),
+            None => MouseEventOutcome::PASSTHROUGH,
+        }
+    }
+
+    /// `onMouseDrag` at the block's retained viewport (`scrollX -= dx`).
+    pub fn mouse_drag(&mut self, block_id: usize, x: usize) -> bool {
+        self.blocks
+            .get_mut(&block_id)
+            .and_then(|block| block.viewport.as_mut())
+            .is_some_and(|viewport| viewport.mouse_drag(x))
+    }
+
+    pub fn mouse_drag_end(&mut self, block_id: usize) -> bool {
+        self.blocks
+            .get_mut(&block_id)
+            .and_then(|block| block.viewport.as_mut())
+            .is_some_and(DiagramViewport::mouse_drag_end)
+    }
+
+    /// `onMouseUp` (`markdown.ts:97-102`): a left-button release ends the
+    /// drag; any other button is ignored. Kept on the block's retained
+    /// viewport so the scroll offset established by the drag survives.
+    pub fn mouse_up(&mut self, block_id: usize, button: MouseButton) -> bool {
+        self.blocks
+            .get_mut(&block_id)
+            .and_then(|block| block.viewport.as_mut())
+            .is_some_and(|viewport| viewport.mouse_up(button))
+    }
+
+    /// `onMouseScroll`: only horizontal wheel events are consumed.
+    pub fn mouse_scroll(&mut self, block_id: usize, direction: ScrollDirection) -> bool {
+        self.blocks
+            .get_mut(&block_id)
+            .and_then(|block| block.viewport.as_mut())
+            .is_some_and(|viewport| viewport.mouse_scroll(direction))
+    }
+
+    /// Drop a destroyed block's renderer (`markdown.ts:330-335`).
+    pub fn forget_block(&mut self, block_id: usize) {
+        self.blocks.remove(&block_id);
+        self.order.retain(|id| *id != block_id);
+    }
+}
+
 // ── Horizontal viewport ───────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1380,6 +2416,20 @@ impl DiagramViewport {
         self.content_width.saturating_sub(self.viewport_width)
     }
 
+    /// Refit the viewport to a new canvas/container size while retaining the
+    /// horizontal offset (a re-rendered frame must not snap the diagram back
+    /// to column 0).
+    pub fn resize(&mut self, content_width: usize, viewport_width: usize) {
+        self.content_width = content_width;
+        self.viewport_width = viewport_width.max(1);
+        self.scroll_x = self.scroll_x.min(self.max_scroll_x());
+    }
+
+    #[must_use]
+    pub fn viewport_width(&self) -> usize {
+        self.viewport_width
+    }
+
     /// `onMouseDown` (`markdown.ts:77-83`): only the left button is handled.
     pub fn mouse_down(&mut self, button: MouseButton, x: usize) -> MouseEventOutcome {
         if button != MouseButton::Left {
@@ -1434,6 +2484,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    #[derive(Clone)]
     struct StubPainter {
         responses: RefCell<Vec<Result<DiagramFrameSize, MermaidFailure>>>,
         calls: RefCell<Vec<(MermaidDiagramKind, String, usize)>>,
@@ -1517,6 +2568,7 @@ mod tests {
     #[test]
     fn md_008_all_detected_kinds_replace_the_fence_with_diagram_rows() {
         let painter = CellDiagramPainter;
+        let theme = MermaidTheme::default();
         for source in [
             "gantt\ntitle release",
             "gitGraph\ncommit",
@@ -1529,12 +2581,40 @@ mod tests {
                 kind,
                 source,
                 width: 40,
-                theme: &MermaidTheme::default(),
+                theme: &theme,
             };
             let rows = painter.cells(&request).expect("diagram rows");
             assert!(rows.len() >= 3, "{kind:?}: {rows:?}");
             assert!(rows.iter().all(|row| row.chars().count() <= 40));
             assert!(rows.iter().any(|row| row.contains(kind.as_str())));
+        }
+    }
+
+    /// MD-008. The live `MermaidRenderer::render` path sizes a block from
+    /// `DiagramPainter::paint`, not from `cells`. Every non-flow layout must
+    /// therefore report a non-empty, canvas-bounded frame size (the same
+    /// `width: "100%"` bound a flowchart respects) so the rendered frame can
+    /// replace its fence instead of falling back to a text card.
+    #[test]
+    fn md_008_non_flow_layouts_paint_bounded_frame_sizes() {
+        let theme = MermaidTheme::default();
+        for source in [
+            "gantt\ntitle x\nbuild :done, 2d",
+            "gitGraph\ncommit\nbranch dev\ncommit",
+            "sequenceDiagram\nA->>B: hi",
+            "stateDiagram-v2\n[*] --> S\nS --> [*]",
+            "timeline\n2024 : release",
+        ] {
+            let kind = detect_kind(source).expect("supported kind");
+            let request = DiagramRequest {
+                kind,
+                source,
+                width: 40,
+                theme: &theme,
+            };
+            let size = CellDiagramPainter.paint(&request).expect("frame size");
+            assert!(size.height > 0, "{kind}: {size:?}");
+            assert!((1..=40).contains(&size.width), "{kind}: {size:?}");
         }
     }
 
@@ -1583,6 +2663,60 @@ mod tests {
         assert!(viewport.mouse_scroll(ScrollDirection::Right));
         assert!(!viewport.mouse_scroll(ScrollDirection::Up));
         assert!(!viewport.mouse_scroll(ScrollDirection::Down));
+    }
+
+    /// MD-008. A re-laid-out frame refits the retained viewport without
+    /// snapping it back to column 0; the offset is only clamped to the new
+    /// content bound. This is the `DiagramViewport::resize` path taken by
+    /// `MermaidBlockRenderers::render` on every later frame.
+    #[test]
+    fn md_008_viewport_resize_retains_scroll_within_bounds() {
+        let mut viewport = DiagramViewport::new(200, 80);
+        assert!(viewport.mouse_down(MouseButton::Left, 100).consumed);
+        assert!(viewport.mouse_drag(10)); // scrollX += 90
+        assert_eq!(viewport.scroll_x(), 90);
+
+        viewport.resize(200, 80); // same geometry: offset kept
+        assert_eq!(viewport.scroll_x(), 90);
+        viewport.resize(500, 80); // wider canvas: offset kept
+        assert_eq!(viewport.scroll_x(), 90);
+        viewport.resize(100, 80); // narrower canvas: clamped to max 20
+        assert_eq!(viewport.max_scroll_x(), 20);
+        assert_eq!(viewport.scroll_x(), 20);
+        assert_eq!(viewport.viewport_width(), 80);
+    }
+
+    /// MD-008. Upstream: `packages/merman/src/markdown.ts:97-102` – the
+    /// per-block owner forwards a mouse-up to the retained viewport, so a
+    /// wide diagram's drag ends without losing the horizontal offset. A
+    /// non-left release is ignored, and a drag after the release is consumed
+    /// but never moves the offset.
+    #[test]
+    fn md_008_block_renderer_mouse_up_ends_drag() {
+        let painter = StubPainter::new(vec![Ok(DiagramFrameSize::new(200, 6))]);
+        let mut blocks = MermaidBlockRenderers::new(painter, MermaidTheme::dark("opencode"));
+        let outcome = blocks.render(&fence("mermaid", "graph TD\nA-->B", 12), 80);
+        assert!(outcome.frame().is_some());
+        assert_eq!(blocks.viewport(12).expect("viewport").max_scroll_x(), 120);
+
+        assert!(blocks.mouse_down(12, MouseButton::Left, 100).clear_selection);
+        assert!(blocks.mouse_drag(12, 60)); // drag left 40 -> scrollX 40
+        assert_eq!(blocks.scroll_x(12), 40);
+
+        // A non-left release does not end the drag (`markdown.ts:99-101`).
+        assert!(!blocks.mouse_up(12, MouseButton::Other));
+        assert!(blocks.mouse_drag(12, 20)); // still dragging -> scrollX 80
+        assert_eq!(blocks.scroll_x(12), 80);
+
+        // The left release ends the drag; the offset is retained.
+        assert!(blocks.mouse_up(12, MouseButton::Left));
+        assert_eq!(blocks.scroll_x(12), 80);
+        assert!(blocks.mouse_drag(12, 0)); // no drag in progress: consumed, no move
+        assert_eq!(blocks.scroll_x(12), 80);
+
+        // Unknown blocks pass through without a viewport.
+        assert!(!blocks.mouse_up(99, MouseButton::Left));
+        assert_eq!(blocks.mouse_down(99, MouseButton::Left, 5), MouseEventOutcome::PASSTHROUGH);
     }
 
     /// MD-008. Upstream: `packages/merman/src/markdown.ts:289-315` – a syntax
@@ -1811,5 +2945,312 @@ mod tests {
         // Without a retained frame the same syntax error now falls back.
         let outcome = renderer.render(&fence("mermaid", "graph TD\nA-->B\nC-->D\n??\n", 9), 80);
         assert!(outcome.fallback().is_some());
+    }
+
+    // ── MD-008: the five non-flow kinds ───────────────────────────────
+
+    fn painted(source: &str, width: usize) -> Result<Vec<String>, MermaidFailure> {
+        let kind = detect_kind(source).expect("supported mermaid kind");
+        let theme = MermaidTheme::default();
+        let request = DiagramRequest {
+            kind,
+            source,
+            width,
+            theme: &theme,
+        };
+        layout_diagram(&request)
+    }
+
+    /// MD-008. Upstream: `packages/mermaid/src/gantt/parser.ts` – `title`,
+    /// `section`, `dateFormat` directives and `label : tag, id, start, end`
+    /// task statements become one bar row per task.
+    #[test]
+    fn md_008_gantt_layout_paints_tasks_and_sections() {
+        let source = "gantt\ntitle release\ndateFormat YYYY-MM-DD\nsection Build\ncompile :done, c1, 2024-01-01, 3d\ntest :active, t1, after c1, 2d";
+        let rows = painted(source, 40).expect("gantt rows");
+        assert!(rows[0].contains("gantt"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("compile")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("test")), "{rows:?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains('█')).count(),
+            2,
+            "one bar row per task: {rows:?}"
+        );
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+
+        // Two dates give an explicit span; a duration-only task is sequential.
+        let dated = painted(
+            "gantt\ntitle x\nbuild :b, 2024-01-01, 2024-01-05\nship :s, 2d",
+            40,
+        )
+        .expect("dated gantt");
+        assert_eq!(dated.iter().filter(|row| row.contains('█')).count(), 2);
+
+        // A task line without any span/duration fails closed at its line
+        // (`diagnostics.ts:9-18`).
+        assert_eq!(
+            painted("gantt\ntitle x\nbuild :done, b, later", 40),
+            Err(MermaidFailure::UnsupportedSyntax { line: 3 })
+        );
+    }
+
+    /// MD-008. Upstream: `packages/mermaid/src/sequence/parser.ts` –
+    /// participants and `A->>B: text` / `A-->>B: text` messages paint one
+    /// labelled row per statement.
+    #[test]
+    fn md_008_sequence_layout_paints_participants_and_messages() {
+        let source = "sequenceDiagram\ntitle login\nparticipant A as Alice\nA->>B: hello\nB-->>A: world";
+        let rows = painted(source, 40).expect("sequence rows");
+        assert!(rows[0].contains("sequence"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Alice")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("hello") && row.contains("──▶")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("world") && row.contains("┄┄▶")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+
+        // A statement that is neither a message nor a known control line is a
+        // syntax error at that line.
+        assert_eq!(
+            painted("sequenceDiagram\nnot a message", 40),
+            Err(MermaidFailure::UnsupportedSyntax { line: 2 })
+        );
+        // Notes are messages too.
+        let notes = painted("sequenceDiagram\nA->>B: hi\nNote over A,B: sync", 40).expect("notes");
+        assert!(notes.iter().any(|row| row.contains("note over Alice") || row.contains("note over A, B")), "{notes:?}");
+    }
+
+    /// MD-008. Upstream: `packages/mermaid/src/state/parser.ts` – `state X`,
+    /// `X : description` and `A --> B` transitions paint the bounded rail
+    /// layout with the start marker.
+    #[test]
+    fn md_008_state_layout_paints_boxes_and_transitions() {
+        let source = "stateDiagram-v2\n[*] --> Idle\nIdle --> Running : start\nRunning --> [*]";
+        let rows = painted(source, 40).expect("state rows");
+        assert!(rows[0].contains("state"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("●")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Idle")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Running")), "{rows:?}");
+        assert!(rows.len() >= 4, "boxes and rails: {rows:?}");
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+
+        // Descriptions upgrade the node label.
+        let described = painted("stateDiagram-v2\nstate Idle\nIdle : waiting", 40).expect("described");
+        assert!(described.iter().any(|row| row.contains("waiting")), "{described:?}");
+
+        assert_eq!(
+            painted("stateDiagram-v2\nwhat is this", 40),
+            Err(MermaidFailure::UnsupportedSyntax { line: 2 })
+        );
+    }
+
+    /// MD-008. Upstream: `packages/mermaid/src/gitgraph/parser.ts` – commits,
+    /// branches, checkouts and merges paint one lane row per branch.
+    #[test]
+    fn md_008_git_graph_layout_paints_branch_lanes() {
+        let source = "gitGraph\ncommit\nbranch dev\ncommit\ncommit\ncheckout main\nmerge dev";
+        let rows = painted(source, 40).expect("gitGraph rows");
+        assert!(rows[0].contains("gitGraph"), "{rows:?}");
+        let main = rows.iter().find(|row| row.starts_with("main")).expect("main lane");
+        let dev = rows.iter().find(|row| row.starts_with("dev")).expect("dev lane");
+        assert_eq!(dev.matches('●').count(), 2, "{rows:?}");
+        assert_eq!(main.matches('●').count(), 2, "initial commit + merge: {rows:?}");
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+
+        assert_eq!(
+            painted("gitGraph\nbranch", 40),
+            Err(MermaidFailure::UnsupportedSyntax { line: 2 })
+        );
+    }
+
+    /// MD-008. Upstream: `packages/mermaid/src/timeline/parser.ts` – periods
+    /// carry colon-separated events along the timeline axis.
+    #[test]
+    fn md_008_timeline_layout_paints_periods_and_events() {
+        let source = "timeline\ntitle History\n2024 : alpha : beta\n2025 : gamma";
+        let rows = painted(source, 40).expect("timeline rows");
+        assert!(rows[0].contains("timeline"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("2024") && row.contains("alpha") && row.contains("beta")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("2025") && row.contains("gamma")), "{rows:?}");
+        assert!(rows.iter().all(|row| row.chars().count() <= 40), "{rows:?}");
+
+        assert_eq!(
+            painted("timeline\n: orphan event", 40),
+            Err(MermaidFailure::UnsupportedSyntax { line: 2 })
+        );
+    }
+
+    /// MD-008. Every non-flow layout is bounded: its painted rows stay inside
+    /// the requested canvas width (the same `width: "100%"` bound a flowchart
+    /// respects) for narrow through wide terminals, and a header-only or
+    /// minimal fence never panics. This is the OC2 bound the text-card waiver
+    /// in `PARITY_STATUS.md` relies on.
+    #[test]
+    fn md_008_non_flow_layouts_respect_width_bounds() {
+        for source in [
+            "gantt\ntitle x\nbuild :done, 2d",
+            "gitGraph\ncommit\nbranch dev\ncommit",
+            "sequenceDiagram\nA->>B: hi",
+            "stateDiagram-v2\n[*] --> S\nS --> [*]",
+            "timeline\n2024 : release",
+        ] {
+            for width in [1usize, 4, 12, 40] {
+                let rows = painted(source, width).expect("layout rows");
+                assert!(!rows.is_empty(), "{source:?} @ {width}");
+                assert!(
+                    rows.iter().all(|row| row.chars().count() <= width),
+                    "{source:?} @ {width}: {rows:?}"
+                );
+            }
+        }
+    }
+
+    /// MD-008. The live `MermaidBlockRenderers` owner keeps **one**
+    /// `MermaidRenderer` per block id: the cached frame, the retained
+    /// streaming frame and the horizontal drag offset all survive a later
+    /// frame repaint (`packages/merman/src/markdown.ts:268-277,322-336`).
+    #[test]
+    fn md_008_block_renderers_keep_state_across_frames() {
+        let painter = StubPainter::new(vec![
+            Ok(DiagramFrameSize::new(200, 8)),
+            Err(MermaidFailure::UnsupportedSyntax { line: 4 }),
+            Ok(DiagramFrameSize::new(12, 3)),
+        ]);
+        let mut blocks = MermaidBlockRenderers::new(painter, MermaidTheme::dark("opencode"));
+
+        let first = blocks.render(&fence("mermaid", "graph TD\nA-->B", 3), 80);
+        let frame = first.frame().expect("wide diagram");
+        assert_eq!((frame.width, frame.height), (200, 8));
+        assert_eq!(blocks.cache_len(3), 1);
+        assert_eq!(
+            blocks.viewport(3).expect("viewport").max_scroll_x(),
+            120
+        );
+
+        // Drag left by 40: scrollX -= dx -> +40.
+        assert!(blocks.mouse_down(3, MouseButton::Left, 100).clear_selection);
+        assert!(blocks.mouse_drag(3, 60));
+        assert_eq!(blocks.scroll_x(3), 40);
+        assert!(blocks.mouse_drag(3, 10));
+        assert_eq!(blocks.scroll_x(3), 90);
+        assert!(blocks.mouse_drag_end(3));
+        assert!(blocks.mouse_scroll(3, ScrollDirection::Right));
+        assert!(!blocks.mouse_scroll(3, ScrollDirection::Down));
+
+        // Next frame: the streaming source is invalid, so the previous good
+        // frame of the same block is retained instead of repainting.
+        let second = blocks.render(&fence("mermaid", "graph TD\nA-->B\nC-->D\nBOGUS\n", 3), 80);
+        let retained = second.frame().expect("retained frame");
+        assert!(retained.retained);
+        assert_eq!(retained.source, "graph TD\nA-->B");
+        assert_eq!(blocks.scroll_x(3), 90, "drag offset survives the frame");
+        assert_eq!(blocks.painter(3).expect("painter").call_count(), 2);
+
+        // Third frame: the unchanged source is a cache hit on the same
+        // renderer, so the painter is not called again.
+        let third = blocks.render(&fence("mermaid", "graph TD\nA-->B", 3), 80);
+        assert!(third.frame().expect("cached frame").from_cache);
+        assert_eq!(blocks.painter(3).expect("painter").call_count(), 2);
+
+        // A second block gets its own renderer with independent cache and
+        // retained state. `ensure_block` clones the configured painter, so
+        // this fresh block starts from the painter's own response queue.
+        let other = blocks.render(&fence("mermaid", "graph TD\nZ-->Y", 8), 80);
+        assert_eq!(other.frame().expect("second diagram").width, 200);
+        assert_eq!(blocks.painter(8).expect("painter").call_count(), 1);
+        assert_eq!(blocks.block_count(), 2);
+        assert_eq!(blocks.cache_len(8), 1);
+        assert_eq!(blocks.scroll_x(8), 0);
+        assert_eq!(blocks.scroll_x(3), 90);
+
+        blocks.forget_block(3);
+        assert_eq!(blocks.block_count(), 1);
+        assert_eq!(blocks.cache_len(3), 0);
+        assert_eq!(blocks.last_good_kind(3), None);
+    }
+
+    /// MD-008. Two interleaved blocks keep independent cached frames and drag
+    /// offsets: one block's render or drag must not corrupt another's retained
+    /// state (`packages/merman/src/markdown.ts:268-277,322-336`). This is the
+    /// observable reason the owner keeps one `MermaidRenderer` per block id
+    /// rather than a single shared renderer.
+    #[test]
+    fn md_008_interleaved_blocks_keep_independent_scroll_and_cache() {
+        let painter = StubPainter::new(vec![Ok(DiagramFrameSize::new(100, 4))]);
+        let mut blocks = MermaidBlockRenderers::new(painter, MermaidTheme::dark("oc2"));
+        let a = fence("mermaid", "graph TD\nA-->B", 1);
+        let b = fence("mermaid", "graph TD\nC-->D", 2);
+
+        blocks.render(&a, 40);
+        blocks.render(&b, 40);
+        // Each block clones the configured painter, so both viewports start
+        // from the same retained width but own distinct scroll offsets.
+        assert_eq!(blocks.viewport(1).expect("viewport 1").max_scroll_x(), 60);
+        assert_eq!(blocks.viewport(2).expect("viewport 2").max_scroll_x(), 60);
+
+        // Drag only block 1 (`scrollX -= dx` -> +40), leaving block 2 alone.
+        assert!(blocks.mouse_down(1, MouseButton::Left, 50).clear_selection);
+        assert!(blocks.mouse_drag(1, 10));
+        assert_eq!(blocks.scroll_x(1), 40);
+        assert_eq!(blocks.scroll_x(2), 0);
+
+        // Re-rendering both blocks is a cache hit on each retained renderer and
+        // refits each viewport without losing its independent offset.
+        assert!(blocks.render(&a, 40).frame().expect("cached a").from_cache);
+        assert!(blocks.render(&b, 40).frame().expect("cached b").from_cache);
+        assert_eq!(blocks.scroll_x(1), 40);
+        assert_eq!(blocks.scroll_x(2), 0);
+        assert_eq!(blocks.painter(1).expect("painter 1").call_count(), 1);
+        assert_eq!(blocks.painter(2).expect("painter 2").call_count(), 1);
+        assert_eq!(blocks.block_count(), 2);
+    }
+
+    /// MD-008. Streaming a non-flow layout: a good gantt frame is retained
+    /// when the in-progress append is a syntax error on a trailing line
+    /// (`packages/merman/src/markdown.ts:289-315`).
+    #[test]
+    fn md_008_streaming_gantt_retains_last_good_frame() {
+        let good = "gantt\ntitle release\ncompile :done, 2d";
+        let mut blocks = MermaidBlockRenderers::live();
+        let first = blocks.render(&fence("mermaid", good, 5), 60);
+        let frame = first.frame().expect("gantt diagram");
+        assert_eq!(frame.kind, MermaidDiagramKind::Gantt);
+        assert!(!frame.retained);
+        let cells = blocks.cells(5, frame).expect("gantt cells");
+        assert!(cells.iter().any(|row| row.contains("compile")), "{cells:?}");
+
+        let partial = "gantt\ntitle release\ncompile :done, 2d\ntest :done,";
+        let second = blocks.render(&fence("mermaid", partial, 5), 60);
+        let retained = second.frame().expect("retained gantt");
+        assert!(retained.retained);
+        assert_eq!(retained.source, good);
+        assert_eq!(retained.kind, MermaidDiagramKind::Gantt);
+    }
+
+    /// MD-008. The live per-block owner paints glyph cells for every one of the
+    /// five non-flow layouts (not just a fallback text card). Each block id
+    /// keeps its own renderer; `cells` re-lays the retained frame out at the
+    /// block's effective width, and the result stays inside the canvas bound.
+    #[test]
+    fn md_008_block_owner_paints_cells_for_all_five_non_flow_kinds() {
+        let cases = [
+            (1usize, "gantt\ntitle x\nbuild :done, 2d", "gantt"),
+            (2, "gitGraph\ncommit\nbranch dev\ncommit", "gitGraph"),
+            (3, "sequenceDiagram\nA->>B: hi", "sequenceDiagram"),
+            (4, "stateDiagram-v2\n[*] --> S\nS --> [*]", "stateDiagram-v2"),
+            (5, "timeline\n2024 : release", "timeline"),
+        ];
+        let mut blocks = MermaidBlockRenderers::live();
+        for (id, source, header) in cases {
+            let outcome = blocks.render(&fence("mermaid", source, id), 40);
+            let frame = outcome.frame().unwrap_or_else(|| panic!("{header} did not render"));
+            assert!(frame.height > 0, "{header}: empty frame");
+            let painted = blocks.cells(id, frame).expect("diagram cells");
+            assert!(!painted.is_empty(), "{header}: no rows");
+            assert!(painted[0].contains(header), "{header}: {painted:?}");
+            assert!(
+                painted.iter().all(|row| row.chars().count() <= 40),
+                "{header} exceeds canvas: {painted:?}"
+            );
+        }
+        assert_eq!(blocks.block_count(), 5);
     }
 }

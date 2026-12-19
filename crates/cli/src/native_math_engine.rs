@@ -2347,12 +2347,29 @@ impl MathLayoutEngine for UpstreamMathEngine {
     }
 }
 
+// ── Live per-block owner (MD-009) ─────────────────────────────────────
+
+/// Live per-block math renderer owner: the same `text.base`/`text.muted`
+/// theme and `strict: true`/displayMode engine the live fence path uses,
+/// retained across frames so `lastGood`, the render cache and each block's
+/// horizontal scroll offset persist (`packages/latex/src/markdown.ts:27-51`).
+pub type LiveMathRenderers = crate::native_math::MathRendererSet<UpstreamMathEngine>;
+
+/// Construct the live per-block math owner.
+#[must_use]
+pub fn live_math_renderers() -> LiveMathRenderers {
+    LiveMathRenderers::new(
+        UpstreamMathEngine::default(),
+        crate::native_math::MathTheme::new("text.base", "text.muted"),
+    )
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_math::{MathFence, MathOutcome, MathRenderer, MathTheme};
+    use crate::native_math::{MathFence, MathRenderer, MathTheme};
 
     fn engine_layout(source: &str) -> Result<MathLayout, MathFailure> {
         let theme = MathTheme::default();
@@ -2498,5 +2515,121 @@ mod tests {
             rendered_rows("\\binom{n}{k}"),
             vec!["⎛ n ⎞".to_owned(), "⎜   ⎟".to_owned(), "⎝ k ⎠".to_owned()]
         );
+    }
+
+    /// MD-009. The live per-block owner (`live_math_renderers`) keeps the real
+    /// engine's cache and the block's scroll offset across frames, and paints
+    /// the `MathScrollBox` window at that offset
+    /// (`packages/latex/src/markdown.ts:27-51,80-98`).
+    #[test]
+    fn md009_live_math_session_keeps_cache_and_paints_window() {
+        let mut blocks = live_math_renderers();
+        let fence = MathFence::from_code_block(
+            Some("math"),
+            "\\frac{m}{n}",
+            "```math\n\\frac{m}{n}\n```\n",
+            11,
+            false,
+        )
+        .expect("math fence");
+
+        // Container narrower than the 3-cell formula.
+        let first = blocks.render(&fence, 2);
+        let frame = first.frame().expect("rendered formula").clone();
+        assert_eq!(frame.layout.width, 3);
+        assert!(!frame.retained);
+        let scroll = blocks.scroll_box(11).expect("scroll box");
+        assert_eq!(scroll.max_scroll_x(), 1);
+        assert!(!scroll.horizontal_scroll_bar_visible());
+        assert_eq!(
+            blocks.window_rows(11, &frame).expect("window"),
+            vec![" m".to_owned(), "──".to_owned(), " n".to_owned()]
+        );
+
+        // Scroll one column right: the window is the offset slice.
+        assert!(blocks.on_mouse_scroll(11, crate::native_math::ScrollDirection::Right, false));
+        assert_eq!(blocks.scroll_x(11), 1);
+        assert_eq!(
+            blocks.window_rows(11, &frame).expect("scrolled window"),
+            vec!["m".to_owned(), "──".to_owned(), "n".to_owned()]
+        );
+
+        // The next frame repaints the same block: cache hit, offset retained.
+        let again = blocks.render(&fence, 2);
+        let cached = again.frame().expect("cached formula");
+        assert!(cached.from_cache);
+        assert_eq!(cached.layout, frame.layout);
+        assert_eq!(blocks.scroll_x(11), 1);
+        assert_eq!(blocks.cache_len(11), 1);
+
+        // Plain vertical wheel passes through to the transcript.
+        assert!(!blocks.on_mouse_scroll(11, crate::native_math::ScrollDirection::Down, false));
+        assert!(blocks.on_mouse_scroll(11, crate::native_math::ScrollDirection::Down, true));
+        assert_eq!(blocks.scroll_x(11), 1);
+    }
+
+    /// MD-009. The live per-block owner keeps interleaved formulas independent
+    /// even with the real engine: scrolling one block's `MathScrollBox` moves
+    /// only its own window, and each later cache-hit repaint keeps that block's
+    /// `scroll_x` without touching the other's. This is the observable reason
+    /// `live_math_renderers` owns one `MathRenderer` per block id rather than a
+    /// single shared renderer (`packages/latex/src/markdown.ts:27-51,80-98`).
+    #[test]
+    fn md009_live_interleaved_blocks_keep_independent_windows() {
+        let mut blocks = live_math_renderers();
+        let a = MathFence::from_code_block(
+            Some("math"),
+            "\\frac{1}{2}",
+            "```math\n\\frac{1}{2}\n```\n",
+            21,
+            false,
+        )
+        .expect("first math fence");
+        let b = MathFence::from_code_block(
+            Some("math"),
+            "\\frac{m}{n}",
+            "```math\n\\frac{m}{n}\n```\n",
+            22,
+            false,
+        )
+        .expect("second math fence");
+
+        // Both formulas are 3 cells wide; paint them in a 2-column window.
+        let fa = blocks.render(&a, 2).frame().expect("first frame").clone();
+        let fb = blocks.render(&b, 2).frame().expect("second frame").clone();
+        assert_eq!((fa.layout.width, fb.layout.width), (3, 3));
+        assert_eq!(blocks.block_count(), 2);
+        assert_eq!(blocks.scroll_x(21), 0);
+        assert_eq!(blocks.scroll_x(22), 0);
+        assert_eq!(
+            blocks.window_rows(21, &fa).expect("first window"),
+            vec![" 1".to_owned(), "──".to_owned(), " 2".to_owned()]
+        );
+        assert_eq!(
+            blocks.window_rows(22, &fb).expect("second window"),
+            vec![" m".to_owned(), "──".to_owned(), " n".to_owned()]
+        );
+
+        // Scroll only block 21; block 22's window is untouched.
+        assert!(blocks.on_mouse_scroll(21, crate::native_math::ScrollDirection::Right, false));
+        assert_eq!(blocks.scroll_x(21), 1);
+        assert_eq!(blocks.scroll_x(22), 0);
+        assert_eq!(
+            blocks.window_rows(21, &fa).expect("scrolled first window"),
+            vec!["1".to_owned(), "──".to_owned(), "2".to_owned()]
+        );
+        assert_eq!(
+            blocks.window_rows(22, &fb).expect("unchanged second window"),
+            vec![" m".to_owned(), "──".to_owned(), " n".to_owned()]
+        );
+
+        // Each later repaint is a cache hit on its own renderer and refits the
+        // scroll box without losing either independent offset.
+        assert!(blocks.render(&a, 2).frame().expect("cached a").from_cache);
+        assert!(blocks.render(&b, 2).frame().expect("cached b").from_cache);
+        assert_eq!(blocks.scroll_x(21), 1);
+        assert_eq!(blocks.scroll_x(22), 0);
+        assert_eq!(blocks.cache_len(21), 1);
+        assert_eq!(blocks.cache_len(22), 1);
     }
 }
