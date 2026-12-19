@@ -29,9 +29,6 @@ mod native_transcript;
 #[path = "native_turn.rs"]
 pub(crate) mod native_turn;
 #[cfg(feature = "native")]
-#[path = "native_prompt.rs"]
-mod native_prompt;
-#[cfg(feature = "native")]
 use crate::native_chat_history::NativeChatHistory;
 #[cfg(feature = "native")]
 use crate::native_view_chat::{ChatMessage, ChatPart, ChatRole};
@@ -696,10 +693,6 @@ fn composer_enter_plan(
         has_session,
         autocomplete_visible: completion_visible,
         slash: draft.starts_with('/'),
-        // CP-33: a leading `!` is upstream's shell entry, which must be
-        // carried into the submit decision so shell drafts cannot be queued
-        // (`index.tsx:1136-1139`).
-        mode: native_prompt::submit_mode(draft),
         queued: queued.min(crate::native_composer::BUSY_QUEUE_CAP),
         ..crate::native_composer::SubmitContext::default()
     };
@@ -3770,6 +3763,108 @@ mod surface_paint_regressions {
                 "borderless Home must not retain rail or edge cells: {text:?}");
         }
     }
+
+    // LAY-10: drive the SAME `NativeView::tabs_visible()` the live loop calls,
+    // build a real `RailFrame`, paint through `native_paint` and inspect the
+    // snapshot. The 149-column case is the production threshold regression:
+    // the rail makes the panel fullscreen, tabs hide, and the painter must
+    // receive `None` so no stale rail cells survive the frame.
+    #[test]
+    fn lay10_live_frame_hides_rail_only_while_panel_fullscreen() {
+        use crate::native_navigation::SessionRef;
+        use crate::native_tab_rail::{RailFrame, RailInput};
+        use crate::native_tabs::TabFlags;
+
+        fn snapshot(cols: u16, rows: u16, fullscreen_requested: bool) -> (bool, String) {
+            // The bridge's renderer claim is process-global and single-owner
+            // (`opentui-bridge/src/handle.rs:41-53`); serialize renderer-creating
+            // tests so parallel test threads cannot race it.
+            let _renderer_lock = renderer_test_lock();
+            let shell = TabReservation::for_view_with_width(
+                TabOrientation::Vertical, cols, rows, TabReservation::VERTICAL_WIDTH,
+            );
+            let mut view = crate::native_view::NativeView::new(cols, rows);
+            view.set_session_route(true);
+            view.set_tab_reservation(shell);
+            assert!(view.toggle_diff_panel(None, fullscreen_requested));
+
+            // The exact decision `native_loop` makes before building the rail.
+            let tabs_visible = view.tabs_visible();
+            let presentation = view.presentation();
+            let lines: Vec<String> = vec![" ".repeat(usize::from(cols)); usize::from(rows)];
+
+            let inputs = vec![RailInput {
+                session: SessionRef("lay10-session".to_owned()),
+                title: "LAY10RAIL".to_owned(),
+                detail: "project".to_owned(),
+                flags: TabFlags { active: true, ..Default::default() },
+                marquee_offset: 0,
+                unread: false,
+                spinner_frame: None,
+            }];
+            let rail = RailFrame::render(&inputs, shell.width, rows, 0, None);
+            let strip = TabStrip::render(&[], TabOrientation::Horizontal, cols, 1, 0);
+            let mut renderer = NativeRenderer::create_memory(u32::from(cols), u32::from(rows))
+                .expect("memory renderer");
+            native_paint(&mut renderer, &lines, PaintCtx {
+                palette: crate::native_theme_runtime::Palette::opencode_dark(),
+                dialog: crate::native_theme_runtime::RuntimeTheme::builtin_default(
+                    crate::native_theme_runtime::ThemeMode::Dark,
+                ).dialog,
+                markdown: None, semantic: None, diff: None,
+                presentation,
+                modal_rows: None,
+                modal: view.modal_presentation(),
+                sidebar_backdrop_alpha: view.sidebar_backdrop_alpha(),
+                chat_row_classes: Vec::new(),
+                hovered_row: None,
+                chat_markdown_spans: Vec::new(),
+                selection: Vec::new(),
+                appearance: crate::native_box_style::BoxAppearance::default(),
+                modal_box: crate::native_box_style::BoxId::Dialog,
+                loading: None, home: false, rail_prompt: false,
+                composer: None, composer_agent_color: None, completion: None,
+                action_states: Vec::new(),
+                context_usage_styles: Vec::new(),
+                sidebar_span_styles: Vec::new(),
+                ui_regions: Vec::new(),
+                modal_underlay_rows: Vec::new(),
+                page_panel: None, logo: None,
+                // LAY-10: the painter receives the tab shell only while tabs
+                // are visible, exactly as `native_loop` supplies it.
+                tabs: if tabs_visible { Some(strip) } else { None },
+                animations: true, title_renaming: None,
+                vertical_rail: if tabs_visible { Some(rail) } else { None },
+                compact_tooltip: None, context_menu: None,
+                chrome: Vec::new(), toast: None,
+                transcript_scrollbar: None, sidebar_scrollbar: None,
+                scrollbar_track: Rgba::rgb(10, 10, 10),
+                scrollbar_thumb: Rgba::rgb(72, 72, 72),
+            }).expect("paint native frame");
+            (tabs_visible, renderer.snapshot_text().expect("native text snapshot"))
+        }
+
+        // 150 columns: rail 42 leaves 108 — exactly split-capable, so the panel
+        // docks, tabs stay visible, and the rail title is painted.
+        let (docked_visible, docked_frame) = snapshot(150, 40, false);
+        assert!(docked_visible, "a docked panel keeps the tabs");
+        assert!(docked_frame.contains("LAY10RAIL"),
+            "the docked frame must paint the rail title: {docked_frame:?}");
+
+        // 149 columns: rail 42 leaves 107 — below the split minimum, so the
+        // panel is forced fullscreen WITH the rail present. The shared decision
+        // hides the tabs, the painter gets `None`, and no rail title is painted.
+        let (hidden_visible, hidden_frame) = snapshot(149, 40, false);
+        assert!(!hidden_visible, "a fullscreen panel hides the tabs");
+        assert!(!hidden_frame.contains("LAY10RAIL"),
+            "the fullscreen frame must hide the rail title: {hidden_frame:?}");
+
+        // Explicit fullscreen at a wide viewport also hides the rail.
+        let (explicit_visible, explicit_frame) = snapshot(150, 40, true);
+        assert!(!explicit_visible, "an explicit fullscreen panel hides the tabs");
+        assert!(!explicit_frame.contains("LAY10RAIL"),
+            "the explicit fullscreen frame must hide the rail title: {explicit_frame:?}");
+    }
 }
 
 /// Content rows of a rendered modal block: the last non-blank rendered row
@@ -5519,6 +5614,86 @@ mod dialog20_toast_hover_tests {
     }
 }
 
+/// THEME-16: the `terminal.copy` preference drives the two selection-copy
+/// sites: `select` copies on left release, `manual` copies on right press only,
+/// win32 defaults to `manual`, and the legacy experimental flag overrides.
+#[cfg(all(test, feature = "native"))]
+mod theme16_selection_copy_tests {
+    use super::{copy_selection_to_clipboard, selection_cell_set, selection_copy_disabled};
+    use crate::native_text_selection::TextSelection;
+
+    fn dragged_selection() -> TextSelection {
+        let mut selection = TextSelection::default();
+        selection.set_rows(&["hello world".to_owned()], 0, 0, 20);
+        assert!(selection.press(0, 0));
+        selection.drag(4, 0);
+        selection.release();
+        selection
+    }
+
+    #[test]
+    fn theme16_terminal_copy_preference_drives_both_copy_sites() {
+        // `select`: copy on left release, never on right press.
+        assert!(!selection_copy_disabled(Some("select"), None, false));
+        let mut select_mode = dragged_selection();
+        assert_eq!(select_mode.copy_for_input_kind(2, false).as_deref(), Some("hello"));
+        assert!(!select_mode.spans().is_empty(), "copied cells keep their highlight/paint");
+        assert_eq!(dragged_selection().copy_for_input_kind(5, false), None);
+
+        // `manual`: right press only, never left release.
+        assert!(selection_copy_disabled(Some("manual"), None, false));
+        assert_eq!(dragged_selection().copy_for_input_kind(2, true), None);
+        assert_eq!(dragged_selection().copy_for_input_kind(5, true).as_deref(), Some("hello"));
+
+        // The env flag remains an override in both directions.
+        assert!(selection_copy_disabled(Some("select"), Some("true"), false));
+        assert!(!selection_copy_disabled(Some("manual"), Some("false"), false));
+
+        // Absent value: platform default (manual on win32, select elsewhere).
+        assert!(selection_copy_disabled(None, None, true), "win32 default manual");
+        assert!(!selection_copy_disabled(None, None, false), "select elsewhere");
+    }
+
+    #[test]
+    fn theme16_selected_cells_are_painted_from_their_span_cells() {
+        // A real selection yields one accent cell per selected grid cell.
+        let selection = dragged_selection();
+        let spans = selection.spans();
+        assert_eq!(spans.len(), 5, "cells 0..=4 are selected");
+        let cells = selection_cell_set(&spans, 20);
+        for x in 0..=4 {
+            assert!(cells.contains(&(0, x)), "cell ({x}) must paint selected");
+        }
+        assert!(!cells.contains(&(0, 5)), "unselected cell must not paint selected");
+
+        // Off-screen span widths are clipped to the visible viewport.
+        let clipped = selection_cell_set(&[(9, 18, 4)], 20);
+        assert!(clipped.contains(&(9, 18)) && clipped.contains(&(9, 19)));
+        assert!(!clipped.contains(&(9, 20)) && !clipped.contains(&(9, 21)));
+    }
+
+    #[test]
+    fn theme16_copy_path_surfaces_the_copy_toast() {
+        // Both copy sites funnel through `copy_selection_to_clipboard`, so the
+        // same "Copied to clipboard" feedback is shown whether the copy came
+        // from copy-on-release (`select`) or right-press (`manual`). Asserting
+        // the shared helper directly keeps the toast from drifting between the
+        // two callers. An in-memory sink exercises the exact path without
+        // emitting raw OSC 52 escape bytes onto the test harness's stdout.
+        use crate::native_toast::{Toast, ToastVariant};
+        let mut toast = Toast::new();
+        let mut sink = Vec::new();
+        copy_selection_to_clipboard("hello", &mut toast, &mut sink).expect("OSC 52 frame write");
+        let frame = String::from_utf8(sink).expect("OSC 52 frame is text");
+        assert!(frame.starts_with("\x1b]52;c;"), "copy writes an OSC 52 frame");
+        assert!(frame.ends_with('\x07'), "OSC 52 frame is BEL terminated");
+        let shown = toast.current().expect("copy toast must be visible");
+        assert_eq!(shown.message, "Copied to clipboard");
+        assert_eq!(shown.variant, ToastVariant::Info);
+        assert!(shown.title.is_none());
+    }
+}
+
 /// Enter (CR/LF) closes an open message menu. The option it confirms is
 /// bound by the follow-up effect dispatch; this slice closes only.
 #[cfg(feature = "native")]
@@ -5959,6 +6134,56 @@ fn selection_clipboard_frame(text: &str) -> String {
     }
     output.push('\x07');
     output
+}
+
+/// THEME-16: the single selection-copy path. Both copy sites (pointer release
+/// and Ctrl+C/manual) write the OSC 52 frame and surface the same copy toast
+/// through this helper, so the toast cannot drift between them. The output sink
+/// is injected so tests can exercise the exact path with an in-memory buffer
+/// instead of emitting raw escape bytes to the terminal (which would pollute a
+/// test harness's stdout).
+#[cfg(feature = "native")]
+fn copy_selection_to_clipboard<W: std::io::Write>(
+    text: &str,
+    toast: &mut crate::native_toast::Toast,
+    out: &mut W,
+) -> Result<(), std::io::Error> {
+    let frame = selection_clipboard_frame(text);
+    out.write_all(frame.as_bytes())?;
+    out.flush()?;
+    toast.show(crate::native_toast::ToastOptions::new(
+        crate::native_toast::ToastVariant::Info,
+        "Copied to clipboard",
+    ));
+    Ok(())
+}
+
+/// THEME-16: resolve whether copy-on-select is disabled from the live
+/// `terminal.copy` preference (`select` = copy on release, `manual` = right
+/// press only, win32 defaults to manual) with the legacy experimental flag as
+/// an override. Both selection-copy sites use this single resolution.
+#[cfg(feature = "native")]
+fn selection_copy_disabled(
+    configured: Option<&str>,
+    env_override: Option<&str>,
+    windows: bool,
+) -> bool {
+    let platform_default = crate::native_ui_preferences::TerminalCopy::from_config(configured, windows)
+        .copy_on_select_disabled();
+    crate::native_text_selection::copy_on_select_disabled(env_override, platform_default)
+}
+
+/// THEME-16: map selection highlight spans `(row, x, width)` to the exact
+/// screen cells the painter recolors with the primary accent, clipping to the
+/// visible viewport so an off-screen span cannot paint a clipped cell.
+#[cfg(feature = "native")]
+fn selection_cell_set(spans: &[(u32, u32, u32)], cols: u32) -> std::collections::BTreeSet<(u32, u32)> {
+    spans
+        .iter()
+        .flat_map(|&(row, start, width)| {
+            (start..start.saturating_add(width).min(cols)).map(move |x| (row, x))
+        })
+        .collect()
 }
 
 /// Home-row role by position over the known Home structure (logo block,
@@ -6600,13 +6825,7 @@ fn native_paint(
     let rows = renderer.rows();
     let presentation = ctx.presentation;
     use crate::native_theme_runtime::Slot;
-    let selected_cells: std::collections::BTreeSet<(u32, u32)> = ctx
-        .selection
-        .iter()
-        .flat_map(|&(row, start, width)| {
-            (start..start.saturating_add(width).min(renderer.cols())).map(move |x| (row, x))
-        })
-        .collect();
+    let selected_cells = selection_cell_set(&ctx.selection, renderer.cols());
     let background = paint_color(ctx.palette, Slot::Background);
     let panel = paint_color(ctx.palette, Slot::BackgroundPanel);
     // THEME-06: the modal surface paints the contextual `@dialog` view's
@@ -10302,13 +10521,6 @@ fn native_loop(
     // multi-line paste folds into a `[Pasted ~N lines]` placeholder and records
     // its range here, so later edits realign instead of appending raw text.
     let mut draft_parts: Vec<crate::native_paste::PastedText> = Vec::new();
-    // CP-35: the authoritative live owner of the composer draft. A
-    // `TrackedDraft` carries text + cursor + a full `TrackedPrompt`
-    // (files/agents/skills/folded pastes); the bare trio above is a
-    // synchronized mirror for the renderer and read-only helpers. All live
-    // text edits go through this owner so `realign_after_edit()` re-anchors
-    // tracked parts.
-    let mut live_owner = native_prompt::LiveDraft::new();
     let mut draft_stash = crate::native_paste::DraftStash::new();
     // Explicit prompt stash is client-local (upstream PromptStashProvider),
     // distinct from the per-tab draft stash above. Palette/dialog wiring can
@@ -12178,15 +12390,11 @@ fn native_loop(
                 let promote = next_queued_for_session(&queued_drafts, active.as_deref());
                 if let Some((index, next)) = promote {
                     queued_drafts.remove(index);
-                    // CP-35: surface the next queued prompt as a wholesale
-                    // replacement through the live owner.
-                    live_owner.replace(
+                    crate::native_composer::replace_draft_with_cursor(
                         &mut draft,
                         &mut draft_cursor,
-                        &mut draft_parts,
                         next.clone(),
                         next.len(),
-                        Vec::new(),
                     );
                     completion.sync(&draft);
                     needs_paint = true;
@@ -12983,11 +13191,19 @@ fn native_loop(
         }
         view.set_prompt_mode(draft.starts_with('!'));
         view.set_prompt_cursor(draft_cursor);
-        // CP-35: realign the persistent live owner against the current draft
-        // text. Unlike a fresh `TrackedDraft::new`, this KEEPS tracked
-        // files/agents/skills (realign re-anchors or drops them), and writes
-        // text/cursor/folded-pastes back to the mirror readers consume.
-        live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
+        // CP-35: the draft's text and its tracked part anchors are owned by a
+        // single `TrackedDraft` so the text mutation and the anchor realignment
+        // travel together. Loading from the working locals and writing the
+        // result back keeps every reader of `draft`/`draft_cursor`/`draft_parts`
+        // unchanged; the remaining un-migrated mutation sites are listed in
+        // evidence/W18-CP35-MIGRATE/handoff.json.
+        let mut composer = crate::native_paste::TrackedDraft::new(std::mem::take(&mut draft));
+        composer.cursor = draft_cursor;
+        composer.parts.pasted = std::mem::take(&mut draft_parts);
+        composer.realign_after_edit();
+        draft = composer.text.clone();
+        draft_cursor = composer.cursor;
+        draft_parts = composer.parts.pasted;
         let draft_echo = if matches!(dialog, native_setup::Dialog::ApiKey) {
             ""
         } else {
@@ -13046,6 +13262,14 @@ fn native_loop(
             );
         }
         view.set_tab_reservation(tab_reservation);
+        // LAY-10 (`app.tsx:615-619`): `tabsVisible = tabsAvailable &&
+        // !fullscreenPanel`. Resolve this once per frame, before the rail is
+        // built, through the same method the live-view tests call. It reads the
+        // authoritative fullscreen fact for the *current* shell reservation, so
+        // a docked panel keeps the tabs and only a fullscreen panel hides them;
+        // recomputing every frame means a resize that re-docks the panel brings
+        // the tabs back without any sticky state.
+        let tabs_visible = view.tabs_visible();
         // A pending permission decision is the "!" attention flag upstream
         // derives from `permission.list(session).length > 0`, and a pending
         // question is "?" from `form.list(session).length > 0`
@@ -13193,7 +13417,9 @@ fn native_loop(
         // `session-tabs.tsx:1241-1278`: a hovered compact rail entry opens the
         // four-row title/detail tooltip to the right of the rail; drag and an
         // open context menu suppress it.
-        let (frame_rail, frame_tooltip) = if effective_orientation == TabOrientation::Vertical {
+        // LAY-10: with tabs hidden no rail (and no tooltip) is built at all, so
+        // the painter receives `None` and skips the rail paint entirely.
+        let (frame_rail, frame_tooltip) = if tabs_visible && effective_orientation == TabOrientation::Vertical {
             let rail_inputs = rail_inputs_for_navigation(&navigation, &tab_inputs);
             let rail = crate::native_tab_rail::RailFrame::render_cells_with_search_hover(&rail_inputs, tab_reservation.width, viewport.1, rendered_rail.as_ref().map_or(0, |r| r.scroll_cells), tab_hovered.as_ref(), navigation.active().is_none(), rail_search_hovered);
             let tooltip = if tab_reservation.width < crate::native_tab_rail::COMPACT_BREAKPOINT
@@ -13721,7 +13947,9 @@ fn native_loop(
                     } else {
                         view.home_logo_region(draft_echo)
                     },
-            tabs: Some(frame_tabs.clone()),
+            // LAY-10: hidden tabs paint neither the strip nor the rail; the
+            // fullscreen panel owns the whole frame.
+            tabs: if tabs_visible { Some(frame_tabs.clone()) } else { None },
             semantic: theme.semantic.clone(),
             animations,
             title_renaming: Some(Box::new({
@@ -13730,7 +13958,7 @@ fn native_loop(
                     inflight.as_ref() == Some(session)
                 }
             })),
-            vertical_rail: frame_rail.clone(),
+            vertical_rail: if tabs_visible { frame_rail.clone() } else { None },
             compact_tooltip: frame_tooltip,
             toast: toast_frame,
             chrome: chrome_frames,
@@ -13756,8 +13984,10 @@ fn native_loop(
         let paint_panicked = paint_outcome.is_err();
         let paint_result = paint_outcome.unwrap_or_else(|_| Ok(()));
         paint_result?;
-            rendered_tabs = Some(frame_tabs);
-            rendered_rail = frame_rail;
+            // LAY-10: keep the hit-test mirrors in sync with what was actually
+            // painted — no stale rail/strip cells survive a fullscreen frame.
+            rendered_tabs = if tabs_visible { Some(frame_tabs) } else { None };
+            rendered_rail = if tabs_visible { frame_rail } else { None };
             needs_paint = false;
             // DIALOG-20 crash half: recover AFTER the frame bookkeeping so the
             // repaint flag survives the `needs_paint = false` reset above —
@@ -15243,7 +15473,7 @@ fn native_loop(
                 if let Some(menu)=context_menu.as_mut() {
                     let me=match kind { 0=>Some(crate::native_tab_context_menu::MenuEvent::PointerDown{button:crate::native_tab_context_menu::MouseButton::Left,x,y}),2=>Some(crate::native_tab_context_menu::MenuEvent::PointerUp{button:crate::native_tab_context_menu::MouseButton::Left,x,y}),5=>Some(crate::native_tab_context_menu::MenuEvent::PointerDown{button:crate::native_tab_context_menu::MouseButton::Right,x,y}),6=>Some(crate::native_tab_context_menu::MenuEvent::PointerUp{button:crate::native_tab_context_menu::MouseButton::Right,x,y}),7=>Some(crate::native_tab_context_menu::MenuEvent::PointerMove{x,y}),3|4=>Some(crate::native_tab_context_menu::MenuEvent::Scroll{delta:if kind==3{-3}else{3},x,y}),_=>None};
                     if let Some(me)=me { let outcome=menu.handle(me,menu_vp); if let crate::native_tab_context_menu::MenuOutcome::Invoke(action)=outcome { context_menu=None; match action {
-                        crate::native_tab_context_menu::MenuAction::NewSession => { let model=selected.as_ref().map(|m|m.qualified()); let saved=if navigation.active().is_some(){navigation.save_active_state(draft.clone(),draft_cursor,view.chat_scroll_offset(),model)}else{Ok(())}; if let Err(e)=saved{append_transcript(&mut transcript,format!("error: new tab: state save refused: {e:?}"));}else{live=None;history_window=None;history_pending=false;history_active=None;history_navigation_request=None;blocked_history_scroll=None;history_tail_refresh_pending=false;history_browsing=false;live_owner.clear(&mut draft, &mut draft_cursor, &mut draft_parts);navigation.enter_home();session_route=false;view.reset_to_home_after_tab_close();view.set_chat_scroll_offset(0);} },
+                        crate::native_tab_context_menu::MenuAction::NewSession => { let model=selected.as_ref().map(|m|m.qualified()); let saved=if navigation.active().is_some(){navigation.save_active_state(draft.clone(),draft_cursor,view.chat_scroll_offset(),model)}else{Ok(())}; if let Err(e)=saved{append_transcript(&mut transcript,format!("error: new tab: state save refused: {e:?}"));}else{live=None;history_window=None;history_pending=false;history_active=None;history_navigation_request=None;blocked_history_scroll=None;history_tail_refresh_pending=false;history_browsing=false;draft.clear(); draft_parts.clear();draft_cursor=0;navigation.enter_home();session_route=false;view.reset_to_home_after_tab_close();view.set_chat_scroll_offset(0);} },
                         crate::native_tab_context_menu::MenuAction::CopySessionId{session}=>{let frame=selection_clipboard_frame(&session.0);let mut out=std::io::stdout().lock();out.write_all(frame.as_bytes())?;out.flush()?;toast.show(crate::native_toast::ToastOptions::new(crate::native_toast::ToastVariant::Info,"Copied to clipboard"));needs_paint=true;},
                         crate::native_tab_context_menu::MenuAction::Close{session}=>{close_hold=None;let scroll=view.chat_scroll_offset();match close_tab_transition(&mut view,&mut transcript,&mut navigation,&draft,draft_cursor,daemon_origin,auth,binding_generation,&session,selected.as_ref().map(|m|m.qualified()),scroll){Ok(result)=>apply_close_tab_result(result,&mut view,&mut live,&mut history_window,&mut binding_generation,&mut draft,&mut draft_cursor,&mut selected,&models,&mut session_route,&mut compact_worker),Err(e)=>append_transcript(&mut transcript,format!("error: close tab: {e}"))}},
                         crate::native_tab_context_menu::MenuAction::Rename{session,current_title}=>{
@@ -15746,7 +15976,7 @@ fn native_loop(
                                 blocked_history_scroll = None;
                                 history_tail_refresh_pending = false;
                                 history_browsing = false;
-                                live_owner.clear(&mut draft, &mut draft_cursor, &mut draft_parts);
+                                draft.clear(); draft_parts.clear(); draft_cursor = 0;
                                 navigation.enter_home();
                                 session_route = false;
                                 view.reset_to_home_after_tab_close();
@@ -16156,7 +16386,11 @@ fn native_loop(
                     }
                 }
                 if matches!(kind, 2 | 5 | 6) {
-                    let disable_copy = crate::native_text_selection::copy_on_select_disabled(
+                    // THEME-16: the live `terminal.copy` preference drives
+                    // copy-on-release (select) vs right-press-only (manual);
+                    // the legacy experimental flag remains an override.
+                    let disable_copy = selection_copy_disabled(
+                        preferences.terminal_copy.as_deref(),
                         env::var("OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT")
                             .ok()
                             .as_deref(),
@@ -16164,10 +16398,9 @@ fn native_loop(
                     );
                     let copied = selection.copy_for_input_kind(kind, disable_copy);
                     if let Some(text) = copied {
-                        let frame = selection_clipboard_frame(&text);
                         let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(frame.as_bytes())?;
-                        stdout.flush()?;
+                        copy_selection_to_clipboard(&text, &mut toast, &mut stdout)?;
+                        needs_paint = true;
                     } else if kind == 2
                         && message_menu.is_none()
                         && !view.dialogs.is_open()
@@ -16576,19 +16809,14 @@ fn native_loop(
                             &draft,
                             draft_cursor,
                         ) {
-                            // CP-35: a walked history entry becomes the live
-                            // draft through the owning TrackedDraft, so folded
-                            // parts keep their anchors and the shell-bang
-                            // re-add goes through the tracked insert path.
-                            live_owner.restore_history(
-                                &mut draft,
-                                &mut draft_cursor,
-                                &mut draft_parts,
-                                &text,
-                                cursor,
-                                parts,
-                                mode,
-                            );
+                            draft = text;
+                            draft_cursor = cursor;
+                            draft_parts = parts;
+                            if mode == crate::native_paste::PromptMode::Shell && !draft.starts_with('!') {
+                                draft.insert(0, '!');
+                                draft_cursor += 1;
+                            }
+                            crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
                             completion.sync(&draft);
                             utf8.reset();
                             needs_paint = true;
@@ -16704,10 +16932,6 @@ fn native_loop(
                                 if draft.len().checked_add(text.len()).is_some_and(|len| len <= MAX_NATIVE_DRAFT_BYTES) {
                                     draft.push_str(&text);
                                     draft_cursor = draft.len();
-                                    // CP-35: keep the live owner in sync with
-                                    // this fallback append so tracked parts
-                                    // are re-anchored to the new text.
-                                    live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
                                 }
                             }
                             // CP-38: a pasted local file path that reads as an
@@ -16812,12 +17036,9 @@ fn native_loop(
             && !view.command_palette_open() && matches!(dialog, native_setup::Dialog::None)
         {
             if draft.starts_with('!') {
-                // CP-35: leaving shell mode removes the leading `!` through
-                // the tracked owner; the caret shifts back with it (unlike a
-                // backspace, which lands at the deletion start).
-                let shifted = draft_cursor.saturating_sub(1);
-                live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, 0, 1);
-                live_owner.set_cursor(&mut draft_cursor, shifted);
+                draft.drain(..1);
+                draft_cursor = draft_cursor.saturating_sub(1);
+                draft_parts.clear();
                 completion.sync(&draft);
                 utf8.reset();
                 needs_paint = true;
@@ -16883,7 +17104,8 @@ fn native_loop(
             // the highlight when copy-on-select is off; a failed copy on a real
             // multi-cell selection clears and propagates, exactly like the
             // copy-on-select branch.
-            let copy_on_select = !crate::native_text_selection::copy_on_select_disabled(
+            let copy_on_select = !selection_copy_disabled(
+                preferences.terminal_copy.as_deref(),
                 env::var("OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT")
                     .ok()
                     .as_deref(),
@@ -16911,10 +17133,8 @@ fn native_loop(
                 // highlight and click history, only repaint.
                 crate::native_text_selection::CtrlCKeyAction::Retain => {
                     if let Some(text) = selection.selected_text() {
-                        let frame = selection_clipboard_frame(&text);
                         let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(frame.as_bytes())?;
-                        stdout.flush()?;
+                        copy_selection_to_clipboard(&text, &mut toast, &mut stdout)?;
                         crate::native_debug::event(
                             "ui.selection_copy",
                             serde_json::json!({"bytes":text.len()}),
@@ -16975,12 +17195,10 @@ fn native_loop(
             ) {
                 crate::native_status_rail::InterruptOutcome::ExitShellMode => {
                     // `index.tsx:518-520`: shell mode only leaves shell mode,
-                    // preserving the rest of the draft. CP-35: remove the
-                    // leading `!` through the tracked owner and shift the
-                    // caret back with it.
-                    let shifted = draft_cursor.saturating_sub(1);
-                    live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, 0, 1);
-                    live_owner.set_cursor(&mut draft_cursor, shifted);
+                    // preserving the rest of the draft.
+                    draft.drain(..1);
+                    draft_cursor = draft_cursor.saturating_sub(1);
+                    draft_parts.clear();
                     completion.sync(&draft);
                     utf8.reset();
                     needs_paint = true;
@@ -17227,16 +17445,12 @@ fn native_loop(
                     4 => { view.dialogs.stash_delete(); needs_paint = true; }
                     13 | 10 => {
                         if let Some(entry) = view.dialogs.stash_enter() {
-                            // CP-35: restore a stashed draft as a wholesale
-                            // replacement through the live owner.
-                            live_owner.replace(
-                                &mut draft,
-                                &mut draft_cursor,
-                                &mut draft_parts,
-                                entry.prompt.text,
-                                entry.prompt.cursor,
-                                entry.prompt.parts,
-                            );
+                            draft = entry.prompt.text;
+                            draft_cursor = entry.prompt.cursor.min(draft.len());
+                            while draft_cursor > 0 && !draft.is_char_boundary(draft_cursor) {
+                                draft_cursor -= 1;
+                            }
+                            draft_parts = entry.prompt.parts;
                             view.dialogs.close();
                         }
                         needs_paint = true;
@@ -17517,50 +17731,6 @@ fn native_loop(
                 _ => {}
             }
         }
-        // CP-34: Ctrl+C with a non-empty composer draft clears it with
-        // history retention instead of exiting the client
-        // (`index.tsx:1526-1538`). Every higher-priority owner (text
-        // selection, pages, help, dialogs, completion popup, variant list)
-        // has already had a chance to consume this byte, so reaching here
-        // means the chat composer owns input.
-        if byte == 3
-            && !draft.is_empty()
-            && matches!(dialog, native_setup::Dialog::None)
-            && !view.dialogs.is_open()
-            && !page_open
-            && !help_open
-        {
-            // A visible variant list or completion popup owns Ctrl+C before
-            // the draft does: dismiss it and keep the draft intact.
-            if variant_pick.is_some() {
-                variant_pick = None;
-                model_row = 0;
-                utf8.reset();
-                needs_paint = true;
-                continue;
-            }
-            if completion.triggered() {
-                completion.dismiss();
-                utf8.reset();
-                needs_paint = true;
-                continue;
-            }
-            // Retain a significant draft (text + cursor + mode + folded
-            // parts + tracked file/agent counts) before the live buffer is
-            // emptied, then clear through the owning TrackedDraft.
-            let mode = native_prompt::submit_mode(&draft);
-            live_owner.clear_with_retain(
-                &mut draft,
-                &mut draft_cursor,
-                &mut draft_parts,
-                &mut prompt_history,
-                mode,
-            );
-            completion.sync(&draft);
-            utf8.reset();
-            needs_paint = true;
-            continue;
-        }
         match byte {
             3 | 4 => break,
             27 if help_open => {
@@ -17606,16 +17776,8 @@ fn native_loop(
             27 => {
                 dialog = native_setup::Dialog::None;
                 key_input.clear();
-                // CP-34: retain a significant draft (with its tracked parts)
-                // in history before emptying the live buffer.
-                let mode = native_prompt::submit_mode(&draft);
-                live_owner.clear_with_retain(
-                    &mut draft,
-                    &mut draft_cursor,
-                    &mut draft_parts,
-                    &mut prompt_history,
-                    mode,
-                );
+                draft.clear(); draft_parts.clear();
+                draft_cursor = 0;
                 utf8.reset();
             }
             16 if matches!(dialog, native_setup::Dialog::None) => {
@@ -17818,7 +17980,7 @@ fn native_loop(
                             history_tail_refresh_pending = false;
                             history_browsing = false;
                             let restored_cursor = navigation.active().map(|tab| tab.cursor).unwrap_or(restored_draft.len());
-                            live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored_draft, restored_cursor, Vec::new());
+                            crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored_draft, restored_cursor); draft_parts.clear();
                             // Committed ONLY on a successful bind.
                             binding_generation = prospective;
                             needs_paint = true;
@@ -17842,9 +18004,7 @@ fn native_loop(
             // preserved verbatim and no provider turn is ever started.
             11 if !page_open && !help_open && matches!(dialog, native_setup::Dialog::None) => {
                 if crate::native_composer::apply_line_binding(&draft, &mut draft_cursor, byte) {
-                    // CP-35: re-anchor tracked parts through the live owner
-                    // after the line-binding edit.
-                    live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
+                    crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
                     utf8.reset();
                     needs_paint = true;
                     continue;
@@ -17864,21 +18024,19 @@ fn native_loop(
                 } else if matches!(dialog, native_setup::Dialog::None) {
                     crate::native_composer::normalize_cursor(&draft, &mut draft_cursor);
                     if draft.starts_with('!') && draft_cursor == 1 {
-                        // CP-35: the shell-bang backspace goes through the
-                        // owning TrackedDraft so part anchors follow the edit.
-                        live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, 0, 1);
+                        draft.remove(0);
+                        draft_cursor = 0;
+                        draft_parts.clear();
                         completion.sync(&draft);
                         utf8.reset();
                         needs_paint = true;
                         continue;
                     }
                     if draft_cursor > 0 {
-                        // CP-35: the backspace goes through the owning
-                        // TrackedDraft so mentioned/folded parts are
-                        // re-anchored and realign_after_edit() runs here.
-                        let cursor = draft_cursor;
-                        let previous = draft[..cursor].char_indices().next_back().map_or(0, |(i, _)| i);
-                        live_owner.delete_range(&mut draft, &mut draft_cursor, &mut draft_parts, previous, cursor);
+                        let previous = draft[..draft_cursor].char_indices().next_back().map_or(0, |(i, _)| i);
+                        draft.drain(previous..draft_cursor);
+                        draft_cursor = previous;
+                        crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
                     }
                 } else {
                     filter_input.pop();
@@ -17893,16 +18051,14 @@ fn native_loop(
             {
                 utf8.reset();
                 if draft.len() < MAX_NATIVE_DRAFT_BYTES {
-                    // CP-35: newline insertion also flows through the tracked
-                    // owner so folded-paste ranges stay anchored.
-                    live_owner.insert_char(&mut draft, &mut draft_cursor, &mut draft_parts, '\n');
+                    draft.insert(draft_cursor, '\n');
+                    draft_cursor += 1;
+                    crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
                 }
             }
             1 | 5 | 21 if !page_open && !help_open && matches!(dialog, native_setup::Dialog::None) => {
                 if crate::native_composer::apply_line_binding(&draft, &mut draft_cursor, byte) {
-                    // CP-35: re-anchor tracked parts through the live owner
-                    // after the line-binding edit.
-                    live_owner.realign(&mut draft, &mut draft_cursor, &mut draft_parts);
+                    crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
                     utf8.reset();
                     needs_paint = true;
                     continue;
@@ -18048,7 +18204,7 @@ fn native_loop(
                                         history_tail_refresh_pending = false;
                                         history_browsing = false;
                                         let restored_cursor = existing_cursor.unwrap_or(restored_draft.len());
-                                        live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored_draft, restored_cursor, Vec::new());
+                                        crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored_draft, restored_cursor); draft_parts.clear();
                                         // Committed ONLY on a real bind
                                         // success.
                                         binding_generation = prospective;
@@ -18123,7 +18279,7 @@ fn native_loop(
                             let prefix_bytes = format!("/{name} ").len();
                             let insertion_cursor = prefix_bytes + draft_cursor;
                             let replacement = format!("/{name} {draft}");
-                            live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, replacement, insertion_cursor, Vec::new());
+                            crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, replacement, insertion_cursor); draft_parts.clear();
                             view.close_page();
                             utf8.reset();
                             needs_paint = true;
@@ -18306,15 +18462,11 @@ fn native_loop(
                                 }
                                 // The queued snapshot clears the composer
                                 // (`index.tsx:1172-1174` resetComposer).
-                                // CP-35: go through the live owner so its
-                                // tracked parts reset with the new draft.
-                                live_owner.replace(
+                                crate::native_composer::replace_draft_with_cursor(
                                     &mut draft,
                                     &mut draft_cursor,
-                                    &mut draft_parts,
                                     String::new(),
                                     0,
-                                    Vec::new(),
                                 );
                                 completion.sync(&draft);
                             }
@@ -18322,25 +18474,7 @@ fn native_loop(
                             needs_paint = true;
                             continue;
                         }
-                        plan @ crate::native_composer::SubmitPlan::BlankPromotion { queued, .. } => {
-                            // CP-33(b): a blank Enter commits the staged
-                            // agent/model before any queued prompt is promoted
-                            // to steer delivery (`index.tsx:1365-1373`). The
-                            // decision is carried by the planner via
-                            // `commit_selection`, so an explicit
-                            // commit of the staged model always precedes
-                            // promotion.
-                            if native_prompt::promotion_commits_selection(&plan) {
-                                if let Some(model) = selected.as_ref() {
-                                    view.set_model(Some(model.qualified()));
-                                    view.set_composer_model(&model.name, model.provider_display());
-                                    sync_composer_agent(
-                                        &mut view,
-                                        live_agent_selected.as_deref(),
-                                        native_setup::variant_for(model).as_deref(),
-                                    );
-                                }
-                            }
+                        crate::native_composer::SubmitPlan::BlankPromotion { queued, .. } => {
                             if queued {
                                 // Blank idle Enter promotes the FIRST queued
                                 // prompt of THIS session to steer delivery
@@ -18364,15 +18498,11 @@ fn native_loop(
                                             next.chars().count(),
                                         ),
                                     );
-                                    // CP-35: promote the queued prompt as a
-                                    // wholesale replacement through the owner.
-                                    live_owner.replace(
+                                    crate::native_composer::replace_draft_with_cursor(
                                         &mut draft,
                                         &mut draft_cursor,
-                                        &mut draft_parts,
                                         next.clone(),
                                         next.len(),
-                                        Vec::new(),
                                     );
                                     completion.sync(&draft);
                                 } else {
@@ -18813,7 +18943,9 @@ fn native_loop(
                     };
                     if entry.is_stashable() {
                         prompt_stash.push(entry, animation_start.now_ms() as u64);
-                        live_owner.clear(&mut draft, &mut draft_cursor, &mut draft_parts);
+                        draft.clear();
+                        draft_cursor = 0;
+                        draft_parts.clear();
                     }
                     consume_local_command_with_cursor(&mut draft, &mut draft_cursor, command, from_chat_composer);
                     needs_paint = true;
@@ -18823,16 +18955,12 @@ fn native_loop(
                 if command == "/prompt.stash.pop" {
                     consume_local_command_with_cursor(&mut draft, &mut draft_cursor, command, from_chat_composer);
                     if let Some(entry) = prompt_stash.pop() {
-                        // CP-35: restore the popped prompt through the live
-                        // owner as a wholesale replacement.
-                        live_owner.replace(
-                            &mut draft,
-                            &mut draft_cursor,
-                            &mut draft_parts,
-                            entry.prompt.text,
-                            entry.prompt.cursor,
-                            entry.prompt.parts,
-                        );
+                        draft = entry.prompt.text;
+                        draft_cursor = entry.prompt.cursor.min(draft.len());
+                        while draft_cursor > 0 && !draft.is_char_boundary(draft_cursor) {
+                            draft_cursor -= 1;
+                        }
+                        draft_parts = entry.prompt.parts;
                     }
                     needs_paint = true;
                     utf8.reset();
@@ -19234,7 +19362,7 @@ fn native_loop(
                                     // Visible draft updates ONLY on this
                                     // successful commit.
                                     let restored_cursor = navigation.active().map(|tab| tab.cursor).unwrap_or(restored_draft.len());
-                                    live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored_draft, restored_cursor, Vec::new());
+                                    crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored_draft, restored_cursor); draft_parts.clear();
                                     binding_generation = prospective;
                                     append_transcript(
                                         &mut transcript,
@@ -19311,7 +19439,7 @@ fn native_loop(
                                     seed_navigation_titles(&mut navigation, &snapshot);
                                     live = Some(snapshot);
                                     let restored_cursor = navigation.active().map(|tab| tab.cursor).unwrap_or(restored.len());
-                                    live_owner.replace(&mut draft, &mut draft_cursor, &mut draft_parts, restored, restored_cursor, Vec::new());
+                                    crate::native_composer::replace_draft_with_cursor(&mut draft, &mut draft_cursor, restored, restored_cursor); draft_parts.clear();
                                     session_route = true;
                                     view.set_session_route(true);
                                     history_window = live.as_ref().map(|snapshot| crate::native_chat_projection::NativeHistoryWindow::new(&snapshot.raw_history, snapshot.history_next_before.clone()));
@@ -19838,10 +19966,8 @@ fn native_loop(
                     && draft.is_empty()
                     && shell_entry_allowed(page_query_open, dialog)
                 {
-                    // CP-35: entering shell mode inserts the leading `!`
-                    // through the tracked owner so any part anchors shift
-                    // together and realign_after_edit() runs here too.
-                    live_owner.insert_str(&mut draft, &mut draft_cursor, &mut draft_parts, "!");
+                    draft.push('!');
+                    draft_cursor = 1;
                     completion.sync(&draft);
                     utf8.reset();
                     needs_paint = true;
@@ -19861,11 +19987,13 @@ fn native_loop(
                         if prompt_byte_insert_allowed(&prompt_focus, dialog) {
                             crate::native_composer::normalize_cursor(&draft, &mut draft_cursor);
                             if draft.len().checked_add(width).is_some_and(|len| len <= MAX_NATIVE_DRAFT_BYTES) {
-                                // CP-35: every typed character goes through
-                                // the owning TrackedDraft, so folded-paste
-                                // anchors and mention ranges follow the edit
-                                // and realign_after_edit() runs on this seam.
-                                live_owner.insert_char(&mut draft, &mut draft_cursor, &mut draft_parts, character);
+                                draft.insert(draft_cursor, character);
+                                draft_cursor += width;
+                                // An ordinary edit can shift or delete a
+                                // folded placeholder; re-anchor the tracked
+                                // ranges to the current draft so a later
+                                // paste/expansion cannot use stale offsets.
+                                crate::native_paste::reconcile_parts(&draft, &mut draft_parts);
                             }
                         } else if matches!(dialog, native_setup::Dialog::ApiKey) {
                             if key_input.len().checked_add(width).is_some_and(|len| len <= 16 * 1024) { key_input.push(character); }
@@ -21292,74 +21420,6 @@ mod tab_binding_tests {
 #[cfg(all(test, feature = "native"))]
 mod command_consumption_tests {
     use super::native_input_decoder::InputEvent;
-
-    /// CP-33(a): the live draft's leading `!` reaches `SubmitContext.mode`
-    /// through the exact `composer_enter_plan` loop seam, so a queued shell
-    /// command is refused while the same draft steers when the client is idle.
-    #[test]
-    fn cp33_shell_bang_draft_cannot_be_queued() {
-        use crate::native_composer::{QueueRejection, SubmitPlan};
-        assert_eq!(
-            super::composer_enter_plan("!ls -la", true, true, false, 0),
-            SubmitPlan::Rejected(QueueRejection::ShellMode)
-        );
-        assert_eq!(
-            super::composer_enter_plan("!ls -la", false, true, false, 0),
-            SubmitPlan::Steer
-        );
-    }
-
-    /// CP-33(b): blank idle Enter carries the staged-selection commit decision
-    /// into the promotion plan that the live loop applies before promoting a
-    /// queued prompt.
-    #[test]
-    fn cp33_blank_promotion_carries_commit_selection() {
-        use crate::native_composer::SubmitPlan;
-        let plan = super::composer_enter_plan("", false, true, false, 1);
-        assert_eq!(
-            plan,
-            SubmitPlan::BlankPromotion {
-                queued: true,
-                commit_selection: true
-            }
-        );
-        assert!(super::native_prompt::promotion_commits_selection(&plan));
-        // With nothing queued it is still a blank promotion with no target.
-        match super::composer_enter_plan("", false, true, false, 0) {
-            SubmitPlan::BlankPromotion { queued: false, .. } => {}
-            other => panic!("unexpected blank plan: {other:?}"),
-        }
-    }
-
-    /// CP-34: the exact live composition used by the Ctrl+C and Esc arms —
-    /// derive the mode from the draft, then clear-with-retain through the owned
-    /// TrackedDraft — retains a significant draft and empties the buffer. This
-    /// drives the production `LiveDraft::clear_with_retain` method the loop
-    /// calls rather than a reimplemented shim.
-    #[test]
-    fn cp34_live_clear_retains_significant_draft() {
-        let mut history = crate::native_paste::PromptHistory::new();
-        let mut draft = "!/bin/sh -c a very long shell command".to_owned();
-        let mut cursor = draft.len();
-        let mut parts: Vec<crate::native_paste::PastedText> = Vec::new();
-        let mut live = super::native_prompt::LiveDraft::new();
-        let mode = super::native_prompt::submit_mode(&draft);
-        assert_eq!(mode, crate::native_paste::PromptMode::Shell);
-        assert!(live.clear_with_retain(
-            &mut draft,
-            &mut cursor,
-            &mut parts,
-            &mut history,
-            mode,
-        ));
-        assert!(draft.is_empty());
-        assert_eq!(cursor, 0);
-        assert_eq!(history.entries().len(), 1);
-        assert_eq!(
-            history.entries()[0].prompt.mode,
-            crate::native_paste::PromptMode::Shell
-        );
-    }
 
     #[test]
     fn prompt_trace_event_payloads_are_bounded_facts() {

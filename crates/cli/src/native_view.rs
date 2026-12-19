@@ -3019,6 +3019,22 @@ impl NativeView {
             == crate::native_pane_resize::PanelPresentation::Fullscreen
     }
 
+    /// LAY-10 (`app.tsx:615-619`): `tabsVisible = tabsAvailable && !fullscreenPanel`.
+    /// The tab shell (horizontal strip or vertical rail) hides *only* while the
+    /// live diff panel is fullscreen; a docked panel keeps it. The live loop
+    /// resolves this once per frame, before it builds the rail, through this
+    /// same method the live-view tests call — so an inverted condition in the
+    /// painter cannot hide behind a re-implemented test expression. It is
+    /// computed from current state every frame, so a resize that re-docks the
+    /// panel naturally brings the tabs back with no sticky bookkeeping.
+    #[must_use]
+    pub fn tabs_visible(&self) -> bool {
+        crate::native_pane_resize::tabs_visible(
+            self.tab_reservation.orientation.is_some(),
+            self.diff_panel_fullscreen(),
+        )
+    }
+
     #[must_use]
     pub fn diff_panel_patch(&self) -> Option<&str> {
         self.diff_panel.patch.as_deref()
@@ -8565,6 +8581,56 @@ mod live_diff_panel_tests {
         assert!(view.diff_panel_fullscreen());
         assert_eq!(view.presentation().main_width, 0);
     }
+
+    // LAY-10: the live loop and the paint tests both read `tabs_visible()`, so
+    // this asserts the shared decision, not a re-implemented expression. With a
+    // 42-cell rail, 150 columns leave the 108 needed to dock the panel (tabs
+    // stay); 149 columns force fullscreen (tabs hide). Explicit fullscreen
+    // hides them at any width, and closing the panel restores them.
+    #[test]
+    fn lay10_tabs_visible_only_while_panel_is_docked() {
+        use crate::native_tabs::TabOrientation;
+        let shell = |cols: u16, rows: u16| {
+            TabReservation::for_view_with_width(
+                TabOrientation::Vertical, cols, rows, TabReservation::VERTICAL_WIDTH,
+            )
+        };
+
+        // 150 columns: rail 42 leaves 108 — exactly split-capable. Docked,
+        // so the shell is visible and the session column is still painted.
+        let docked_shell = shell(150, 40);
+        let mut docked = NativeView::new(150, 40);
+        docked.set_session_route(true);
+        docked.set_tab_reservation(docked_shell);
+        assert!(docked.toggle_diff_panel(None, false));
+        assert!(!docked.diff_panel_fullscreen());
+        assert!(docked.tabs_visible());
+        assert!(docked.presentation().main_width > 0);
+
+        // 149 columns: rail 42 leaves 107 — below the split minimum, so the
+        // panel is forced fullscreen and the shell hides.
+        let hidden_shell = shell(149, 40);
+        let mut hidden = NativeView::new(149, 40);
+        hidden.set_session_route(true);
+        hidden.set_tab_reservation(hidden_shell);
+        assert!(hidden.toggle_diff_panel(None, false));
+        assert!(hidden.diff_panel_fullscreen());
+        assert!(!hidden.tabs_visible());
+        assert_eq!(hidden.presentation().main_width, 0);
+
+        // Explicit fullscreen at a wide viewport also hides the shell.
+        let mut explicit = NativeView::new(150, 40);
+        explicit.set_session_route(true);
+        explicit.set_tab_reservation(docked_shell);
+        assert!(explicit.toggle_diff_panel(None, true));
+        assert!(!explicit.tabs_visible());
+
+        // Closing the panel restores tabs regardless of viewport width.
+        explicit.close_diff_panel();
+        assert!(explicit.tabs_visible());
+        hidden.close_diff_panel();
+        assert!(hidden.tabs_visible());
+    }
 }
 
 #[cfg(test)]
@@ -8799,6 +8865,57 @@ mod tests {
             frame[composer_start - 1].trim().is_empty(),
             "LAY-15: reserved row above an empty transcript carries no text: {:?}",
             frame[composer_start - 1]
+        );
+    }
+
+    /// LAY-15: the reserved blank row above the composer is unconditional on
+    /// jump state *and* on busy/streaming state. This is the strongest live-path
+    /// case: a busy (history-loading / streaming) assistant turn whose text
+    /// fills the body, with an empty draft and the transcript at the tail, so
+    /// no jump action is installed. The row directly above the composer must
+    /// still be reserved, carry no streaming/transcript text, and carry no
+    /// markdown run spans — nothing may reclaim it for content in any of the
+    /// three observable dimensions (row class, frame text, styled spans).
+    /// The reservation lives in `render_styled_with_spans_mode` and is restated
+    /// in screen order after the visible slice is painted, so it holds here.
+    #[test]
+    fn lay_15_reserved_blank_row_survives_busy_turn_without_jump_action() {
+        let mut view = super::NativeView::new(80, 24);
+        view.set_session_route(true);
+        let text = (0..80)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = crate::native_view_chat::ChatMessage::text(
+            crate::native_view_chat::ChatRole::Assistant,
+            text,
+        );
+        // Busy (streaming/history-loading), empty draft, tail position: no jump
+        // action is present, yet the reserved row above the composer must hold.
+        let frame = view.render_typed("", &[message], true, &[]);
+
+        let classes = view.chat_row_classes();
+        let composer_start = classes
+            .iter()
+            .position(|class| *class == crate::native_view_chat::ChatRowClass::Composer)
+            .expect("composer row painted in the live transcript render");
+        assert!(composer_start > 0, "a row exists above the composer");
+        let reserved = composer_start - 1;
+        assert_eq!(
+            classes[reserved],
+            crate::native_view_chat::ChatRowClass::Blank,
+            "LAY-15: the reserved row stays blank during a busy turn with no jump action: {classes:?}"
+        );
+        assert!(
+            frame[reserved].trim().is_empty(),
+            "LAY-15: the reserved row carries no streaming text during a busy turn: {:?}",
+            frame[reserved]
+        );
+        assert!(
+            view.chat_markdown_spans()
+                .get(reserved)
+                .map_or(true, |spans| spans.is_empty()),
+            "LAY-15: the reserved row carries no markdown spans during a busy turn"
         );
     }
 
@@ -13105,6 +13222,155 @@ mod route_inset_boundary_tests {
         assert!(
             !view.send_button_hit(draft, sx.saturating_sub(1), sy),
             "the cell left of the button misses"
+        );
+    }
+
+    /// LAY-02 / CP-04 / PAR-14 direct probe contract, in one sweep: at every
+    /// boundary width the published inset, the composer box edges, the actually
+    /// painted frame cells, the U+2503 rail border column and the caret/send
+    /// rectangles all agree. The inset flips 1 -> 2 exactly at FULL terminal
+    /// width 44 (never at the narrower tab-rail/sidebar column), every painted
+    /// row is cell-exact to the whole terminal width (saturating on tiny
+    /// viewports), and the composer box — when it fits — is inset on both sides
+    /// by that one value. Expectations are derived from the published inset so
+    /// a consumer that regressed to a literal 2 / `width - 4` breaks an
+    /// equality rather than a hand-copied constant.
+    #[test]
+    fn route_inset_probe_contract_across_boundary_widths() {
+        let draft = "draft";
+        for (cols, expected_inset) in [(0u16, 1u16), (1, 1), (2, 1), (43, 1), (44, 2)] {
+            let mut view = NativeView::new(cols, 24);
+            view.set_session_route(true);
+            assert_eq!(
+                view.session_route_inset(),
+                expected_inset,
+                "inset helper at {cols}"
+            );
+            assert_eq!(
+                view.presentation().main_padding,
+                expected_inset,
+                "published presentation inset keys on full terminal width {cols}"
+            );
+
+            let rows = view.render_typed(draft, &[], false, &[]);
+            if cols == 0 {
+                assert!(rows.is_empty(), "zero-width frame paints no rows");
+                continue;
+            }
+            for row in &rows {
+                let mut cells = 0usize;
+                crate::native_view_layout::visit_unpadded_cells(
+                    row,
+                    usize::from(u16::MAX),
+                    |_, cell| cells += cell,
+                );
+                assert_eq!(cells, usize::from(cols), "cell-exact row at {cols}: {row:?}");
+            }
+
+            // The composer box is suppressed on tiny viewports (`width <= 4`).
+            // Where it exists its left edge and width come from the published
+            // inset with saturating math, so the painted frame cannot disagree
+            // with the geometry projection at the 43/44 boundary.
+            let Some((left, top, width, height)) = view.composer_region(draft) else {
+                continue;
+            };
+            let pad = expected_inset.min(cols / 2);
+            assert_eq!(left, pad, "composer left edge at {cols}");
+            assert_eq!(
+                width,
+                cols.saturating_sub(2 * pad),
+                "composer width at {cols}"
+            );
+
+            // The actual U+2503 rail border paints exactly on the region's left
+            // edge — this is the rendered cell, not just the metadata box.
+            let mut bordered = 0usize;
+            for index in top..top + height {
+                let row = &rows[usize::from(index)];
+                if let Some(border) = row.chars().position(|cell| cell == '┃') {
+                    assert_eq!(
+                        border,
+                        usize::from(left),
+                        "U+2503 border column at {cols} row {index}: {row:?}"
+                    );
+                    bordered += 1;
+                }
+            }
+            assert!(
+                bordered > 0,
+                "the rail border paints inside the composer region at {cols}"
+            );
+
+            // The caret projection and the send pointer rectangle share the
+            // same inset-derived box, and the hit test agrees with its edges.
+            let (caret_x, caret_y) = view.chat_cursor(draft, draft.len()).expect("caret");
+            assert!(
+                caret_x >= left
+                    && caret_x < left.saturating_add(width)
+                    && caret_y >= top
+                    && caret_y < top.saturating_add(height),
+                "caret ({caret_x},{caret_y}) inside the composer region at {cols}"
+            );
+            let (sx, sy, sw) = view.send_button_region(draft).expect("send button region");
+            assert!(
+                sx >= left
+                    && sx.saturating_add(sw) <= left.saturating_add(width)
+                    && sy >= top
+                    && sy < top.saturating_add(height),
+                "send button ({sx},{sy}) inside the composer region at {cols}"
+            );
+            assert!(view.send_button_hit(draft, sx, sy), "send hit agrees at {cols}");
+            assert!(
+                !view.send_button_hit(draft, sx.saturating_sub(1), sy),
+                "the cell left of the send button misses at {cols}"
+            );
+        }
+
+        // Wide terminal whose remaining content column is narrow: a 60-cell
+        // vertical tab rail at 100 columns leaves a 40-cell main column, yet
+        // the inset predicate still keys on the FULL 100-column terminal (2),
+        // and the border/caret follow the tab-shifted absolute columns.
+        let mut wide = NativeView::new(100, 30);
+        wide.set_session_route(true);
+        wide.set_tab_reservation(crate::native_tabs::TabReservation {
+            orientation: Some(crate::native_tabs::TabOrientation::Vertical),
+            width: 60,
+            ..Default::default()
+        });
+        let presentation = wide.presentation();
+        assert_eq!(presentation.main_offset, 60, "tab rail offset");
+        assert_eq!(presentation.main_width, 40, "narrow remaining main column");
+        assert_eq!(
+            presentation.main_padding, 2,
+            "inset keys on the 100-column terminal, not the 40-cell column"
+        );
+        let rows = wide.render_typed(draft, &[], false, &[]);
+        let (left, top, width, height) = wide.composer_region(draft).expect("composer region");
+        assert_eq!(
+            (left, width),
+            (62, 36),
+            "tab offset + wide inset on the left, box subtracts both insets"
+        );
+        let mut bordered = 0usize;
+        for index in top..top + height {
+            let row = &rows[usize::from(index)];
+            if let Some(border) = row.chars().position(|cell| cell == '┃') {
+                assert_eq!(
+                    border,
+                    usize::from(left),
+                    "U+2503 border at the tab-shifted column {left}: {row:?}"
+                );
+                bordered += 1;
+            }
+        }
+        assert!(bordered > 0, "the rail border paints inside the shifted region");
+        let (caret_x, caret_y) = wide.chat_cursor(draft, draft.len()).expect("caret");
+        assert!(
+            caret_x >= left
+                && caret_x < left.saturating_add(width)
+                && caret_y >= top
+                && caret_y < top.saturating_add(height),
+            "caret ({caret_x},{caret_y}) inside the shifted composer region"
         );
     }
 }
