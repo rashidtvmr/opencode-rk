@@ -1,0 +1,14 @@
+{
+  "worktree": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/LINUX-registration-additive-resume",
+  "head": "62f6fed44c410c9b6d53f1ef619fe483522070d0\n",
+  "branch": null,
+  "observedAt": "2026-09-30T08:48:11.248798+00:00",
+  "stagedBytes": 0,
+  "unstagedBytes": 92694,
+  "stagedPaths": [],
+  "unstagedPaths": [
+    "tasks/completion/local.json"
+  ],
+  "untrackedCopied": [],
+  "untrackedTotal": 0
+}

@@ -1,0 +1,15 @@
+{
+  "worktree": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/prov030-red-verify-001",
+  "head": "2798d151dd20f05408cb600384f0a944c6576600",
+  "branch": null,
+  "observedAt": "2026-09-30T09:19:31.979407+00:00",
+  "stagedBytes": 0,
+  "unstagedBytes": 0,
+  "stagedPaths": [],
+  "unstagedPaths": [],
+  "untrackedCopied": [
+    "crates/server/tests/prov_025_request_auth.rs"
+  ],
+  "untrackedTotal": 1,
+  "untrackedLinks": 0
+}

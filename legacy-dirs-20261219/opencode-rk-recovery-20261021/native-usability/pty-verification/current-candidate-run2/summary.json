@@ -1,0 +1,57 @@
+{
+  "binary": "/Users/mymac/Projects/opencode-rk-recovery-20261005/target/debug/oc2",
+  "label": "/Users/mymac/Projects/opencode-rk-recovery-20261005/target/phase1-convergence-20261021/native-usability/pty-verification",
+  "total_trials": 6,
+  "tool_execution_verified": 0,
+  "all_passed": false,
+  "results": [
+    {
+      "choice": "Allow once",
+      "tool_executed": null,
+      "scope_verified": null,
+      "error": "provider not contacted for model discovery",
+      "provider_saved": true,
+      "dialog_visible": null
+    },
+    {
+      "choice": "Deny once",
+      "tool_executed": null,
+      "scope_verified": null,
+      "error": "provider not contacted for model discovery",
+      "provider_saved": true,
+      "dialog_visible": null
+    },
+    {
+      "choice": "Allow for this session",
+      "tool_executed": null,
+      "scope_verified": null,
+      "error": "provider not contacted for model discovery",
+      "provider_saved": true,
+      "dialog_visible": null
+    },
+    {
+      "choice": "Always allow",
+      "tool_executed": null,
+      "scope_verified": null,
+      "error": "provider not contacted for model discovery",
+      "provider_saved": true,
+      "dialog_visible": null
+    },
+    {
+      "choice": "Deny for this session",
+      "tool_executed": null,
+      "scope_verified": null,
+      "error": "provider not contacted for model discovery",
+      "provider_saved": true,
+      "dialog_visible": null
+    },
+    {
+      "choice": "Always deny",
+      "tool_executed": null,
+      "scope_verified": null,
+      "error": "provider not contacted for model discovery",
+      "provider_saved": true,
+      "dialog_visible": null
+    }
+  ]
+}

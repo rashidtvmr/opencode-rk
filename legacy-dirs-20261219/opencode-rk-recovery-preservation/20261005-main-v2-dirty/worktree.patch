@@ -1,0 +1,68 @@
+diff --git a/crates/providers/src/responses.rs b/crates/providers/src/responses.rs
+index 4ab7dca0..19be4694 100644
+--- a/crates/providers/src/responses.rs
++++ b/crates/providers/src/responses.rs
+@@ -323,9 +323,20 @@ impl ResponsesStreamParser {
+         if !saw_data_prefix {
+             data.push_str(event);
+         }
+-        if data.is_empty() || data == "[DONE]" {
++        if data.is_empty() {
+             return Ok(None);
+         }
++        // Some OpenAI-compatible/model-specific streams terminate with the
++        // protocol-level `[DONE]` sentinel but omit a `response.completed`
++        // event. Treat an explicit DONE sentinel as an intentional normal
++        // completion; keep raw transport EOF strict in `next_event()` so an
++        // actually truncated stream is still reported as an error.
++        if data == "[DONE]" {
++            self.completed = true;
++            return Ok(Some(ResponsesStreamEvent::Completed {
++                stop_reason: ResponsesStopReason::Completed,
++            }));
++        }
+ 
+         let value: Value = serde_json::from_str(&data)
+             .map_err(|error| ResponsesError::InvalidJson(error.to_string()))?;
+diff --git a/crates/providers/tests/responses_stream_semantics.rs b/crates/providers/tests/responses_stream_semantics.rs
+index d6e4db7a..9a54b7ed 100644
+--- a/crates/providers/tests/responses_stream_semantics.rs
++++ b/crates/providers/tests/responses_stream_semantics.rs
+@@ -10,6 +10,9 @@
+ //! - S4: `response.completed` with zero text but >=1 function call is valid
+ //!   (no EmptyOutput) — the turn may end in tool calls only.
+ //! - S5: after a terminal event the parser reports exhaustion (next → None).
++//! - S7: an explicit OpenAI `[DONE]` sentinel is a valid terminal signal even
++//!   when a model omits `response.completed`; transport EOF without DONE stays
++//!   strict in the live stream wrapper.
+ #![forbid(unsafe_code)]
+ 
+ use opencode_rk_providers::responses::{
+@@ -131,3 +134,27 @@ fn s6_text_delta_still_flows_through_shared_parser() {
+         Some(ResponsesStreamEvent::OutputTextDelta("hi".to_owned()))
+     );
+ }
++
++#[test]
++fn s7_done_sentinel_completes_stream_without_response_completed() {
++    let mut p = parser();
++    let first = p
++        .parse_event(
++            None,
++            r#"{"type":"response.output_text.delta","delta":"done"}"#,
++        )
++        .expect("delta");
++    assert_eq!(
++        first,
++        Some(ResponsesStreamEvent::OutputTextDelta("done".to_owned()))
++    );
++
++    let terminal = p.parse_event(None, "data: [DONE]").expect("done sentinel");
++    assert_eq!(
++        terminal,
++        Some(ResponsesStreamEvent::Completed {
++            stop_reason: ResponsesStopReason::Completed,
++        })
++    );
++    assert!(p.is_exhausted());
++}

@@ -1,0 +1,2 @@
+64899cc1ef1dd545fedd9a66d45b1e413688152ec28f5d151baae55bdb6a6c74  /Users/mymac/Projects/opencode-rk-recovery-preservation/20261005-main-v2-dirty/worktree.patch
+ba03b59d340436cd2e8c5f1554da091fd868f0a9690f8f851a89830359bee1cc  /Users/mymac/Projects/opencode-rk-recovery-preservation/20261005-main-v2-dirty/index.patch

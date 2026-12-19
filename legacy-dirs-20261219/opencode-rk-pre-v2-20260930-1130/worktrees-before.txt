@@ -1,0 +1,448 @@
+worktree /Users/mymac/Projects/opencode-rk
+HEAD 6c2b725db473666677e393c88dbd26266d359d4b
+branch refs/heads/prod/native-tui-parity
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/oc2-repair-base
+HEAD d542fc0c021d27bf6985576f79972b8240c4fa92
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/oc2-verify-stg
+HEAD 2798d151dd20f05408cb600384f0a944c6576600
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode-db-022
+HEAD d3b442ec99813c2878bcb41d2632ba669c00807f
+branch refs/heads/lane/DB-022
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode-db-022-corrected
+HEAD 2e73e42b5f368dac185a10318ae65447990e1596
+branch refs/heads/lane/DB-022-corrected
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/AGENTS-decision-policy
+HEAD 78930a81a1244925d4ecfe0d22b8ba291c333a61
+branch refs/heads/docs/decision-authority-policy
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/all-frozen-tests
+HEAD cacad26a2af5c88ef9708108ac4163cbb68a5222
+branch refs/heads/integration/FROZEN-RED-TESTS-CHECKPOINT
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP-013
+HEAD bec346b2fdd361145f080a4771339ba632618a91
+branch refs/heads/lane/APP-013
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP-014
+HEAD 28e894f4bdfe9c56fa1604cc115259f64f62d733
+branch refs/heads/lane/APP-014
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP-015
+HEAD d585e5ac5c3936b3a9892b0ffd9fd1172e9c46cd
+branch refs/heads/lane/APP-015
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app002-review
+HEAD a79b61c66c298d0eb4c2dc9c12e9196aed00d512
+branch refs/heads/proposal/APP-002-repair-registration
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app012-intake
+HEAD 260356596ce810f3d32ec762d22370bdaab85702
+branch refs/heads/red/APP-012-installed-restart-v1
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-merge-68eda8ad
+HEAD 806c247afc5fb633b8dd72616841a6e82aeb783a
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app012-reg-review
+HEAD d7bc401e08c2c7883527951e5adbb9ecbc715406
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-registration-review
+HEAD 260356596ce810f3d32ec762d22370bdaab85702
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-registration-review-a79
+HEAD a79b61c66c298d0eb4c2dc9c12e9196aed00d512
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-registration-review-v2
+HEAD a79b61c66c298d0eb4c2dc9c12e9196aed00d512
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app012-rk-eval-3227b28
+HEAD 3227b28e6dbaf604d8557768a8732407c5750181
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-v3-review-full
+HEAD 28e894f4bdfe9c56fa1604cc115259f64f62d733
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-v5-indrev/tree
+HEAD d7bc401e08c2c7883527951e5adbb9ecbc715406
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app012-v5-landing
+HEAD cc3a409e3b616f4835c96eb8691c03349e1d9026
+branch refs/heads/integration/APP012-REGISTRATION-V5
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app012-v5-reg-prep
+HEAD d7bc401e08c2c7883527951e5adbb9ecbc715406
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app015-authweb-prep
+HEAD b52b5651d1f5c10bd2ac13ead7da7e26fd9b7d41
+branch refs/heads/integration/APP015-AUTHWEB-VERIFIED
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/app015v2
+HEAD 5b9172c7a35a264623a4b0baf2412bd1075e0abd
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP016-same-batch-author
+HEAD dd5143ad37a2502f47d36d9e58789df0c28273f7
+branch refs/heads/lane/APP-016-SAME-BATCH-STOP-REGRESSION
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP017-author
+HEAD f7e2aeb85dd2738c49ab82682cd504d6768e14ba
+branch refs/heads/lane/APP-017
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP017-INDEPENDENT-RUNTIME/worktree
+HEAD ebf36d37922f5a30dd44ca9819bec5229a5e01ef
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/approvedtemp/TUI013-dependency-clean
+HEAD d0886596c6ac034816775781fcb0531c47c81145
+branch refs/heads/review/TUI013-DEPENDENCY-CLEAN
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/AUTH-RED-prerequisite-integration
+HEAD 691709c46785a78a563f173a3d90a9d570c4bbfb
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/AUTH-registration-integration
+HEAD d542fc0c021d27bf6985576f79972b8240c4fa92
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/AUTH-request-red-author-v4
+HEAD 4c307043091232939d8df6ac43ba45c66147d381
+branch refs/heads/lane/PROV-030-author-v4
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/authweb-prep
+HEAD 806c247afc5fb633b8dd72616841a6e82aeb783a
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/authweb-prep-a79
+HEAD f3bda35276bc3856c794f8101bf194130289697f
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/authweb-web-build
+HEAD b52b5651d1f5c10bd2ac13ead7da7e26fd9b7d41
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB-019
+HEAD f7dea8f7708519fe27aa5d3a419dae591ae15968
+branch refs/heads/lane/DB-019-review-candidate
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB-021
+HEAD de77c37ae477234c4ee324f3e3fba25ce6bdfce8
+branch refs/heads/lane/DB-021
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/db-red-integration
+HEAD 46029ece25aa0bf409033881f9eb6f415f438858
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB019-clean-repair
+HEAD 3fbbc6646db5c35e1dc5171b57840e27f86f10cd
+branch refs/heads/lane/DB-019-metadata-repair
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB019-component-test-registration
+HEAD 94b6ec80c979c655725a8be2d7953185c219fa26
+branch refs/heads/proposal/DB019-component-test-registration
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB019-integration
+HEAD 80c06210695e13f43eff5375b105a1aaa3ea7dd8
+branch refs/heads/integration/DB019-VERIFIED-CANDIDATE
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB022-correction-integration
+HEAD 61d473ab6e2967069fd1f23acbd7219518d7b7c6
+branch refs/heads/integration/DB022-correction
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/DB023-author
+HEAD f92124e27ab59c4ec3841777653d52466b7d1b27
+branch refs/heads/lane/DB-023
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/disc003-manifest-refresh
+HEAD b1c865e78424ed810efa63a4a9a6c8835d0e459b
+branch refs/heads/review/DISC-003-manifest-refresh
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/FEATURE-INTEGRATION-SPINE
+HEAD c58850daefb39e3793121ce8dff3fb5cc5c6babe
+branch refs/heads/integration/FEATURE-CANDIDATE-DB019-DB023
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/FEATURE-STORAGE-GREEN-v1
+HEAD 51caadd7e25ee0c3d13152ecdceea1fb69ee0c1e
+branch refs/heads/integration/FEATURE-STORAGE-GREEN-v1
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/lane-APP-012-phase1
+HEAD 872b30ded1d2333157046fcdf3a3b81d7d82823f
+branch refs/heads/lane/APP-012-phase1
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/lane-APP-012-phase1-v2
+HEAD 8422a9efcf25a5fc857f200abc5ce2c4e622220f
+branch refs/heads/lane/APP-012-phase1-v2
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/lane-COORD-001-phase1
+HEAD 9bb4bde4ac9e768ffd59bfca9958a1d6aa8734f9
+branch refs/heads/lane/COORD-001-phase1
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/lane-SHIP-001-phase1
+HEAD 466ab67bcc392acd5186bd235199fddd2d704555
+branch refs/heads/lane/SHIP-001-phase1
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/lane-SHIP-001-workflow-v2
+HEAD ddbc99f612614862884b1c40385dc1be122c8a8e
+branch refs/heads/lane/SHIP-001-workflow-v2
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/lane-SHIP-004-phase1
+HEAD e477cc420c96015bee990a991a38a45a1dd209d0
+branch refs/heads/lane/SHIP-004-phase1
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/LINUX-archive-contract-author
+HEAD a881522a1986f6558ece4e5f00b9824a0a4808d1
+branch refs/heads/lane/APP-010-LINUX-NATIVE-ARCHIVE-CONTRACT
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/LINUX-installer-registration
+HEAD 115facc2f3366c8bdbe45774dd9b03af69ebc0f6
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/LINUX-registration-additive-resume
+HEAD 62f6fed44c410c9b6d53f1ef619fe483522070d0
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/LINUX-registration-integration
+HEAD 1c1a64f677b537319a110063ef6289f8225d41b9
+branch refs/heads/integration/LINUX-registration-publication
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/phase1-integration
+HEAD d382fdfd8966052c81ef7ad10a56d87314ab8a73
+branch refs/heads/integration/phase1-completion-20260929
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/proposal-DISC-120-installer-rollback
+HEAD 9bae192704343a26398174b794280064645edde4
+branch refs/heads/proposal/DISC-120-installer-rollback
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/proposal-DISC-121-native-artifacts
+HEAD 6cb5b88d340c24390d0f38232a4b6d432c7c90bc
+branch refs/heads/proposal/DISC-121-native-artifacts
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/proposal-ledger-reconciliation
+HEAD eff9dbd9b2c1a5a8b2a2c78724ca07d6b87644b7
+branch refs/heads/proposal/ledger-reconciliation
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/PROV025-registration
+HEAD 115facc2f3366c8bdbe45774dd9b03af69ebc0f6
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/prov030-red-verify-001
+HEAD 2798d151dd20f05408cb600384f0a944c6576600
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STARTUP-readiness-registration
+HEAD 62f6fed44c410c9b6d53f1ef619fe483522070d0
+branch refs/heads/lane/COORD008-STARTUP-REGISTRATION
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STORAGE-boundary-dag-correction
+HEAD 4accfca9b158ccf227dff3fe99f21edbcb566654
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STORAGE-boundary-registration
+HEAD cdd3ccbc7b867d991eb473ca718e01415b42a218
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STORAGE-boundary-repair-candidate
+HEAD 7ee1b807de2817301b7d4e75d93a3bafec9104a9
+branch refs/heads/lane/DB-019-BOUNDARY-REPAIR
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STORAGE-verification-candidate
+HEAD 3ced89a87ba1f7a8416d6830b79bd7187406d392
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STORAGE51-boundary-independent
+HEAD 51caadd7e25ee0c3d13152ecdceea1fb69ee0c1e
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/STORAGE51-boundary-red
+HEAD 51caadd7e25ee0c3d13152ecdceea1fb69ee0c1e
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TH-51ca
+HEAD 51caadd7e25ee0c3d13152ecdceea1fb69ee0c1e
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TH-c588
+HEAD c58850daefb39e3793121ce8dff3fb5cc5c6babe
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TH-staging-62f6fed
+HEAD 62f6fed44c410c9b6d53f1ef619fe483522070d0
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TUI-012-wt
+HEAD 5a9db78c2111e0cae80493618e09fc147bbd8d3f
+branch refs/heads/lane/TUI-012-pty-red
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/tui-integrated-staging
+HEAD d7bc401e08c2c7883527951e5adbb9ecbc715406
+branch refs/heads/integration/TUI001-TUI011-PUBLISHED
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/tui003-reg-prep
+HEAD ff7f44b84a4e89a850780d12605bd559a0598405
+branch refs/heads/integration/TUI003-REPAIR-REGISTRATION
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/tui011-rpath-prep
+HEAD 7153bb34dcb95666463d436eaf5d2a17fec85e80
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/tui012-combined
+HEAD f1d7bb53de6a49b2468b16de9f1e8b938998d8f4
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TUI013-dependency-prep
+HEAD 36953b19ae810f95d27b6e2d851bdf86b3c21e1d
+branch refs/heads/review/TUI013-RUSTIX-TERMIOS-PROPOSAL
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/tui013-integration-prep
+HEAD 2cd6cdbe437d155f677b0a836aeb0144be0385b4
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TUI013-repair
+HEAD 100875f7ac51b1633e329aa7900992aafb5d0c46
+branch refs/heads/lane/TUI-013-repair
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TUI015-author
+HEAD ffa52ddf4664833bca1fa30fb93ab520fb1d1747
+branch refs/heads/lane/TUI-015
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TUI015-reg-prep
+HEAD 5312b60be2b4a5bb635dfb67946aee4630076712
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/TUI015-testbase
+HEAD f92aa529cec55c068d27466c37af20cda51f62b9
+branch refs/heads/tui015-testbase-projection
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/verify-candidate
+HEAD 07a57c9f670a7c4a632c377b48db1fafa099e14b
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/verify-staging
+HEAD 2798d151dd20f05408cb600384f0a944c6576600
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/wave-1-staging
+HEAD cacad26a2af5c88ef9708108ac4163cbb68a5222
+branch refs/heads/wave/1-staging
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/WAVE20-chain-corrected
+HEAD 600cbfc88af2cbf14149d2ff9e8fe0f0deeb50f8
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/WAVE20-landing-check
+HEAD 2798d151dd20f05408cb600384f0a944c6576600
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/WAVE20-registry-id-repair
+HEAD 07a57c9f670a7c4a632c377b48db1fafa099e14b
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/WAVE20-same-batch-integration
+HEAD 08dd5c145e7fb5e6986526ba9418a740dd2f1aa5
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/wave20-staging
+HEAD cacad26a2af5c88ef9708108ac4163cbb68a5222
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/WAVE20-ubuntu-wording-integration
+HEAD 2798d151dd20f05408cb600384f0a944c6576600
+detached
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/web-policy-v2
+HEAD cd020cb121109cf4a85790a8d97cc74d509fe45b
+branch refs/heads/review/WEB-CANVAS-IMPORT-EXCEPTION-v2
+
+worktree /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/stack-verify-retry
+HEAD 2798d151dd20f05408cb600384f0a944c6576600
+detached
+
+worktree /Users/mymac/Projects/integration-APP-001-FILE0600-SETUP-BASE-W1
+HEAD 106524114decd58854fad737b5f322638739bb1c
+branch refs/heads/integration/APP-001-FILE0600-SETUP-BASE-W1
+
+worktree /Users/mymac/Projects/opencode-rk-BACKLOG-VALIDATOR-CURRENT-EVIDENCE-W1
+HEAD debb92786eb34f515999e9f7a16ac33d8a6b778f
+branch refs/heads/red/BACKLOG-VALIDATOR-CURRENT-EVIDENCE-W1
+
+worktree /Users/mymac/Projects/opencode-rk-bridge
+HEAD 4c6f2d89f8c5f0bbc3031ec167688a3f104d1968
+branch refs/heads/lane/bridge-parity
+
+worktree /Users/mymac/Projects/opencode-rk-convergence
+HEAD e57d1d37b6050f217609c2c994bb9f9948841388
+branch refs/heads/lane/PHASE1-convergence
+
+worktree /Users/mymac/Projects/opencode-rk-convergence-review
+HEAD 00e2c26d2c4e1a95480afbc051ba08e7b2a231e6
+branch refs/heads/lane/PHASE1-convergence-review
+
+worktree /Users/mymac/Projects/opencode-rk-phase1-plan
+HEAD 8a91a7b49a5a1c948218ad8f176d44e015530dcb
+branch refs/heads/planning/phase1-six-waves
+
+worktree /Users/mymac/Projects/opencode-rk-phase1-restored
+HEAD 62f7eb1ba1b744604762cd022118390784be8d41
+branch refs/heads/main
+
+worktree /Users/mymac/Projects/opencode-rk-phase1-review
+HEAD 767a86a84376a69b2814ea959bb2c94831783768
+detached
+
+worktree /Users/mymac/Projects/opencode-rk-prov023
+HEAD 3a271c473741d906f6cb9b123fed223936a672a7
+branch refs/heads/lane/PROV-023-catalog
+
+worktree /Users/mymac/Projects/opencode-rk-prov024
+HEAD 1dcc0c884dfe6ed3d73bd0412036d79b2b77943e
+branch refs/heads/lane/PROV-024-fixtures
+
+worktree /Users/mymac/Projects/opencode-rk-rel002
+HEAD aad73f0032dbfb997f665cc7f509fa354ce0af7f
+branch refs/heads/lane/REL-002-phase1
+
+worktree /Users/mymac/Projects/opencode-rk-sess008
+HEAD 38569366021bd00cdcc79c284fcb7e7f270c149f
+branch refs/heads/lane/SESS-008-contract
+
+worktree /Users/mymac/Projects/opencode-rk-tool-shell-conflicts-v3
+HEAD 45095aecf32c0ecacd3e84c45556f0923f14652d
+branch refs/heads/plan/TOOL-SHELL-REMAINING-TEST-CONFLICTS
+
+worktree /Users/mymac/Projects/opencode-rk-TUI-013-corrected
+HEAD b3f2c30438b8fce288bcce9db23e4a3374198306
+branch refs/heads/lane/TUI-013-corrected
+
+worktree /Users/mymac/Projects/opencode-rk-tui011
+HEAD 606a820ec094022066008437f297b3e63bcdda7a
+branch refs/heads/lane/TUI-011-prod
+
+worktree /Users/mymac/Projects/opencode-rk-ui014
+HEAD f0dbf6a4c68ce696bba59bfcc35dcc7cde0f476e
+branch refs/heads/lane/UI-014-e2e
+
+worktree /Users/mymac/Projects/opencode-rk-web006-integrate
+HEAD de560e83680a9a02c85e32841c0978f09e27da47
+branch refs/heads/lane/WEB-006-integration
+
+worktree /Users/mymac/Projects/opencode-rk-web006-readiness
+HEAD e579d3818b6fda6fc36bd89ad546b031e3fdb0f0
+branch refs/heads/lane/WEB-006-readiness
+
+worktree /Users/mymac/Projects/opencode-rk-web009-test
+HEAD 8ecf29524adf721857030fbdd698596a06ebf4ce
+branch refs/heads/lane/WEB-009-test-replacement
+

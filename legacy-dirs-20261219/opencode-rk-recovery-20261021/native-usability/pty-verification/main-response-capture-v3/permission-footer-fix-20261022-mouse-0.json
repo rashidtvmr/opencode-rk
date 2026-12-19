@@ -1,0 +1,531 @@
+{
+  "label": "Allow once",
+  "choice_index": 0,
+  "choice": 0,
+  "fixture_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-verification-full-6-choices-0-0dd067ba25f99c6e/project-root",
+  "outside_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c",
+  "target_path": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt",
+  "expected_provider_write_arguments": {
+    "path": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt",
+    "content": "PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\n"
+  },
+  "daemon_pid": 74577,
+  "session_id": "0057afe7-817f-4fc3-b090-0f585d01b998",
+  "project_root": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-verification-full-6-choices-0-0dd067ba25f99c6e/project-root",
+  "target_parent_realpath": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c",
+  "target_parent_within_project_root": false,
+  "selected_session_id": "0057afe7-817f-4fc3-b090-0f585d01b998",
+  "selected_session_in_listing": true,
+  "provider_saved": true,
+  "model_discovery_ok": true,
+  "provider_tool_arguments": [
+    {
+      "description": "Write or overwrite a file.",
+      "name": "write",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      },
+      "type": "function"
+    }
+  ],
+  "provider_response_entry": {
+    "request": {
+      "method": "POST",
+      "path": "/v1/responses",
+      "model": "fixture-model",
+      "body": {
+        "input": [
+          {
+            "content": "request fixture write",
+            "role": "user"
+          }
+        ],
+        "max_output_tokens": 4096,
+        "model": "fixture-model",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto"
+        },
+        "stream": true,
+        "tools": [
+          {
+            "description": "Write or overwrite a file.",
+            "name": "write",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            },
+            "type": "function"
+          }
+        ]
+      }
+    },
+    "response_full": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 591\r\nConnection: close\r\n\r\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ONBOARDING_OK\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fixture-item-1\",\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\\\",\\\"content\\\":\\\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\\\n\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    "response_sse": "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ONBOARDING_OK\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fixture-item-1\",\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\\\",\\\"content\\\":\\\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\\\n\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+  },
+  "provider_responses": [
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "model": "fixture-model",
+        "body": {
+          "input": [
+            {
+              "content": "request fixture write",
+              "role": "user"
+            }
+          ],
+          "max_output_tokens": 4096,
+          "model": "fixture-model",
+          "reasoning": {
+            "effort": "high",
+            "summary": "auto"
+          },
+          "stream": true,
+          "tools": [
+            {
+              "description": "Write or overwrite a file.",
+              "name": "write",
+              "parameters": {
+                "additionalProperties": false,
+                "properties": {
+                  "content": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              },
+              "type": "function"
+            }
+          ]
+        }
+      },
+      "response_full": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 591\r\nConnection: close\r\n\r\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ONBOARDING_OK\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fixture-item-1\",\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\\\",\\\"content\\\":\\\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\\\n\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+      "response_sse": "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ONBOARDING_OK\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fixture-item-1\",\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\\\",\\\"content\\\":\\\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\\\n\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "model": "fixture-model",
+        "body": {
+          "input": [
+            {
+              "content": "request fixture write",
+              "role": "user"
+            },
+            {
+              "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\"}",
+              "call_id": "fixture-call-1",
+              "name": "write",
+              "type": "function_call"
+            },
+            {
+              "call_id": "fixture-call-1",
+              "output": "write success",
+              "type": "function_call_output"
+            }
+          ],
+          "max_output_tokens": 4096,
+          "model": "fixture-model",
+          "reasoning": {
+            "effort": "high",
+            "summary": "auto"
+          },
+          "stream": true,
+          "tools": [
+            {
+              "description": "Write or overwrite a file.",
+              "name": "write",
+              "parameters": {
+                "additionalProperties": false,
+                "properties": {
+                  "content": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              },
+              "type": "function"
+            }
+          ]
+        }
+      },
+      "response_full": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 195\r\nConnection: close\r\n\r\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" TOOL_OK\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+      "response_sse": "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" TOOL_OK\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    },
+    {
+      "request": {
+        "method": "POST",
+        "path": "/v1/responses",
+        "model": "fixture-model",
+        "body": {
+          "input": [
+            {
+              "content": "request fixture write",
+              "role": "user"
+            },
+            {
+              "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\"}",
+              "call_id": "fixture-call-1",
+              "name": "write",
+              "type": "function_call"
+            },
+            {
+              "call_id": "fixture-call-1",
+              "output": "write success",
+              "type": "function_call_output"
+            },
+            {
+              "content": "ONBOARDING_OK TOOL_OK",
+              "role": "assistant"
+            },
+            {
+              "content": "write fixture followup",
+              "role": "user"
+            }
+          ],
+          "max_output_tokens": 4096,
+          "model": "fixture-model",
+          "reasoning": {
+            "effort": "high",
+            "summary": "auto"
+          },
+          "stream": true,
+          "tools": [
+            {
+              "description": "Write or overwrite a file.",
+              "name": "write",
+              "parameters": {
+                "additionalProperties": false,
+                "properties": {
+                  "content": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              },
+              "type": "function"
+            }
+          ]
+        }
+      },
+      "response_full": "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 195\r\nConnection: close\r\n\r\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" TOOL_OK\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+      "response_sse": "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" TOOL_OK\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    }
+  ],
+  "provider_server_errors": [
+
+  ],
+  "provider_response_sse": [
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ONBOARDING_OK\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fixture-item-1\",\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\\\",\\\"content\\\":\\\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\\\n\\\"}\"}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" TOOL_OK\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" TOOL_OK\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+  ],
+  "provider_call_arguments": [
+    [
+      {
+        "content": "request fixture write",
+        "role": "user"
+      }
+    ]
+  ],
+  "session_observations_after_response": {
+    "/api/sessions/0057afe7-817f-4fc3-b090-0f585d01b998/messages?limit=200": {
+      "status": 200,
+      "body": "{\"messages\":[{\"body\":{\"storage\":\"inline\",\"text\":\"request fixture write\"},\"created_at\":\"2026-10-22T15:01:34.703Z\",\"id\":\"c1f65810-549c-41f0-95bf-3295a5390bcf\",\"role\":\"user\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"},{\"body\":{\"storage\":\"inline\",\"text\":\"[write] pending\"},\"created_at\":\"2026-10-22T15:01:34.704Z\",\"id\":\"1789779b-3459-42bc-9cf2-0d803de39217\",\"parts\":[{\"arguments\":{\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\",\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\"},\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"status\":\"pending\",\"type\":\"tool_call\"}],\"role\":\"tool\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"}]}"
+    },
+    "/api/session/0057afe7-817f-4fc3-b090-0f585d01b998/permission": {
+      "status": 200,
+      "body": "{\"data\":[{\"action\":\"write\",\"id\":\"per_dc877041-0120-43e7-8de9-be5fcf473e47\",\"resources\":[\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\"],\"sessionID\":\"0057afe7-817f-4fc3-b090-0f585d01b998\",\"source\":{\"callID\":\"fixture-call-1\",\"messageID\":\"c1f65810-549c-41f0-95bf-3295a5390bcf\",\"type\":\"tool\"}}]}"
+    },
+    "event_routes": [
+      "/api/event",
+      "/events"
+    ]
+  },
+  "permission_poll": {
+    "action": "write",
+    "id": "per_dc877041-0120-43e7-8de9-be5fcf473e47",
+    "resources": [
+      "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt"
+    ],
+    "sessionID": "0057afe7-817f-4fc3-b090-0f585d01b998",
+    "source": {
+      "callID": "fixture-call-1",
+      "messageID": "c1f65810-549c-41f0-95bf-3295a5390bcf",
+      "type": "tool"
+    }
+  },
+  "permission_poll_trace": [
+    {
+      "status": 200,
+      "body": "{\"data\":[{\"action\":\"write\",\"id\":\"per_dc877041-0120-43e7-8de9-be5fcf473e47\",\"resources\":[\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\"],\"sessionID\":\"0057afe7-817f-4fc3-b090-0f585d01b998\",\"source\":{\"callID\":\"fixture-call-1\",\"messageID\":\"c1f65810-549c-41f0-95bf-3295a5390bcf\",\"type\":\"tool\"}}]}"
+    }
+  ],
+  "tool_result_before_reply": [
+
+  ],
+  "permission_request_id": "per_dc877041-0120-43e7-8de9-be5fcf473e47",
+  "permission_action": "write",
+  "permission_resource": [
+    "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt"
+  ],
+  "permission_dialog_visible": true,
+  "choice_row_found": true,
+  "permission_cleared_after_reply": true,
+  "tool_result_after_reply": [
+    "TOOL_OK"
+  ],
+  "raw_output": "238m\u001b[48;2;30;30;30mr\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;8H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mi\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;9H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mt\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;10H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30me\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;12H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mf\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;13H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mi\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;14H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mx\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;15H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mt\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;16H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mu\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;17H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mr\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;18H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30me\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;20H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mf\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;21H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mo\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;22H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30ml\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;23H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30ml\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;24H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mo\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;25H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mw\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;26H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mu\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[30;27H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mp\u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[29;5H\u001b[38;2;250;178;131m\u001b[48;2;30;30;30m⠦ Working                                                                                   \u001b[0m\u001b[0m\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[10;3H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[11;1H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m  ┃   request fixture write                                                                         \u001b[12;3H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[13;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m    [completed] write (fixture-call-1)                                                              \u001b[14;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      {\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\",\"path\":\"/var/folders/b0/dj81  \u001b[15;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choic  \u001b[16;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      es-0.txt\"}                                                                                    \u001b[17;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m    [result] write (fixture-call-1)                                                                 \u001b[18;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      write success                                                                                 \u001b[19;3H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m \u001b[0m\u001b[20;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   ONBOARDING_OK TOOL_OK                                                                            \u001b[21;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                                    \u001b[22;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                                    \u001b[23;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  ┃                                                                                                 \u001b[24;1H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m  ┃   write fixture followup                                                                        \u001b[25;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  ┃                                                                                                 \u001b[27;4H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m TO\u001b[0m\u001b[27;8H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10mL_OK     \u001b[0m\u001b[27;18H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m       \u001b[0m\u001b[29;5H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\u001b[30;6H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m     \u001b[0m\u001b[30;12H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m       \u001b[0m\u001b[30;20H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m        \u001b[0m\u001b[0m\u001b[?2026l",
+  "provider_requests": [
+    {
+      "method": "GET",
+      "path": "/v1/models",
+      "model": null,
+      "body": null
+    },
+    {
+      "method": "GET",
+      "path": "/v1/models",
+      "model": null,
+      "body": null
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "model": "fixture-model",
+      "body": {
+        "input": [
+          {
+            "content": "request fixture write",
+            "role": "user"
+          }
+        ],
+        "max_output_tokens": 4096,
+        "model": "fixture-model",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto"
+        },
+        "stream": true,
+        "tools": [
+          {
+            "description": "Write or overwrite a file.",
+            "name": "write",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            },
+            "type": "function"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "model": "fixture-model",
+      "body": {
+        "input": [
+          {
+            "content": "request fixture write",
+            "role": "user"
+          },
+          {
+            "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\"}",
+            "call_id": "fixture-call-1",
+            "name": "write",
+            "type": "function_call"
+          },
+          {
+            "call_id": "fixture-call-1",
+            "output": "write success",
+            "type": "function_call_output"
+          }
+        ],
+        "max_output_tokens": 4096,
+        "model": "fixture-model",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto"
+        },
+        "stream": true,
+        "tools": [
+          {
+            "description": "Write or overwrite a file.",
+            "name": "write",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            },
+            "type": "function"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/responses",
+      "model": "fixture-model",
+      "body": {
+        "input": [
+          {
+            "content": "request fixture write",
+            "role": "user"
+          },
+          {
+            "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\"}",
+            "call_id": "fixture-call-1",
+            "name": "write",
+            "type": "function_call"
+          },
+          {
+            "call_id": "fixture-call-1",
+            "output": "write success",
+            "type": "function_call_output"
+          },
+          {
+            "content": "ONBOARDING_OK TOOL_OK",
+            "role": "assistant"
+          },
+          {
+            "content": "write fixture followup",
+            "role": "user"
+          }
+        ],
+        "max_output_tokens": 4096,
+        "model": "fixture-model",
+        "reasoning": {
+          "effort": "high",
+          "summary": "auto"
+        },
+        "stream": true,
+        "tools": [
+          {
+            "description": "Write or overwrite a file.",
+            "name": "write",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "content": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ],
+              "type": "object"
+            },
+            "type": "function"
+          }
+        ]
+      }
+    }
+  ],
+  "tool_calls_before_verify": 2,
+  "provider_requests_observed": 2,
+  "provider_request_required": true,
+  "provider_request_observed": true,
+  "target_exists": true,
+  "target_content_exact": true,
+  "tool_effect_correct": true,
+  "expects_persisted_rule": false,
+  "expected_side_effect": "fixture_file_written",
+  "tool_executed_correct": true,
+  "followup_prompts_again": false,
+  "scope_verified": false,
+  "tool_executed_followup": true,
+  "persisted_rule_count": 0,
+  "rules_path_checked": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-verification-full-6-choices-0-0dd067ba25f99c6e/data/config/permissions/rules.json",
+  "session_observations_final": {
+    "/api/sessions/0057afe7-817f-4fc3-b090-0f585d01b998/messages?limit=200": {
+      "status": 200,
+      "body": "{\"messages\":[{\"body\":{\"storage\":\"inline\",\"text\":\"request fixture write\"},\"created_at\":\"2026-10-22T15:01:34.703Z\",\"id\":\"c1f65810-549c-41f0-95bf-3295a5390bcf\",\"role\":\"user\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"},{\"body\":{\"storage\":\"inline\",\"text\":\"[write] write success\"},\"created_at\":\"2026-10-22T15:01:34.704Z\",\"id\":\"1789779b-3459-42bc-9cf2-0d803de39217\",\"parts\":[{\"arguments\":{\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\",\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\"},\"call_id\":\"fixture-call-1\",\"name\":\"write\",\"status\":\"completed\",\"type\":\"tool_call\"},{\"call_id\":\"fixture-call-1\",\"error\":null,\"is_error\":null,\"name\":\"write\",\"output\":\"write success\",\"success\":null,\"type\":\"tool_output\"}],\"role\":\"tool\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"},{\"body\":{\"storage\":\"inline\",\"text\":\"ONBOARDING_OK TOOL_OK\"},\"created_at\":\"2026-10-22T15:01:40.126Z\",\"id\":\"f0676092-05bf-4d2b-ab01-8832759f8f12\",\"role\":\"assistant\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"},{\"body\":{\"storage\":\"inline\",\"text\":\"write fixture followup\"},\"created_at\":\"2026-10-22T15:01:41.802Z\",\"id\":\"d5e69e31-43fe-445a-a5cf-e3429ea628a9\",\"role\":\"user\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"},{\"body\":{\"storage\":\"inline\",\"text\":\" TOOL_OK\"},\"created_at\":\"2026-10-22T15:01:41.803Z\",\"id\":\"03275154-e3af-4b5e-90f0-7a2dc00b6a70\",\"role\":\"assistant\",\"session_id\":\"0057afe7-817f-4fc3-b090-0f585d01b998\"}]}"
+    },
+    "/api/session/0057afe7-817f-4fc3-b090-0f585d01b998/permission": {
+      "status": 200,
+      "body": "{\"data\":[]}"
+    },
+    "event_routes": [
+      "/api/event",
+      "/events"
+    ]
+  },
+  "trial_data_dir": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-verification-full-6-choices-0-0dd067ba25f99c6e/data"
+}

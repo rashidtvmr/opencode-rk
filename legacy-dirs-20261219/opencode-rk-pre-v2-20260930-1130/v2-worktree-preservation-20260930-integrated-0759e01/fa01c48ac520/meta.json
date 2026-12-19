@@ -1,0 +1,28 @@
+{
+  "worktree": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/authweb-prep",
+  "head": "806c247afc5fb633b8dd72616841a6e82aeb783a",
+  "branch": null,
+  "observedAt": "2026-09-30T09:31:27.963986+00:00",
+  "stagedBytes": 65039,
+  "unstagedBytes": 0,
+  "stagedPaths": [
+    "crates/cli/src/main.rs",
+    "tasks/completion/claims.json",
+    "tests/e2e/browser_credential_launch.rs",
+    "web/src/lib/api.auth.test.mjs",
+    "web/src/lib/api.direct-auth.test.mjs",
+    "web/src/lib/api.refresh-auth.test.mjs",
+    "web/src/lib/api.ts",
+    "worklog/AUTHWEB-BROWSER-CLIENT-IMPL.md",
+    "worklog/AUTHWEB-BROWSER-RED.md",
+    "worklog/AUTHWEB-CLI-HANDOFF-IMPL.md",
+    "worklog/AUTHWEB-CLI-HANDOFF-RED.md",
+    "worklog/AUTHWEB-DIRECT-FETCH-RED.md",
+    "worklog/AUTHWEB-REFRESH-IMPL.md",
+    "worklog/AUTHWEB-REFRESH-RED.md"
+  ],
+  "unstagedPaths": [],
+  "untrackedCopied": [],
+  "untrackedTotal": 0,
+  "untrackedLinks": 0
+}

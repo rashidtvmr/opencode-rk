@@ -1,0 +1,14 @@
+{
+  "worktree": "/Users/mymac/Projects/opencode-rk-TUI-013-corrected",
+  "head": "b3f2c30438b8fce288bcce9db23e4a3374198306\n",
+  "branch": "refs/heads/lane/TUI-013-corrected",
+  "observedAt": "2026-09-30T08:48:11.537231+00:00",
+  "stagedBytes": 0,
+  "unstagedBytes": 652,
+  "stagedPaths": [],
+  "unstagedPaths": [
+    "tasks/completion/claims.json"
+  ],
+  "untrackedCopied": [],
+  "untrackedTotal": 0
+}

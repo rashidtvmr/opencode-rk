@@ -1,0 +1,1017 @@
+{
+  "binary": "/Users/mymac/Projects/opencode-rk-recovery-20261005/target/debug/oc2",
+  "label": "full-6-choices",
+  "total_trials": 6,
+  "tool_execution_verified": 6,
+  "all_passed": true,
+  "results": [
+    {
+      "choice": 0,
+      "tool_executed": true,
+      "tool_effect": true,
+      "scope_verified": false,
+      "error": null,
+      "provider_saved": true,
+      "dialog_visible": true,
+      "permission_poll": {
+        "action": "write",
+        "id": "per_dc877041-0120-43e7-8de9-be5fcf473e47",
+        "resources": [
+          "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt"
+        ],
+        "sessionID": "0057afe7-817f-4fc3-b090-0f585d01b998",
+        "source": {
+          "callID": "fixture-call-1",
+          "messageID": "c1f65810-549c-41f0-95bf-3295a5390bcf",
+          "type": "tool"
+        }
+      },
+      "provider_requests": [
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write success",
+                "type": "function_call_output"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-0-188dcb1dc72c/write-full-6-choices-0.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_0_0c7eb1cc3efbcfd5\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write success",
+                "type": "function_call_output"
+              },
+              {
+                "content": "ONBOARDING_OK TOOL_OK",
+                "role": "assistant"
+              },
+              {
+                "content": "write fixture followup",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "choice": 1,
+      "tool_executed": true,
+      "tool_effect": true,
+      "scope_verified": false,
+      "error": null,
+      "provider_saved": true,
+      "dialog_visible": true,
+      "permission_poll": {
+        "action": "write",
+        "id": "per_4306691f-e26f-472d-ba33-0c619ddd5cf1",
+        "resources": [
+          "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-1-9b698fc425e3/write-full-6-choices-1.txt"
+        ],
+        "sessionID": "b7d2ece6-130f-4ec2-b89e-b42b9142b94f",
+        "source": {
+          "callID": "fixture-call-1",
+          "messageID": "3d57477c-fd92-40aa-8dda-d1fa71990ebe",
+          "type": "tool"
+        }
+      },
+      "provider_requests": [
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-1-9b698fc425e3/write-full-6-choices-1.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_1_c7613ef7ea92e528\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write rejected",
+                "type": "function_call_output"
+              },
+              {
+                "content": "ONBOARDING_OK",
+                "role": "assistant"
+              },
+              {
+                "content": "write fixture followup",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "choice": 2,
+      "tool_executed": true,
+      "tool_effect": true,
+      "scope_verified": null,
+      "error": null,
+      "provider_saved": true,
+      "dialog_visible": true,
+      "permission_poll": {
+        "action": "write",
+        "id": "per_ed452912-5899-45ae-bc5c-3afae62ce411",
+        "resources": [
+          "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-2-31dfba9bd3f1/write-full-6-choices-2.txt"
+        ],
+        "sessionID": "bfe33c6f-540e-4f89-b7fd-c283ebe16132",
+        "source": {
+          "callID": "fixture-call-1",
+          "messageID": "3bb83467-50bb-49ca-ac0b-fb3e3e1041b7",
+          "type": "tool"
+        }
+      },
+      "provider_requests": [
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-2-31dfba9bd3f1/write-full-6-choices-2.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_2_04c54907ddff790d\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write success",
+                "type": "function_call_output"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-2-31dfba9bd3f1/write-full-6-choices-2.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_2_04c54907ddff790d\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write success",
+                "type": "function_call_output"
+              },
+              {
+                "content": "ONBOARDING_OK TOOL_OK",
+                "role": "assistant"
+              },
+              {
+                "content": "write fixture followup",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "choice": 3,
+      "tool_executed": true,
+      "tool_effect": true,
+      "scope_verified": null,
+      "error": null,
+      "provider_saved": true,
+      "dialog_visible": true,
+      "permission_poll": {
+        "action": "write",
+        "id": "per_ba43d685-34dc-4685-8469-5fe83849da3e",
+        "resources": [
+          "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-3-490bb305ebb2/write-full-6-choices-3.txt"
+        ],
+        "sessionID": "41d3e528-abb6-4443-8c8d-afbc04d2139d",
+        "source": {
+          "callID": "fixture-call-1",
+          "messageID": "8c33063f-95e6-4f51-9452-c9a92ca77e25",
+          "type": "tool"
+        }
+      },
+      "provider_requests": [
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-3-490bb305ebb2/write-full-6-choices-3.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_3_cb3b67786604a4a4\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write success",
+                "type": "function_call_output"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-3-490bb305ebb2/write-full-6-choices-3.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_3_cb3b67786604a4a4\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write success",
+                "type": "function_call_output"
+              },
+              {
+                "content": "ONBOARDING_OK TOOL_OK",
+                "role": "assistant"
+              },
+              {
+                "content": "write fixture followup",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "choice": 4,
+      "tool_executed": true,
+      "tool_effect": true,
+      "scope_verified": true,
+      "error": null,
+      "provider_saved": true,
+      "dialog_visible": true,
+      "permission_poll": {
+        "action": "write",
+        "id": "per_4a1642c6-5aa0-437a-bcbb-b42dc4ea26c6",
+        "resources": [
+          "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-4-935ce8d7dd51/write-full-6-choices-4.txt"
+        ],
+        "sessionID": "1ad23304-ca40-4d03-b7f9-9c8d43402333",
+        "source": {
+          "callID": "fixture-call-1",
+          "messageID": "197a898b-3a48-4d10-affc-37080f3c550a",
+          "type": "tool"
+        }
+      },
+      "provider_requests": [
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-4-935ce8d7dd51/write-full-6-choices-4.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_4_e76d3afdea9d4f44\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write rejected",
+                "type": "function_call_output"
+              },
+              {
+                "content": "ONBOARDING_OK",
+                "role": "assistant"
+              },
+              {
+                "content": "write fixture followup",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "choice": 5,
+      "tool_executed": true,
+      "tool_effect": true,
+      "scope_verified": null,
+      "error": null,
+      "provider_saved": true,
+      "dialog_visible": true,
+      "permission_poll": {
+        "action": "write",
+        "id": "per_eb926154-d39d-4527-8182-d4c1f3d6382a",
+        "resources": [
+          "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-5-dac65dd15666/write-full-6-choices-5.txt"
+        ],
+        "sessionID": "55fb3d28-348e-4f5b-821c-61fdd77b40d4",
+        "source": {
+          "callID": "fixture-call-1",
+          "messageID": "7100948a-e7e3-430c-910f-9f53263dbab5",
+          "type": "tool"
+        }
+      },
+      "provider_requests": [
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "GET",
+          "path": "/v1/models",
+          "model": null,
+          "body": null
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        },
+        {
+          "method": "POST",
+          "path": "/v1/responses",
+          "model": "fixture-model",
+          "body": {
+            "input": [
+              {
+                "content": "request fixture write",
+                "role": "user"
+              },
+              {
+                "arguments": "{\"path\":\"/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/rk-pty-outside-full-6-choices-5-dac65dd15666/write-full-6-choices-5.txt\",\"content\":\"PTY_PERMISSION_full-6-choices_5_d5dd31b9b9b36f72\\n\"}",
+                "call_id": "fixture-call-1",
+                "name": "write",
+                "type": "function_call"
+              },
+              {
+                "call_id": "fixture-call-1",
+                "output": "write rejected",
+                "type": "function_call_output"
+              },
+              {
+                "content": "ONBOARDING_OK",
+                "role": "assistant"
+              },
+              {
+                "content": "write fixture followup",
+                "role": "user"
+              }
+            ],
+            "max_output_tokens": 4096,
+            "model": "fixture-model",
+            "reasoning": {
+              "effort": "high",
+              "summary": "auto"
+            },
+            "stream": true,
+            "tools": [
+              {
+                "description": "Write or overwrite a file.",
+                "name": "write",
+                "parameters": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "content"
+                  ],
+                  "type": "object"
+                },
+                "type": "function"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+diff --git a/tasks/completion/claims.json b/tasks/completion/claims.json
+index e82537d..5ea721a 100644
+--- a/tasks/completion/claims.json
++++ b/tasks/completion/claims.json
+@@ -891,6 +891,11 @@
+       "session": "ses_f32dca9d8ffeV3z4jQQdITtaso",
+       "status": "in-progress"
+     },
++    "PROV-024": {
++      "scratchpad": "worklog/PROV-024-FIXTURE-RED.md",
++      "session": "subagent-PROV-024-FIXTURE-RED",
++      "status": "in-progress"
++    },
+     "RC-01": {
+       "completedNote": "GREEN server-lib 154/154 + daemon_auth_api 5/5 zero test edits; log rc01",
+       "scratchpad": "worklog/RC-01.md",
+

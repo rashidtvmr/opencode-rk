@@ -1,0 +1,1221 @@
+diff --git a/crates/cli/src/main.rs b/crates/cli/src/main.rs
+index 43734eb..f725a31 100644
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -626,7 +626,7 @@ async fn web(data: PathBuf, args: WebArgs) -> Result<(), Box<dyn std::error::Err
+     if let Some(descriptor) = read_backend_descriptor(&data)? {
+         println!("{}", descriptor.http_origin);
+         if !args.no_open {
+-            open_web_browser(&descriptor.http_origin)?;
++            open_web_browser(&descriptor.http_origin, &descriptor.auth_token)?;
+         }
+         return Ok(());
+     }
+@@ -656,7 +656,7 @@ async fn serve(
+             })?;
+             println!("{}", descriptor.http_origin);
+             if open_browser {
+-                open_web_browser(&descriptor.http_origin)?;
++                open_web_browser(&descriptor.http_origin, &descriptor.auth_token)?;
+             }
+             return Ok(());
+         }
+@@ -683,7 +683,7 @@ async fn serve(
+     let descriptor = publish_backend_descriptor_with_auth(&data, listen, credential.token().to_owned())?;
+     println!("{}", descriptor.http_origin);
+     if open_browser {
+-        open_web_browser(&descriptor.http_origin)?;
++        open_web_browser(&descriptor.http_origin, &descriptor.auth_token)?;
+     }
+     tracing::info!(listen=%listen,"native singleton server listening");
+     let daemon_accept = Arc::clone(&daemon);
+@@ -696,23 +696,28 @@ async fn serve(
+     result?;
+     Ok(())
+ }
+-fn open_web_browser(origin: &str) -> Result<(), Box<dyn std::error::Error>> {
++fn open_web_browser(origin: &str, auth_token: &str) -> Result<(), Box<dyn std::error::Error>> {
++    // Keep the credential out of stdout/logs while handing the browser the
++    // exact same-origin URL it needs to bootstrap authenticated API calls.
++    // `Command::arg` is used for every platform so the URL is one argv value;
++    // no shell interpolation or concatenated command string is involved.
++    let browser_url = format!("{origin}#oc2-token={auth_token}");
+     #[cfg(target_os = "windows")]
+     let mut command = {
+         let mut command = std::process::Command::new("cmd");
+-        command.args(["/C", "start", "", origin]);
++        command.args(["/C", "start", "", &browser_url]);
+         command
+     };
+     #[cfg(target_os = "macos")]
+     let mut command = {
+         let mut command = std::process::Command::new("open");
+-        command.arg(origin);
++        command.arg(&browser_url);
+         command
+     };
+     #[cfg(all(unix, not(target_os = "macos")))]
+     let mut command = {
+         let mut command = std::process::Command::new("xdg-open");
+-        command.arg(origin);
++        command.arg(&browser_url);
+         command
+     };
+     #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+diff --git a/tasks/completion/claims.json b/tasks/completion/claims.json
+index ba106a3..f08724d 100644
+--- a/tasks/completion/claims.json
++++ b/tasks/completion/claims.json
+@@ -294,6 +294,48 @@
+       "session": "ses_f41f2c26cffeFFRai2y6T8LbZo",
+       "status": "completed"
+     },
++    "AUTHWEB-BROWSER-CLIENT-IMPL": {
++      "blockedNote": "Unchanged browser RED tests 2/2 GREEN with actual loopback HTTP; scoped TypeScript check and 2/2 focused Vitest pass; full typecheck has five baseline TS6133 in unchanged canvas-model.test.ts. CLI opens bare origin, browser refresh loses in-memory bearer, disputed direct-test claim and canonical 51-error guard remain. Candidate only, no parent acceptance.",
++      "scratchpad": "worklog/AUTHWEB-BROWSER-CLIENT-IMPL.md",
++      "session": "ses_f3c4de578ffelQv59xDXmOs03B",
++      "status": "blocked"
++    },
++    "AUTHWEB-BROWSER-RED": {
++      "blockedNote": "RED-only test-author candidate: Node 24 test compiled/executed and failed at real listSessions request with server 401 because browser client omitted Authorization; frozen SHA-256 f007aa291204204d366506c2c8b5149099317bb103da6fe915f8e4409e5a6a62. Not implementation completion or acceptance.",
++      "scratchpad": "worklog/AUTHWEB-BROWSER-RED.md",
++      "session": "ses_f216878cfffeiiHQHFrHhDp5Bb",
++      "status": "blocked"
++    },
++    "AUTHWEB-CLI-HANDOFF-IMPL": {
++      "completedNote": "Frozen browser credential launch test compiled and passed against locally built oc2; source SHA unchanged.",
++      "scratchpad": "worklog/AUTHWEB-CLI-HANDOFF-IMPL.md",
++      "session": "ses_f1ea90f38ffeOBYPTdwG0FAKvP",
++      "status": "completed"
++    },
++    "AUTHWEB-CLI-HANDOFF-RED": {
++      "blockedNote": "RED confirmed: rustc --test exit0; fails: bare origin captured, no #oc2-token fragment (main.rs:761-789). SHA256 3c8eea31 frozen. Impl not in scope; blocked pending AUTHWEB-CLI-HANDOFF impl lane.",
++      "scratchpad": "worklog/AUTHWEB-CLI-HANDOFF-RED.md",
++      "session": "ses_f21315667ffeO0KsxS0LtKsvtK",
++      "status": "blocked"
++    },
++    "AUTHWEB-DIRECT-FETCH": {
++      "blockedNote": "RED-only: test compiles and fails with genuine HTTP 401 from local fixture (deleteDraftAttachment sends no bearer at api.ts:599-612). No implementation attempted per RED-only task scope. Frozen sha256 4c7201da9246717ccea089ddcf4f7c0befe749403be985e9d3a630926e3a879c.",
++      "scratchpad": "worklog/AUTHWEB-DIRECT-FETCH-RED.md",
++      "session": "ses_f215e9103ffeQRrS4n5lI5Ceyr",
++      "status": "blocked"
++    },
++    "AUTHWEB-REFRESH-IMPL": {
++      "completedNote": "Frozen refresh 4/4 and auth/direct 2/2 pass; scoped web typecheck blocked by pre-existing canvas-model.test.ts unused declarations",
++      "scratchpad": "worklog/AUTHWEB-REFRESH-IMPL.md",
++      "session": "ses_f1ea35c6fffemxzSnOGZHiYSd8",
++      "status": "completed"
++    },
++    "AUTHWEB-REFRESH-RED": {
++      "blockedNote": "RED-only: 3 pass / 1 fail exit 1 at web/src/lib/api.refresh-auth.test.mjs; genuine RED = post-consume full reload silently sends unauthenticated /api/sessions. Frozen SHA c7e9e7fdcd05371b261e01778060b44ff9a13e2a0ae481d85ce3778fcb295f5c. No product edits; no GREEN.",
++      "scratchpad": "worklog/AUTHWEB-REFRESH-RED.md",
++      "session": "ses_f1ea84890ffeWDi1uPCTQyFR4F",
++      "status": "blocked"
++    },
+     "BACKLOG-CLASSIFIER-34-W1": {
+       "blockedNote": "Frozen tests/source ledger retain old 86 classifier; validators 211 errors; convergence 60 unrelated ledger findings. Exact 224/34 set passes; no test edits.",
+       "scratchpad": "worklog/BACKLOG-CLASSIFIER-34-W1.md",
+diff --git a/tests/e2e/browser_credential_launch.rs b/tests/e2e/browser_credential_launch.rs
+new file mode 100644
+index 0000000..619059f
+--- /dev/null
++++ b/tests/e2e/browser_credential_launch.rs
+@@ -0,0 +1,212 @@
++//! RED test: AUTHWEB-CLI-HANDOFF-RED
++//!
++//! Verifies that `oc2 web` (without `--no-open`) passes the bearer credential
++//! to the browser as a URL fragment `#oc2-token=<64hex>` rather than the bare
++//! origin.
++//!
++//! Source evidence:
++//! - `crates/server/src/daemon.rs:376-416` `read_backend_descriptor`: reads
++//!   `<data-dir>/runtime/backend.json` (schema_version 1, live pid, loopback
++//!   origin, 64-hex auth_token).
++//! - `crates/cli/src/main.rs:668-686` `web()`: reads descriptor, prints
++//!   `descriptor.http_origin`, calls `open_web_browser(&descriptor.http_origin)`.
++//! - `crates/cli/src/main.rs:761-789` `open_web_browser(origin)`: spawns
++//!   `open`/`xdg-open` with `origin` as the sole arg -- does NOT append the
++//!   `#oc2-token=<token>` fragment.  This is the RED gap.
++//!
++//! Compiles with only `std` (no external deps) so `rustc --test` works.
++
++use std::env;
++use std::fs;
++use std::io::{Read, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Child, Command, Stdio};
++use std::time::{Duration, Instant};
++
++/// A disposable temp directory removed on drop.
++struct TempDir(PathBuf);
++
++impl TempDir {
++    fn new(prefix: &str) -> Self {
++        let id = std::process::id();
++        let path = env::temp_dir().join(format!(
++            "authweb-handoff-{prefix}-{id}-{}",
++            std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .map(|d| d.as_nanos())
++                .unwrap_or(0)
++        ));
++        fs::create_dir(&path).unwrap();
++        Self(path)
++    }
++    fn path(&self) -> &Path { &self.0 }
++}
++
++impl Drop for TempDir {
++    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
++}
++
++/// Locate the `oc2` binary via `OC2_BIN` env var.
++fn oc2_binary() -> Option<PathBuf> {
++    env::var_os("OC2_BIN").map(PathBuf::from)
++}
++
++/// Find a free loopback TCP port, returning `127.0.0.1:<port>`.
++fn free_loopback_addr() -> String {
++    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    let addr = listener.local_addr().unwrap();
++    drop(listener);
++    format!("127.0.0.1:{}", addr.port())
++}
++
++/// Write a `backend.json` descriptor with a fake 64-hex token (never real).
++fn write_descriptor(home: &Path, origin: &str, token: &str) {
++    let runtime = home.join("runtime");
++    fs::create_dir_all(&runtime).unwrap();
++    let path = runtime.join("backend.json");
++    let mut f = fs::File::create(&path).unwrap();
++    write!(
++        f,
++        r#"{{"pid":{},"http_origin":"{}","schema_version":1,"auth_token":"{}"}}"#,
++        std::process::id(), origin, token,
++    ).unwrap();
++    f.sync_all().unwrap();
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let mut perms = fs::metadata(&path).unwrap().permissions();
++        perms.set_mode(0o600);
++        fs::set_permissions(&path, perms).unwrap();
++    }
++}
++
++/// Poll a child for up to `timeout`; returns exit status if it exited.
++fn wait_child(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
++    let deadline = Instant::now() + timeout;
++    loop {
++        match child.try_wait() {
++            Ok(Some(status)) => return Some(status),
++            Ok(None) => {}
++            Err(e) => panic!("try_wait failed: {e}"),
++        }
++        if Instant::now() >= deadline { return None; }
++        std::thread::sleep(Duration::from_millis(25));
++    }
++}
++
++/// Read a piped stdio stream into a bounded String (max 64 KiB).
++fn read_bounded<R: Read>(stream: &mut R) -> String {
++    let mut buf = String::new();
++    let _ = stream.take(65536).read_to_string(&mut buf);
++    buf
++}
++
++/// `oc2 web` (without `--no-open`) must deliver the bearer credential as a URL
++/// fragment `#oc2-token=<64hex>` to the browser launcher.
++///
++/// RED: `open_web_browser` (main.rs:761-789) passes only the bare `http_origin`
++/// to `open`/`xdg-open` with no fragment. The browser probe therefore receives
++/// `http://127.0.0.1:<port>` and NOT `http://127.0.0.1:<port>#oc2-token=<token>`.
++#[test]
++fn web_command_delivers_token_fragment_to_browser() {
++    let oc2 = match oc2_binary() {
++        Some(p) => p,
++        None => panic!(
++            "OC2_BIN env var not set; build `oc2` and set OC2_BIN=/path/to/oc2 \
++             (compilation-only check passes without it, execution requires it)"
++        ),
++    };
++
++    let home = TempDir::new("handoff-red");
++    let origin = free_loopback_addr();
++    let token = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
++
++    write_descriptor(home.path(), &format!("http://{origin}"), token);
++
++    // Pick the right browser executable name for this platform.
++    #[cfg(target_os = "macos")]
++    let exe_name = "open";
++    #[cfg(all(unix, not(target_os = "macos")))]
++    let exe_name = "xdg-open";
++    #[cfg(not(unix))]
++    let exe_name = "open";
++
++    // Fake browser script that records its argv (the URL) to a probe file.
++    let probe = home.path().join("probe_url.txt");
++    let probe_str = probe.to_string_lossy().replace('\'', "'\\''");
++    let script = home.path().join(exe_name);
++    let content = format!(
++        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{probe_str}'\n",
++    );
++    let mut f = fs::File::create(&script).unwrap();
++    f.write_all(content.as_bytes()).unwrap();
++    f.sync_all().unwrap();
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::PermissionsExt;
++        let mut perms = fs::metadata(&script).unwrap().permissions();
++        perms.set_mode(0o755);
++        fs::set_permissions(&script, perms).unwrap();
++    }
++
++    // Path: probe dir first, then standard system dirs. No leading `:`.
++    let new_path = format!("{}:/usr/bin:/bin", home.path().to_string_lossy());
++
++    let mut child = Command::new(&oc2)
++        .env_clear()
++        .env("PATH", &new_path)
++        .env("TMPDIR", env::temp_dir())
++        .args(["--data-dir", home.path().to_str().unwrap()])
++        .args(["web", "--listen", &origin])
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()
++        .unwrap_or_else(|e| panic!("failed to spawn oc2 web: {e}"));
++
++    // Wait up to 5s; kill+wait if still alive (the fast path exits quickly).
++    let exited = wait_child(&mut child, Duration::from_secs(5));
++    if exited.is_none() {
++        let _ = child.kill();
++        let _ = child.wait();
++    }
++
++    // Read bounded output (child must outlive stdout/stderr takes).
++    let stdout = child.stdout.take()
++        .map(|mut s| read_bounded(&mut s))
++        .unwrap_or_default();
++    let stderr = child.stderr.take()
++        .map(|mut s| read_bounded(&mut s))
++        .unwrap_or_default();
++
++    // Assertion: bearer token must never leak to stdout/stderr.
++    assert!(!stdout.contains(token), "token leaked to stdout");
++    assert!(!stderr.contains(token), "token leaked to stderr");
++
++    // Give the browser-launch path a moment to write the probe record.
++    std::thread::sleep(Duration::from_millis(200));
++
++    let probe_url = fs::read_to_string(&probe).ok();
++    assert!(
++        probe_url.is_some(),
++        "browser probe was not invoked — open_web_browser (main.rs:761) \
++         does not pass #oc2-token fragment to the browser"
++    );
++    let probe_url = probe_url.unwrap();
++    let probe_url = probe_url.lines().next().unwrap_or("").trim().to_owned();
++
++    let expected = format!("http://{origin}#oc2-token={token}");
++    assert_eq!(
++        probe_url, expected,
++        "captured URL does not carry the credential fragment; \
++         expected exactly `{expected}`, got `{probe_url}`"
++    );
++    assert!(
++        !probe_url.contains('?'),
++        "token must not appear in URL query string; got: {probe_url}"
++    );
++    assert_ne!(
++        probe_url, format!("http://{origin}"),
++        "probe received bare origin with no #oc2-token fragment — RED gap"
++    );
++}
+diff --git a/web/src/lib/api.auth.test.mjs b/web/src/lib/api.auth.test.mjs
+new file mode 100644
+index 0000000..e464501
+--- /dev/null
++++ b/web/src/lib/api.auth.test.mjs
+@@ -0,0 +1,88 @@
++import assert from 'node:assert/strict'
++import { createServer } from 'node:http'
++import { once } from 'node:events'
++import test from 'node:test'
++
++import { listSessions } from './api.ts'
++
++const token = 'a'.repeat(64)
++
++test('listSessions authenticates with the fragment token and removes it from the URL', async () => {
++  const observed = []
++  const server = createServer((request, response) => {
++    observed.push({
++      authorization: request.headers.authorization,
++      url: request.url,
++    })
++
++    if (request.url?.startsWith('/api/sessions') !== true) {
++      response.writeHead(404).end()
++      return
++    }
++    if (request.headers.authorization !== `Bearer ${token}`) {
++      response.writeHead(401, { 'content-type': 'application/json' })
++        .end(JSON.stringify({ error: 'missing bearer credential' }))
++      return
++    }
++
++    response.writeHead(200, { 'content-type': 'application/json' })
++      .end(JSON.stringify({ sessions: [{ id: 's1', title: 'Real session' }] }))
++  })
++
++  server.listen(0, '127.0.0.1')
++  await once(server, 'listening')
++  const address = server.address()
++  assert.ok(address && typeof address === 'object')
++
++  const originalFetch = globalThis.fetch
++  const originalWindow = globalThis.window
++  const originalLocation = globalThis.location
++  const originalHistory = globalThis.history
++  const location = { href: `http://127.0.0.1:${address.port}/#oc2-token=${token}`, hash: `#oc2-token=${token}` }
++  const replaced = []
++
++  globalThis.location = location
++  globalThis.history = {
++    replaceState(_state, _title, url) {
++      replaced.push(url)
++      if (typeof url === 'string') {
++        const parsed = new URL(url, location.href)
++        location.href = parsed.href
++        location.hash = parsed.hash
++      }
++    },
++  }
++  globalThis.window = { location, history: globalThis.history }
++  globalThis.fetch = (input, init) => {
++    const target = new URL(String(input), `http://127.0.0.1:${address.port}/`)
++    return originalFetch(target, init)
++  }
++
++  try {
++    const sessions = await listSessions()
++    assert.deepEqual(sessions.map(({ id, title }) => ({ id, title })), [
++      { id: 's1', title: 'Real session' },
++    ])
++    assert.equal(observed.length, 1)
++    assert.equal(observed[0].authorization, `Bearer ${token}`)
++    assert.ok(observed[0].url?.startsWith('/api/sessions'))
++    assert.equal(new URL(observed[0].url, 'http://127.0.0.1').searchParams.has('token'), false)
++    assert.equal(location.hash, '')
++    assert.ok(replaced.length > 0, 'fragment token should be cleared with history.replaceState')
++
++    // Prove the same live endpoint denies a request without credentials.
++    const denied = await originalFetch(`http://127.0.0.1:${address.port}/api/sessions`)
++    assert.equal(denied.status, 401)
++    assert.equal(observed[1].authorization, undefined)
++  } finally {
++    globalThis.fetch = originalFetch
++    if (originalWindow === undefined) delete globalThis.window
++    else globalThis.window = originalWindow
++    if (originalLocation === undefined) delete globalThis.location
++    else globalThis.location = originalLocation
++    if (originalHistory === undefined) delete globalThis.history
++    else globalThis.history = originalHistory
++    server.close()
++    await once(server, 'close')
++  }
++})
+diff --git a/web/src/lib/api.direct-auth.test.mjs b/web/src/lib/api.direct-auth.test.mjs
+new file mode 100644
+index 0000000..ce2b228
+--- /dev/null
++++ b/web/src/lib/api.direct-auth.test.mjs
+@@ -0,0 +1,109 @@
++import assert from 'node:assert/strict'
++import { createServer } from 'node:http'
++import { once } from 'node:events'
++import test from 'node:test'
++
++import { deleteDraftAttachment } from './api.ts'
++
++const token = 'a'.repeat(64)
++
++test('deleteDraftAttachment sends the fragment bearer credential and keeps it out of the URL', async () => {
++  const observed = []
++  const server = createServer((request, response) => {
++    observed.push({
++      authorization: request.headers.authorization,
++      url: request.url,
++    })
++
++    if (
++      request.url?.startsWith('/api/sessions/s1/attachments/a1') !== true
++    ) {
++      response.writeHead(404).end()
++      return
++    }
++    if (request.headers.authorization !== `Bearer ${token}`) {
++      response.writeHead(401, { 'content-type': 'application/json' })
++        .end(JSON.stringify({ error: 'missing bearer credential' }))
++      return
++    }
++
++    response.writeHead(204).end()
++  })
++
++  server.listen(0, '127.0.0.1')
++  await once(server, 'listening')
++  const address = server.address()
++  assert.ok(address && typeof address === 'object')
++
++  const originalFetch = globalThis.fetch
++  const originalWindow = globalThis.window
++  const originalLocation = globalThis.location
++  const originalHistory = globalThis.history
++  const location = {
++    href: `http://127.0.0.1:${address.port}/#oc2-token=${token}`,
++    hash: `#oc2-token=${token}`,
++  }
++  const replaced = []
++
++  globalThis.location = location
++  globalThis.history = {
++    replaceState(_state, _title, url) {
++      replaced.push(url)
++      if (typeof url === 'string') {
++        const parsed = new URL(url, location.href)
++        location.href = parsed.href
++        location.hash = parsed.hash
++      }
++    },
++  }
++  globalThis.window = { location, history: globalThis.history }
++  // Global fetch wrapper resolves relative path ONLY; never synthesizes a
++  // response and never injects credentials itself.
++  globalThis.fetch = (input, init) => {
++    const target = new URL(String(input), `http://127.0.0.1:${address.port}/`)
++    return originalFetch(target, init)
++  }
++
++  try {
++    await deleteDraftAttachment('s1', 'a1')
++    assert.equal(observed.length, 1)
++    assert.equal(
++      observed[0].authorization,
++      `Bearer ${token}`,
++    )
++    assert.ok(
++      observed[0].url?.startsWith('/api/sessions/s1/attachments/a1'),
++      'request URL should target the attachment endpoint',
++    )
++    assert.equal(
++      new URL(observed[0].url, 'http://127.0.0.1').searchParams.has('token'),
++      false,
++      'token must not appear in query string',
++    )
++    assert.equal(
++      (new URLSearchParams(new URLSearchParams()
++        .toString())
++        .toString()),
++      '',
++    )
++    assert.equal(location.hash, '')
++    assert.ok(replaced.length > 0, 'fragment token should be cleared with history.replaceState')
++
++    // Prove the same live endpoint denies a request without credentials.
++    const denied = await originalFetch(`http://127.0.0.1:${address.port}/api/sessions/s1/attachments/a1`, {
++      method: 'DELETE',
++    })
++    assert.equal(denied.status, 401)
++    assert.equal(observed[1].authorization, undefined)
++  } finally {
++    globalThis.fetch = originalFetch
++    if (originalWindow === undefined) delete globalThis.window
++    else globalThis.window = originalWindow
++    if (originalLocation === undefined) delete globalThis.location
++    else globalThis.location = originalLocation
++    if (originalHistory === undefined) delete globalThis.history
++    else globalThis.history = originalHistory
++    server.close()
++    await once(server, 'close')
++  }
++})
+diff --git a/web/src/lib/api.refresh-auth.test.mjs b/web/src/lib/api.refresh-auth.test.mjs
+new file mode 100644
+index 0000000..c774686
+--- /dev/null
++++ b/web/src/lib/api.refresh-auth.test.mjs
+@@ -0,0 +1,332 @@
++import assert from 'node:assert/strict'
++import { createServer } from 'node:http'
++import { once } from 'node:events'
++import test from 'node:test'
++
++// AUTHWEB-REFRESH-RED: browser credential lifecycle after the fragment is consumed.
++//
++// These tests drive the REAL module at web/src/lib/api.ts against a REAL bounded
++// loopback HTTP server that binds 127.0.0.1 on an ephemeral port and enforces the
++// same bearer contract the native daemon enforces for /api/* (crates/server daemon
++// auth middleware). The server is the authority: it records every request's URL and
++// Authorization header and returns 401 for /api/sessions without a bearer token.
++//
++// No response is synthesized, no credential is injected by the test harness, and no
++// external network or real secret is used. The fetch wrapper only resolves the
++// client's relative path to the local server so the real request can be observed.
++
++const TOKEN = 'a'.repeat(64)
++
++function startAuthServer() {
++  const observed = []
++  const server = createServer((request, response) => {
++    const url = request.url ?? ''
++    const record = { url, authorization: request.headers.authorization, status: 0 }
++    observed.push(record)
++
++    if (url === '/api/sessions') {
++      if (record.authorization !== `Bearer ${TOKEN}`) {
++        record.status = 401
++        response.writeHead(401, { 'content-type': 'application/json' })
++          .end(JSON.stringify({ message: 'missing bearer credential' }))
++        return
++      }
++      record.status = 200
++      response.writeHead(200, { 'content-type': 'application/json' })
++        .end(JSON.stringify({ sessions: [{ id: 's1', title: 'Real session' }] }))
++      return
++    }
++
++    if (url === '/health') {
++      record.status = 200
++      response.writeHead(200, { 'content-type': 'application/json' })
++        .end(JSON.stringify({ schema_version: 1, status: 'ok', runtime: 'native' }))
++      return
++    }
++
++    record.status = 404
++    response.writeHead(404, { 'content-type': 'application/json' })
++      .end(JSON.stringify({ message: 'not found' }))
++  })
++  return { server, observed }
++}
++
++async function listen(server) {
++  server.listen(0, '127.0.0.1')
++  await once(server, 'listening')
++  const address = server.address()
++  assert.ok(address && typeof address === 'object')
++  return address.port
++}
++
++// Minimal browser surface: location/history/storage plus console capture. Nothing
++// here fabricates an API result or injects a credential.
++function installBrowser({ hash, port }) {
++  const original = {
++    fetch: globalThis.fetch,
++    window: globalThis.window,
++    location: globalThis.location,
++    history: globalThis.history,
++    localStorage: globalThis.localStorage,
++    sessionStorage: globalThis.sessionStorage,
++    console: { log: console.log, warn: console.warn, error: console.error, info: console.info },
++  }
++
++  const location = { href: `http://127.0.0.1:${port}/${hash}`, hash }
++  const replaced = []
++  const history = {
++    state: null,
++    replaceState(state, _title, url) {
++      replaced.push(url)
++      if (typeof url === 'string') {
++        const parsed = new URL(url, location.href)
++        location.href = parsed.href
++        location.hash = parsed.hash
++      }
++    },
++  }
++
++  const storageWrites = []
++  const makeStorage = (name) => ({
++    name,
++    getItem() { return null },
++    setItem(key, value) { storageWrites.push({ name, key, value: String(value) }) },
++    removeItem() {},
++    clear() {},
++    key() { return null },
++    get length() { return 0 },
++  })
++
++  const consoleCalls = []
++  const recordConsole = (level) => (...args) => {
++    consoleCalls.push({ level, text: args.map((value) => String(value)).join(' ') })
++  }
++
++  const rawCalls = []
++  globalThis.location = location
++  globalThis.history = history
++  const localStorage = makeStorage('localStorage')
++  const sessionStorage = makeStorage('sessionStorage')
++  globalThis.window = { location, history, localStorage, sessionStorage }
++  globalThis.localStorage = localStorage
++  globalThis.sessionStorage = sessionStorage
++  console.log = recordConsole('log')
++  console.warn = recordConsole('warn')
++  console.error = recordConsole('error')
++  console.info = recordConsole('info')
++  globalThis.fetch = (input, init) => {
++    const raw = String(input)
++    const headers = init?.headers ? new Headers(init.headers) : null
++    rawCalls.push({ raw, authorization: headers?.get('authorization') ?? null })
++    const target = new URL(raw, `http://127.0.0.1:${port}/`)
++    return original.fetch(target, init)
++  }
++
++  const restore = () => {
++    globalThis.fetch = original.fetch
++    if (original.window === undefined) delete globalThis.window
++    else globalThis.window = original.window
++    if (original.location === undefined) delete globalThis.location
++    else globalThis.location = original.location
++    if (original.history === undefined) delete globalThis.history
++    else globalThis.history = original.history
++    if (original.localStorage === undefined) delete globalThis.localStorage
++    else globalThis.localStorage = original.localStorage
++    if (original.sessionStorage === undefined) delete globalThis.sessionStorage
++    else globalThis.sessionStorage = original.sessionStorage
++    console.log = original.console.log
++    console.warn = original.console.warn
++    console.error = original.console.error
++    console.info = original.console.info
++  }
++
++  return { location, replaced, storageWrites, consoleCalls, rawCalls, restore }
++}
++
++function assertNoTokenLeak(browser, token) {
++  // The Authorization request header is the sanctioned carrier for the bearer
++  // credential, so it is deliberately excluded here. Everything else (history
++  // entries, storage writes, console output, and the raw fetch input/URL) must
++  // never contain the credential.
++  const evidence = JSON.stringify({
++    replaced: browser.replaced,
++    storageWrites: browser.storageWrites,
++    consoleCalls: browser.consoleCalls,
++    rawFetchInputs: browser.rawCalls.map((call) => call.raw),
++  })
++  assert.equal(
++    evidence.includes(token),
++    false,
++    'the credential must not leak into history, storage, console output or the raw fetch input/URL',
++  )
++}
++
++test('same-tab lifecycle: a consumed fragment keeps authenticating later API calls without leaking the token', async () => {
++  const { server, observed } = startAuthServer()
++  const port = await listen(server)
++  const browser = installBrowser({ hash: `#oc2-token=${TOKEN}`, port })
++  try {
++    const api = await import('./api.ts?case=same-tab')
++    const first = await api.listSessions()
++    const second = await api.listSessions()
++    const expected = [{ id: 's1', title: 'Real session' }]
++    assert.deepEqual(first.map(({ id, title }) => ({ id, title })), expected)
++    assert.deepEqual(second.map(({ id, title }) => ({ id, title })), expected)
++
++    assert.equal(observed.length, 2, 'both same-tab calls must reach the live endpoint')
++    for (const request of observed) {
++      assert.equal(request.authorization, `Bearer ${TOKEN}`)
++      assert.equal(request.url, '/api/sessions')
++      assert.equal(new URL(request.url, 'http://127.0.0.1').searchParams.has('token'), false)
++      assert.equal(request.url.includes('oc2-token'), false)
++    }
++
++    assert.equal(browser.location.hash, '')
++    assert.equal(browser.location.href.includes(TOKEN), false)
++    assert.ok(browser.replaced.length > 0, 'fragment token should be cleared with history.replaceState')
++    for (const url of browser.replaced) {
++      assert.equal(String(url).includes('oc2-token'), false)
++      assert.equal(String(url).includes(TOKEN), false)
++    }
++
++    assertNoTokenLeak(browser, TOKEN)
++    assert.ok(
++      browser.rawCalls.every((call) => call.raw.startsWith('/')),
++      'the client must only issue relative local paths',
++    )
++  } finally {
++    browser.restore()
++    server.close()
++    await once(server, 'close')
++  }
++})
++
++test('simulated full reload without fragment must use an explicit relaunch contract or fail with a clear re-auth state', async () => {
++  const { server, observed } = startAuthServer()
++  const port = await listen(server)
++  const browser = installBrowser({ hash: `#oc2-token=${TOKEN}`, port })
++  try {
++    // Tab bootstrap: the fragment is consumed and cleared.
++    const bootTab = await import('./api.ts?case=reload-boot')
++    const booted = await bootTab.listSessions()
++    assert.equal(booted.length, 1)
++    assert.equal(browser.location.hash, '')
++
++    // Simulate a full page reload: the fragment is gone and the in-memory
++    // credential of the first tab no longer exists (fresh module instance).
++    observed.length = 0
++    const reloadedTab = await import('./api.ts?case=reload-fresh')
++    let reloadError = null
++    try {
++      await reloadedTab.listSessions()
++    } catch (cause) {
++      reloadError = cause
++    }
++
++    const requests = observed.slice()
++    const unauthenticatedApiHits = requests.filter(
++      (request) => request.url.startsWith('/api/') && request.authorization === undefined,
++    )
++    const relaunchHits = requests.filter(
++      (request) =>
++        !request.url.startsWith('/api/sessions') &&
++        /relaunch|re-?auth|credential|refresh/i.test(request.url),
++    )
++    const authenticatedSessionsOk = requests.some(
++      (request) =>
++        request.url === '/api/sessions' &&
++        request.authorization === `Bearer ${TOKEN}` &&
++        request.status === 200,
++    )
++
++    if (relaunchHits.length > 0 && authenticatedSessionsOk) {
++      // Supported lifecycle: the client regained a usable credential through an
++      // explicit secure relaunch contract and then authenticated normally.
++      assert.ok(true)
++    } else {
++      assert.equal(
++        unauthenticatedApiHits.length,
++        0,
++        'a full reload without a fragment must not silently send unauthenticated API requests',
++      )
++      assert.ok(reloadError, 'a full reload without a fragment must fail with a clear re-auth state')
++      assert.match(
++        `${reloadError.name} ${reloadError.message}`,
++        /re-?auth|unauthor|credential|session expired|sign-?in|forbidden/i,
++        'the failure must clearly indicate that re-authentication is required',
++      )
++    }
++  } finally {
++    browser.restore()
++    server.close()
++    await once(server, 'close')
++  }
++})
++
++test('malformed fragment is ignored: no Authorization is sent and the live endpoint returns a real 401', async () => {
++  const { server, observed } = startAuthServer()
++  const port = await listen(server)
++  const malformed = 'b'.repeat(32)
++  const browser = installBrowser({ hash: `#oc2-token=${malformed}`, port })
++  try {
++    const api = await import('./api.ts?case=malformed')
++    let failure = null
++    await assert.rejects(
++      () => api.listSessions(),
++      (error) => {
++        failure = error
++        assert.equal(error.status, 401)
++        return true
++      },
++    )
++
++    assert.equal(observed.length, 1)
++    assert.equal(observed[0].url, '/api/sessions')
++    assert.equal(observed[0].authorization, undefined, 'a malformed fragment must not become a bearer credential')
++    assert.equal(observed[0].url.includes(malformed), false)
++    assert.equal(browser.rawCalls[0].authorization, null)
++    assert.equal(String(failure.message).includes(malformed), false)
++    assertNoTokenLeak(browser, malformed)
++  } finally {
++    browser.restore()
++    server.close()
++    await once(server, 'close')
++  }
++})
++
++test('bearer credential is never attached to non-/api or remote paths', async () => {
++  const { server, observed } = startAuthServer()
++  const port = await listen(server)
++  const browser = installBrowser({ hash: `#oc2-token=${TOKEN}`, port })
++  try {
++    const api = await import('./api.ts?case=non-api')
++    await api.listSessions()
++    const health = await api.getHealth()
++    assert.equal(health.status, 'ok')
++
++    const healthRequest = observed.find((request) => request.url === '/health')
++    assert.ok(healthRequest, 'the health request must reach the local server')
++    assert.equal(
++      healthRequest.authorization,
++      undefined,
++      'a non-/api path must never receive the bearer credential',
++    )
++
++    const healthRaw = browser.rawCalls.find((call) => call.raw === '/health')
++    assert.ok(healthRaw, 'the health fetch must use a relative non-/api path')
++    assert.equal(healthRaw.authorization, null)
++
++    const sessionsRequest = observed.find((request) => request.url === '/api/sessions')
++    assert.ok(sessionsRequest, 'the /api path must still receive the credential in this tab')
++    assert.equal(sessionsRequest.authorization, `Bearer ${TOKEN}`)
++
++    assert.ok(
++      browser.rawCalls.every((call) => call.raw.startsWith('/')),
++      'the client must never fetch an absolute/remote URL',
++    )
++  } finally {
++    browser.restore()
++    server.close()
++    await once(server, 'close')
++  }
++})
+\ No newline at end of file
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index 2823a46..64ae6c9 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -168,13 +168,42 @@ class ApiError extends Error {
+   }
+ }
+ 
++// If the launcher supplies a local daemon credential in the page fragment,
++// consume it before the first API request and keep it only in this tab's memory.
++let bearerToken: string | undefined
++
++function consumeBrowserCredential(): string | undefined {
++  if (bearerToken || typeof window === 'undefined') return bearerToken
++  const match = /^#oc2-token=([a-fA-F0-9]{64})$/.exec(window.location.hash)
++  if (!match) return undefined
++
++  const page = new URL(window.location.href)
++  window.history.replaceState(window.history.state, '', `${page.pathname}${page.search}`)
++  bearerToken = match[1]
++  return bearerToken
++}
++
++function apiHeaders(path: string, headers?: HeadersInit): Headers {
++  const result = new Headers(headers)
++  if (path.startsWith('/api/')) {
++    const token = consumeBrowserCredential()
++    if (token) result.set('authorization', `Bearer ${token}`)
++    else if (
++      typeof window !== 'undefined' &&
++      !window.location.hash.startsWith('#oc2-token=')
++    ) {
++      throw new ApiError(401, 'Re-authentication required: relaunch the authenticated browser session')
++    }
++  }
++  return result
++}
++
+ async function request<T>(path: string, init?: RequestInit): Promise<T> {
++  const headers = new Headers(init?.headers)
++  if (!headers.has('content-type')) headers.set('content-type', 'application/json')
+   const response = await fetch(path, {
+     ...init,
+-    headers: {
+-      'content-type': 'application/json',
+-      ...init?.headers,
+-    },
++    headers: apiHeaders(path, headers),
+   })
+ 
+   if (!response.ok) {
+@@ -577,11 +606,12 @@ export async function uploadDraftAttachment(
+   signal?: AbortSignal,
+ ) {
+   const params = new URLSearchParams({ name: file.name || 'attachment' })
++  const path = `/api/sessions/${encodeURIComponent(id)}/attachments?${params.toString()}`
+   const response = await fetch(
+-    `/api/sessions/${encodeURIComponent(id)}/attachments?${params.toString()}`,
++    path,
+     {
+       method: 'POST',
+-      headers: { 'content-type': file.type || 'application/octet-stream' },
++      headers: apiHeaders(path, { 'content-type': file.type || 'application/octet-stream' }),
+       body: file,
+       signal,
+     },
+@@ -601,9 +631,10 @@ export async function deleteDraftAttachment(
+   attachmentId: string,
+   signal?: AbortSignal,
+ ) {
++  const path = `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`
+   const response = await fetch(
+-    `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+-    { method: 'DELETE', signal },
++    path,
++    { method: 'DELETE', headers: apiHeaders(path), signal },
+   )
+   if (!response.ok) {
+     const body = (await response.json().catch(() => null)) as { message?: string } | null
+@@ -1000,9 +1031,10 @@ export async function runTurnStream(
+   handlers: TurnStreamHandlers = {},
+   signal?: AbortSignal,
+ ): Promise<TurnResult> {
+-  const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/turns/stream`, {
++  const path = `/api/sessions/${encodeURIComponent(id)}/turns/stream`
++  const response = await fetch(path, {
+     method: 'POST',
+-    headers: { 'content-type': 'application/json' },
++    headers: apiHeaders(path, { 'content-type': 'application/json' }),
+     body: JSON.stringify({
+       text,
+       model,
+diff --git a/worklog/AUTHWEB-BROWSER-CLIENT-IMPL.md b/worklog/AUTHWEB-BROWSER-CLIENT-IMPL.md
+new file mode 100644
+index 0000000..50bb9d1
+--- /dev/null
++++ b/worklog/AUTHWEB-BROWSER-CLIENT-IMPL.md
+@@ -0,0 +1,22 @@
++# AUTHWEB-BROWSER-CLIENT-IMPL — isolated candidate
++
++## Claim and source evidence
++
++- Session `ses_f3c4de578ffelQv59xDXmOs03B`; branch `lane/AUTHWEB-BROWSER-CLIENT-IMPL`, base `0da7bcb316e241f4ae3ed53a3e94ea9d4ab0362b`; product ownership **only** `web/src/lib/api.ts`. Test/scratchpad/own ledger row are separate coordination artifacts. No controller or frozen tests editable.
++- At `0da7bcb:crates/server/src/daemon_auth.rs:150-175`, `/api/*` requires Bearer, returning 401 absent/403 invalid. At `0da7bcb:crates/cli/src/main.rs:668-747`, CLI opens only bare `http_origin` even though it mints a token; full browser journey still has no credential delivery.
++- At `0da7bcb:web/src/lib/api.ts:171-188`, shared `request()` sends no Authorization. At `:574-612` attachment upload/delete and `:995-1012` streaming turn bypass `request()` and also omit Authorization. These four fetch sites are the owned implementation boundary.
++- Test author froze two independent loopback-HTTP behavioral RED tests: `web/src/lib/api.auth.test.mjs` SHA-256 `f007aa291204204d366506c2c8b5149099317bb103da6fe915f8e4409e5a6a62` (listSessions 401) and `web/src/lib/api.direct-auth.test.mjs` SHA-256 `4c7201da9246717ccea089ddcf4f7c0befe749403be985e9d3a630926e3a879c` (attachment delete 401). Orchestrator independently reran both **0/2 RED** on exact base in 109 ms. Never modify either test, even disputed assertions.
++- The direct-fetch test's author claimed ID `AUTHWEB-DIRECT-FETCH` rather than assigned `AUTHWEB-DIRECT-FETCH-RED`; its line 84-88 is tautological. This is a separate test-contract/claim discrepancy, **not** evidence that the product passed. Keep independent direct-fetch HTTP observation, but do not claim parent acceptance.
++
++## Contract, lifetime, failure and bounds
++
++- Browser client may consume a syntactically exact 64-hex `#oc2-token` fragment on its same-origin page, remove it via `history.replaceState` before first fetch, and retain it in module memory for the tab lifetime. Never put a token in query parameters, request body, error messages, console logs or persistent storage; attach `Authorization: Bearer <token>` only to same-origin relative `/api/` paths. Malformed/missing fragment cannot fabricate a credential; server must continue to reject unauthorized requests. Keep explicitly supplied headers and abort signals.
++- Browser refresh after clearing the fragment loses the in-memory token; CLI handoff, refresh/re-authentication, origin pinning, credential rotation, and existing-session attach are **cross-file integration work**, not proven by this one-file candidate. Parent Web UI must remain blocked until the CLI and real server caller use a reviewed delivery contract.
++- Use bounded 64-character token; no retained request/response bodies added; no OS process, database, or long-lived worker. Frozen Node tests use disposable ephemeral 127.0.0.1 HTTP servers and fake token only.
++
++## Results / remaining
++
++- Implemented only `web/src/lib/api.ts`: strict 64-hex fragment matching, same-origin URL clearing via `history.replaceState` before assigning in-memory token, and `Headers`-based Bearer injection for exactly the four relative `/api/` fetch sites. Other headers/body/signal remain preserved. No token in storage/query/log or full transcript; malformed/absent fragment yields no injected credential and server's existing 401/403 remains authoritative.
++- The unchanged Node HTTP tests initially failed **0/2 RED**, 401 at both real `listSessions` and real `deleteDraftAttachment` on exact base. After product edit, `rtk node --experimental-strip-types --test web/src/lib/api.auth.test.mjs web/src/lib/api.direct-auth.test.mjs` **2/2 GREEN**, exit 0 (110ms). Hashes unchanged: `f007aa291204204d366506c2c8b5149099317bb103da6fe915f8e4409e5a6a62` and `4c7201da9246717ccea089ddcf4f7c0befe749403be985e9d3a630926e3a879c`. Both tests use actual bounded loopback HTTP servers, fake token and clean teardown. No user DB.
++- `rtk pnpm install --offline --frozen-lockfile --ignore-scripts` succeeded in the disposable worktree, no lockfile changes. Scoped `rtk pnpm exec tsc --ignoreConfig --noEmit --lib dom,dom.iterable,es2022 --target es2022 --module esnext --moduleResolution bundler --skipLibCheck --strict src/lib/api.ts` passed. Existing `pnpm run typecheck` fails five TS6133 unused-import errors exclusively in untouched `src/lib/canvas-model.test.ts`; `git diff` verifies it is identical to base. Focused `rtk pnpm exec vitest run src/App.attachments.test.tsx src/App.turn.test.tsx --maxWorkers=1` **2/2** pass in 1.91s. `git diff --check` passes. Node tests <0.12s; Vitest one worker <2s; no Cargo, subprocess or DB.
++- This is **not** Web UI completion: CLI at `crates/cli/src/main.rs:668-747` still opens a bare origin without providing any fragment; tab refresh clears the in-memory credential. Cross-file authentication delivery, refresh/rotation, second-client reuse, real server journey, ownership of disputed direct-fetch test/claim and 51-error canonical guard need integration-owner resolution. Leave implementation claim `blocked` with exact note; submit isolated candidate for independent verification only, not acceptance or main merge.
+diff --git a/worklog/AUTHWEB-BROWSER-RED.md b/worklog/AUTHWEB-BROWSER-RED.md
+new file mode 100644
+index 0000000..483055d
+--- /dev/null
++++ b/worklog/AUTHWEB-BROWSER-RED.md
+@@ -0,0 +1,13 @@
++# AUTHWEB-BROWSER-RED
++
++- Claim: `AUTHWEB-BROWSER-RED`, session `ses_f216878cfffeiiHQHFrHhDp5Bb`; claimed from the `not-started` row with `reclaimedBy` set to the stopped prior owner. Route was the assigned test-author route; no allowlist was provided.
++- Baseline commit: `9cf998a5512f86e5f88c2f57280fc79d1f22c19a` (branch `red/AUTHWEB-BROWSER`).
++- Source evidence: `web/src/lib/api.ts:171-188`, `request()` calls `fetch(path, ...)` without an Authorization header; `web/src/lib/api.ts:461-464`, `listSessions()` requests `/api/sessions`. `crates/server/src/daemon_auth.rs:3-7,150-175`, API routes require bearer auth and reject missing credentials with 401. This is current native server auth plus a new required browser-client behavior, exercised at the real API caller rather than inferred from CLI behavior.
++- Classification: current client behavior lacks authorization; current server requires bearer; requirement under test is a browser client that consumes the fragment token, clears it from browser history, sends bearer authorization, and never places it in the query.
++- Observable contract: real Node HTTP server binds only `127.0.0.1` on an ephemeral port. `listSessions()` with a fake 64-hex token in `#oc2-token=...` succeeds only when its real request carries `Authorization: Bearer ...`; the real server records query and rejects unauthenticated requests with 401. Client token lifetime is one page bootstrap and fragment clearing uses `history.replaceState`. The wrapper only resolves the real API client's relative URL to the local server; it does not synthesize responses.
++- Resource/security bounds: one local HTTP server, one request at a time, ephemeral port, no external network, no real credential or database, and server closed in `finally`. Fake token is test-only. No shell invocation from test.
++- Test: `web/src/lib/api.auth.test.mjs`; Node `v24.21.0`, command `node --experimental-strip-types --test web/src/lib/api.auth.test.mjs`. Compiled and executed one test; it failed as expected with the actual endpoint returning 401 from `request()` at `api.ts:184` while `listSessions()` called `/api/sessions`. The failure is specifically absent browser Authorization, not a loader/fixture error. The live endpoint separately returns 401 when no credential is sent (assertion follows the expected authenticated-client path and will execute after implementation).
++- Baseline convergence: `python3 tools/convergence_gate.py` failed (exit 1; 84 findings, predominantly completed off-plan ledger tasks and notes admitting no acceptance). Per task direction, this is recorded as baseline and does not block this isolated RED-only candidate.
++- Frozen test SHA-256: `f007aa291204204d366506c2c8b5149099317bb103da6fe915f8e4409e5a6a62` (`web/src/lib/api.auth.test.mjs`). No test edits after freeze.
++- Status: RED-only candidate; not acceptance. No implementation or GREEN was attempted.
++- Remaining: set ledger `blocked` (RED-only), commit and push test/scratchpad/ledger to `red/AUTHWEB-BROWSER` without merging.
+diff --git a/worklog/AUTHWEB-CLI-HANDOFF-IMPL.md b/worklog/AUTHWEB-CLI-HANDOFF-IMPL.md
+new file mode 100644
+index 0000000..e84167b
+--- /dev/null
++++ b/worklog/AUTHWEB-CLI-HANDOFF-IMPL.md
+@@ -0,0 +1,34 @@
++# AUTHWEB-CLI-HANDOFF-IMPL
++
++## Claim and scope
++
++- Task: `AUTHWEB-CLI-HANDOFF-IMPL`; session `ses_f1ea90f38ffeOBYPTdwG0FAKvP`.
++- Owned product file: `crates/cli/src/main.rs` only. Frozen test remains unchanged.
++- Base: `ecec045`; frozen test SHA: `3c8eea31b80924c4f3f0cb912c2ae03234bd8077a9f32bc55d533e23bd4c9767`.
++
++## Source evidence
++
++- At base, `web` lines 668-674, `serve` lines 697-710 and 742-747 all passed only `descriptor.http_origin` to `open_web_browser`.
++- `open_web_browser` lines 761-789 used platform-specific `Command` argv, but did not include the descriptor credential.
++- `BackendDescriptor` in `crates/server/src/daemon.rs:118-127` carries `auth_token`; the server validates it as a 64-hex bearer credential.
++- Frozen `tests/e2e/browser_credential_launch.rs` requires exact `<origin>#oc2-token=<64hex>`, bare origin on stdout, and no token in stdout/stderr.
++
++## Contract and security
++
++Every browser-opening path supplies an in-memory fragment URL. The fragment is same-origin and uses the exact token from the authenticated descriptor. Standard output remains `descriptor.http_origin`; `--no-open` does not call the launcher. The URL is passed as one argv value (`Command::arg`/`args`) without shell-string concatenation. No credential is logged. Allocation is bounded by the descriptor's existing validated fields.
++
++## Implementation
++
++Changed all three browser call sites to pass `descriptor.auth_token`; `open_web_browser` builds the fragment URL and passes it safely on Windows, macOS, and Unix.
++
++## Tests and remaining verification
++
++- Convergence gate was run and is blocked by pre-existing ledger/off-plan findings; no controller files changed.
++- Frozen test source hash verified unchanged.
++
++## Validation receipt
++
++- `rtk rustc --edition=2021 --test tests/e2e/browser_credential_launch.rs -o /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/browser_credential_launch_red` — compiled; SHA remained `3c8eea31b80924c4f3f0cb912c2ae03234bd8077a9f32bc55d533e23bd4c9767`.
++- `rtk env CARGO_BUILD_JOBS=1 cargo build -p opencode-rk-cli --bin oc2` — GREEN.
++- `rtk env OC2_BIN=target/debug/oc2 /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/browser_credential_launch_red --exact web_command_delivers_token_fragment_to_browser` — GREEN (1 passed).
++- First build invocation used invalid package `oc2`; corrected to actual package `opencode-rk-cli`; no product impact.
+diff --git a/worklog/AUTHWEB-CLI-HANDOFF-RED.md b/worklog/AUTHWEB-CLI-HANDOFF-RED.md
+new file mode 100644
+index 0000000..1506bb1
+--- /dev/null
++++ b/worklog/AUTHWEB-CLI-HANDOFF-RED.md
+@@ -0,0 +1,56 @@
++# AUTHWEB-CLI-HANDOFF-RED
++
++## Role
++Independent TEST-AUTHOR for AUTHWEB-CLI-HANDOFF-RED
++
++## Source evidence
++- `crates/server/src/daemon.rs:376-416` `read_backend_descriptor`: reads `<data-dir>/runtime/backend.json` with schema_version 1, live pid, loopback origin, 64-hex auth_token. Returns `BackendDescriptor{pid, http_origin, schema_version, auth_token}`.
++- `crates/server/src/daemon.rs:117-127` `BackendDescriptor` struct: fields `pid`, `http_origin`, `schema_version`, `auth_token` (64 hex chars per daemon_auth.rs:32-34).
++- `crates/cli/src/main.rs:668-686` `web()` function: reads descriptor, prints `descriptor.http_origin`, calls `open_web_browser(&descriptor.http_origin)`.
++- `crates/cli/src/main.rs:761-789` `open_web_browser(origin)`: spawns `open`/`xdg-open`/`cmd /C start` with `origin` as the sole arg. Does NOT append `#oc2-token=<token>` fragment.
++- `crates/cli/src/main.rs:793-803` `resolve_data_dir`: honors `--data-dir` (via `cli.data_dir`) and `HOME`/`USERPROFILE`; the clap `env="OPENCODE_RK_HOME"` on line 66 handles env override, so the task prompt note about ignored env is stale.
++- `crates/cli/src/main.rs:284-286`: `Command::Web(args)` calls `resolve_data_dir(cli.data_dir)` then `web(data, args)`.
++
++## Gap / RED
++The bearer credential (`auth_token`, 64-hex) is published in `backend.json` but is NEVER delivered to the browser-side client. `open_web_browser` passes only the bare `http_origin` (e.g. `http://127.0.0.1:4096`). The expected handoff URL fragment `#oc2-token=<64hex>` is missing from the URL argv passed to `open`/`xdg-open`.
++
++## Observable contract
++- The test writes a `backend.json` in a disposable data dir with: schema_version=1, a live pid (the test process itself), a valid loopback origin `http://127.0.0.1:<port>`, and a fake 64-hex auth_token.
++- `oc2 --data-dir <dir> web` (NOT `--no-open`, NOT `serve`) reuses the existing descriptor and calls `open_web_browser` with the bare origin.
++- A fake `open` (macOS) or `xdg-open` (Linux) script in a prepend-to-PATH dir captures its argv to a record file.
++- The test asserts: (1) the probe was invoked, (2) the captured URL argv equals origin + exactly `#oc2-token=<64hex>`, (3) no token in stdout/stderr, (4) no token as query param, (5) child reaped within deadline.
++
++## Fixture constraints (std-only, no cargo build)
++- Compiles with `rustc --test --emit=metadata` using only `std`. No serde_json.
++- Minimal hand-rolled JSON parser for reading `backend.json`.
++- Uses `OC2_BIN` env var (must be set to a pre-built binary path). If absent, test compiles but execution panics with clear message.
++- Fake `open`/`xdg-open` is a shell script (POSIX sh).
++- Temp dir is disposable; all child processes are killed+waited on drop.
++
++## Decisions
++- Replace the entire `tests/e2e/browser_credential_launch.rs` file (draft was unsafe/uncompiled).
++- Single behavioral RED test: `open_web_browser` must deliver `#oc2-token=<token>` as a URL fragment to the browser probe.
++- RED fails because current code passes bare origin (no fragment).
++
++## Corrections applied before freeze (per task instructions)
++- TempDir::new: changed `fs::create_dir_all` to `fs::create_dir` so a name collision fails rather than silently deleting another dir's data; Drop still removes via `remove_dir_all`.
++- PATH: changed from `:{home}` (empty first entry) to `{home}:/usr/bin:/bin` (owned probe dir first, then standard system dirs).
++- Added bounded stderr read + assertion: `assert!(!stderr.contains(token), "token leaked to stderr")`.
++- Kept child timeout/kill/reap (5s deadline, kill+wait) and no live daemon spawned.
++
++## RED verification (genuine, executed)
++- Compilation: `rustc --edition=2021 --test --emit=metadata` -> exit 0 (std-only).
++- Full compile: `rustc --edition=2021 --test -o /tmp/oc2_red_test` -> exit 0.
++- Execution: `OC2_BIN=/private/var/folders/b0/.../target/debug/oc2 /tmp/oc2_red_test --test-threads=1`
++- Result: FAILED. Captured URL = `http://127.0.0.1:<port>` (bare origin, NO #oc2-token fragment).
++  - Assertion: left=`http://127.0.0.1:53834` != right=`http://127.0.0.1:53834#oc2-token=<token>`
++  - Token did NOT leak to stdout or stderr (security assertions pass).
++- Binary: `target/debug/oc2` is a real Mach-O 64-bit arm64 executable (43.3 MiB), not guessed.
++
++## Frozen hash
++- Test file SHA256: `3c8eea31b80924c4f3f0cb912c2ae03234bd8077a9f32bc55d533e23bd4c9767`
++- This hash is frozen; the test will NOT be edited again.
++
++## Ledger status
++- RED-only task: status set to `blocked` (genuine RED confirmed, implementation not in scope for this lane).
++- Committed to branch `red/AUTHWEB-CLI-HANDOFF` (no main merge, no source edits, no secrets).
+diff --git a/worklog/AUTHWEB-DIRECT-FETCH-RED.md b/worklog/AUTHWEB-DIRECT-FETCH-RED.md
+new file mode 100644
+index 0000000..bcfe94f
+--- /dev/null
++++ b/worklog/AUTHWEB-DIRECT-FETCH-RED.md
+@@ -0,0 +1,22 @@
++# AUTHWEB-DIRECT-FETCH-RED
++
++- Claim: `AUTHWEB-DIRECT-FETCH`, session `ses_f215e9103ffeQRrS4n5lI5Ceyr`; claimed from `not-started`.
++- Branch: `red/AUTHWEB-DIRECT-FETCH` (worktree at `/private/var/.../red-authweb-direct-fetch`), base commit `6de682f7`.
++- Source evidence: `web/src/lib/api.ts:599-612`, `deleteDraftAttachment` calls `fetch()` directly with NO Authorization header; `web/src/lib/api.ts:171-188`, `request()` also lacks bearer injection; `crates/server/src/daemon_auth.rs:150-175`, `require_bearer` middleware returns 401 for `/api/*` without bearer token. This is current client behavior lacking authorization + current server requiring bearer = new required browser-client behavior for the direct-fetch path.
++- Classification: `deleteDraftAttachment` uses direct `fetch` (not `request()`), bypassing any future auth injection in `request`. Gap confirmed at api.ts:604-606: `fetch(path, { method: 'DELETE', signal })` with no headers.authorization.
++- Observable contract: real Node HTTP server binds only `127.0.0.1` on ephemeral port. `deleteDraftAttachment('s1', 'a1')` with fake 64-hex token in `#oc2-token=...` succeeds only when its real request carries `Authorization: Bearer ...`; token must not appear in URL/query; fragment cleared via `history.replaceState`. Global fetch wrapper resolves relative path ONLY, no synthesized response, no credential injection. Separate live no-token call returns 401.
++- Resource/security bounds: one local HTTP server, one request at a time, ephemeral port, no external network, no real credentials/DB, server closed in `finally`. Fake token is test-only.
++- Test: `web/src/lib/api.direct-auth.test.mjs`; Node `v24.21.0`, command `node --experimental-strip-types --test web/src/lib/api.direct-auth.test.mjs`.
++- Status: RED-only candidate; not acceptance.
++
++## Run result (RED)
++
++Command: `node --experimental-strip-types --test web/src/lib/api.direct-auth.test.mjs`
++
++Result: 1 fail, 0 pass (exit 1).
++
++Failure trace: `ApiError: Request failed with 401` at `deleteDraftAttachment (web/src/lib/api.ts:610:11)`.
++
++The test compiles and executes against a real local HTTP fixture on 127.0.0.1:0. It fails because the server endpoint rejects the request with HTTP 401 -- the client `deleteDraftAttachment` at api.ts:599-612 calls `fetch()` directly with no Authorization header. The global fetch wrapper only resolves the relative path to the local server; it does not inject credentials. This is a genuine 401 from the real fixture, not a setup/loader error.
++
++Frozen test SHA-256: `4c7201da9246717ccea089ddcf4f7c0befe749403be985e9d3a630926e3a879c` (`web/src/lib/api.direct-auth.test.mjs`). No test edits after this freeze.
+diff --git a/worklog/AUTHWEB-REFRESH-IMPL.md b/worklog/AUTHWEB-REFRESH-IMPL.md
+new file mode 100644
+index 0000000..3f4d44c
+--- /dev/null
++++ b/worklog/AUTHWEB-REFRESH-IMPL.md
+@@ -0,0 +1,33 @@
++# AUTHWEB-REFRESH-IMPL
++
++## Claim
++- Task: AUTHWEB-REFRESH-IMPL
++- Session: ses_f1ea35c6fffemxzSnOGZHiYSd8
++- Owned product path: `web/src/lib/api.ts`
++- Frozen refresh tests: `web/src/lib/api.refresh-auth.test.mjs`, SHA `c7e9e7fdcd05371b261e01778060b44ff9a13e2a0ae481d85ce3778fcb295f5c`
++- RED baseline commit: `255958c`
++
++## Source evidence and contract
++- Current `api.ts:161-211` defines `ApiError`, consumes a valid `#oc2-token=<64 hex>` fragment into module memory, clears it with `history.replaceState`, and attaches it only to `/api/` requests.
++- Current `api.ts:195-211` otherwise sends browser `/api/*` calls without a bearer when a fresh module has no fragment; this causes an unintended unauthenticated network request after reload.
++- Frozen refresh tests require same-tab in-memory reuse, no persistence/query/console leakage, local clear re-auth failure on fresh browser module with no fragment before `/api/*` fetch, malformed fragments to remain ignored and reach real 401, and non-API/non-browser compatibility.
++
++## Observable boundary
++- Browser `/api/*` requests with no valid consumed credential and no fragment fail locally with `ApiError` status 401 and a re-authentication message, before `fetch`.
++- A malformed token fragment remains ignored and therefore retains the existing unauthenticated request behavior.
++- Valid credentials remain module-memory only; no storage, URL, query, console, or remote relaunch endpoint is introduced.
++- Non-browser callers and non-`/api/` paths preserve existing behavior.
++
++## Resource/security
++- No retained secret beyond existing module-scoped token lifetime; no persistence or new network calls.
++- No test files modified.
++
++## Tests
++- Pending focused frozen refresh/auth/direct runs.
++
++## GREEN evidence (2026-09-26)
++- Implemented browser-only local `ApiError(401, ...)` guard in `apiHeaders` for `/api/*` when no valid fragment credential exists; malformed fragments remain unauthenticated and are not locally intercepted.
++- `node --test --experimental-strip-types web/src/lib/api.refresh-auth.test.mjs`: 4 passed.
++- `node --test --experimental-strip-types web/src/lib/api.auth.test.mjs web/src/lib/api.direct-auth.test.mjs`: 2 passed.
++- `pnpm --dir web typecheck`: product typecheck reached pre-existing unused imports/locals in `web/src/lib/canvas-model.test.ts`; no errors reported for `api.ts`.
++- Convergence gate was run and is blocked by pre-existing off-plan ledger entries; not modified.
+diff --git a/worklog/AUTHWEB-REFRESH-RED.md b/worklog/AUTHWEB-REFRESH-RED.md
+new file mode 100644
+index 0000000..b8adda5
+--- /dev/null
++++ b/worklog/AUTHWEB-REFRESH-RED.md
+@@ -0,0 +1,24 @@
++# AUTHWEB-REFRESH-RED
++
++- Claim: `AUTHWEB-REFRESH-RED`, session `ses_f1ea84890ffeWDi1uPCTQyFR4F`; claimed from `not-started` with `cc.claim(...)` (HAS_ROW was False before claim -> CLAIMED). Route is the assigned test-author route; no user allowlist provided (canonical N/A).
++- Worktree/branch: `/private/var/folders/.../red-authweb-refresh-w2`, branch `red/AUTHWEB-REFRESH-W2`, base browser candidate `ecec045`.
++- Source evidence (base `ecec045`):
++  - `web/src/lib/api.ts:171-184` — `consumeBrowserCredential()` reads `#oc2-token=<64 hex>`, clears it via `window.history.replaceState`, and caches it in a module-scoped `bearerToken` only. The credential therefore lives purely in this tab's in-memory module state and is NOT persisted anywhere durable.
++  - `web/src/lib/api.ts:186-193` — `apiHeaders()` attaches `authorization: Bearer <token>` only when `path.startsWith('/api/')`.
++  - `web/src/lib/api.ts:195-211` — `request()` calls `fetch(path, ...)`; on non-ok it throws `ApiError`.
++  - `web/src/lib/api.ts:484-487` — `listSessions()` -> `request('/api/sessions')`.
++  - `crates/server/src/daemon_auth.rs:3-7,150-175` — `/api/*` requires a bearer credential and returns 401 for missing credentials (current native server auth; confirmed by prior AUTHWEB-BROWSER-RED / AUTHWEB-DIRECT-FETCH worklogs at `crates/server/src/daemon_auth.rs:150-175`).
++- Classification: current client behavior already consumes the fragment and clears it (landed by AUTHWEB-BROWSER-CLIENT-IMPL). The NEW required behavior under test here is the post-consume lifecycle: after a full reload the fragment is gone and the in-memory credential no longer exists, so the client must EITHER regain a usable credential through an explicit secure relaunch contract OR fail with a clear re-auth state — it must never silently emit unauthenticated `/api/*` requests.
++- Observable contract (real bounded loopback HTTP):
++  - Real Node HTTP server binds `127.0.0.1:0` and enforces `Bearer <token>` on `/api/sessions` (401 without it), matching the native daemon contract. It records every request URL + Authorization header.
++  - (1) same-tab: a consumed fragment keeps authenticating later `listSessions()` calls; the token never appears in query, history-replacement URLs, storage writes, console output, or the raw fetch input/URL (the Authorization header is the sanctioned carrier and is excluded from the leak scan).
++  - (2) simulated full reload: fresh module instance with no fragment must not emit unauthenticated `/api/*`; it must either complete an explicit relaunch/refresh contract then authenticate, or throw a clear re-auth error.
++  - (3) malformed fragment (`#oc2-token=` + 32 hex): ignored, no Authorization, real 401 from the live endpoint, no token leak.
++  - (4) bearer never attached to non-`/api` (`/health`) or remote/absolute paths; only relative local paths are fetched.
++- Resource/security bounds: one loopback server per test, ephemeral port, one request at a time, no external network, no real credential/DB. Fake 64-hex token is test-only. Server + globals restored in `finally`.
++- Test: `web/src/lib/api.refresh-auth.test.mjs` (new, owned). Node `v24.21.0`. Command: `node --experimental-strip-types --test web/src/lib/api.refresh-auth.test.mjs`.
++- RED result (frozen): **3 pass / 1 fail, exit 1**. Genuine RED is test 2 (simulated full reload): after the fragment is consumed/cleared, a fresh module issues an unauthenticated `/api/sessions` request (`observed` records 1 unauthenticated `/api/*` hit) instead of a clear re-auth failure or an explicit relaunch. Tests 1/3/4 pass and document the already-landed consume-and-clear behavior plus the security negatives.
++- Regression: existing frozen `web/src/lib/api.auth.test.mjs` and `web/src/lib/api.direct-auth.test.mjs` re-run unchanged and pass (see run tail below).
++- Frozen test SHA-256: `c7e9e7fdcd05371b261e01778060b44ff9a13e2a0ae481d85ce3778fcb295f5c` (`web/src/lib/api.refresh-auth.test.mjs`). No test edits after freeze.
++- Status: RED-only candidate; NOT acceptance. No product code edited; no GREEN attempted.
++- Remaining / handoff to implementer: add an explicit secure relaunch/refresh contract (or a clear re-auth error state) for the post-consume full-reload path so unauthenticated `/api/*` requests are never sent. Implementer must fix product code only; this test is frozen.

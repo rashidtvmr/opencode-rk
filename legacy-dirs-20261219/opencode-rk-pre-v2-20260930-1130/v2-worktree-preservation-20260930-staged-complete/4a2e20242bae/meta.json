@@ -1,0 +1,15 @@
+{
+  "worktree": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/APP012-v5-indrev/tree",
+  "head": "d7bc401e08c2c7883527951e5adbb9ecbc715406",
+  "branch": null,
+  "observedAt": "2026-09-30T09:19:31.516272+00:00",
+  "stagedBytes": 0,
+  "unstagedBytes": 24008,
+  "stagedPaths": [],
+  "unstagedPaths": [
+    "tasks/completion/local.json"
+  ],
+  "untrackedCopied": [],
+  "untrackedTotal": 0,
+  "untrackedLinks": 0
+}

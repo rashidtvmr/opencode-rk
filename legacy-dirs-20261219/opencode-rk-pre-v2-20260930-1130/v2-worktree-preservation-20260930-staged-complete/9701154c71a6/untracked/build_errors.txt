@@ -1,0 +1,239 @@
+warning: crates/cli/Cargo.toml: file `/Users/mymac/Projects/opencode-rk-phase1-restored/crates/cli/src/main.rs` found to be present in multiple build targets:
+  * `bin` target `oc2`
+  * `bin` target `opencode-rk`
+warning: `opencode-rk-cli` (manifest) generated 1 warning
+warning: unused import: `Duration`
+ --> crates/security/src/hook_bus_v2.rs:5:12
+  |
+5 |     time::{Duration, Instant},
+  |            ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `thiserror::Error`
+  --> crates/security/src/os_backend.rs:46:5
+   |
+46 | use thiserror::Error;
+   |     ^^^^^^^^^^^^^^^^
+
+warning: `opencode-rk-security` (lib) generated 2 warnings (run `cargo fix --lib -p opencode-rk-security` to apply 2 suggestions)
+warning: unused import: `Duration`
+ --> crates/providers/src/auth.rs:4:17
+  |
+4 | use std::time::{Duration, Instant};
+  |                 ^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `std::collections::HashMap`
+ --> crates/providers/src/responses.rs:3:5
+  |
+3 | use std::collections::HashMap;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `Map`
+ --> crates/providers/src/responses.rs:9:24
+  |
+9 | use serde_json::{json, Map, Value};
+  |                        ^^^
+
+warning: `opencode-rk-providers` (lib) generated 3 warnings (run `cargo fix --lib -p opencode-rk-providers` to apply 3 suggestions)
+warning: constant `MAX_SESSIONS` is never used
+  --> crates/sessions/src/types.rs:10:11
+   |
+10 | pub const MAX_SESSIONS: u32 = 10_000;
+   |           ^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `MAX_MESSAGES` is never used
+  --> crates/sessions/src/types.rs:13:11
+   |
+13 | pub const MAX_MESSAGES: u32 = 100_000;
+   |           ^^^^^^^^^^^^
+
+warning: constant `PAGE_SIZE` is never used
+  --> crates/sessions/src/types.rs:16:11
+   |
+16 | pub const PAGE_SIZE: u16 = 100;
+   |           ^^^^^^^^^
+
+warning: struct `ArchivedSession` is never constructed
+  --> crates/sessions/src/types.rs:20:12
+   |
+20 | pub struct ArchivedSession {
+   |            ^^^^^^^^^^^^^^^
+
+warning: struct `SessionMetadata` is never constructed
+  --> crates/sessions/src/types.rs:29:12
+   |
+29 | pub struct SessionMetadata {
+   |            ^^^^^^^^^^^^^^^
+
+warning: `opencode-rk-sessions` (lib) generated 5 warnings
+warning: variable does not need to be mutable
+   --> crates/tools/src/registry_dispatch.rs:299:13
+    |
+299 |         let mut by_idx: std::collections::HashMap<usize, DispatchRecord> = records
+    |             ----^^^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `kept` is never read
+   --> crates/tools/src/rtk_core.rs:194:13
+    |
+194 |             kept += 1;
+    |             ^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `with_timeout` is never used
+   --> crates/tools/src/shell_tool.rs:415:10
+    |
+415 | async fn with_timeout<T, F>(secs: u64, fut: F) -> Result<T, ShellError>
+    |          ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `opencode-rk-tools` (lib) generated 3 warnings (run `cargo fix --lib -p opencode-rk-tools` to apply 1 suggestion)
+warning: field `metadata` is never read
+  --> crates/agents/src/context.rs:59:5
+   |
+51 | pub struct ContextManager {
+   |            -------------- field in this struct
+...
+59 |     metadata: HashMap<String, String>,
+   |     ^^^^^^^^
+   |
+   = note: `ContextManager` has a derived impl for the trait `Debug`, but this is intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `opencode-rk-agents` (lib) generated 1 warning
+warning: field `artifact` is never read
+   --> crates/server/src/lib.rs:173:5
+    |
+172 | struct ShellExecutionGuard {
+    |        ------------------- field in this struct
+173 |     artifact: ShellArtifact,
+    |     ^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: field `agent_plan` is never read
+    --> crates/server/src/lib.rs:1008:5
+     |
+ 982 | struct TurnStreamState {
+     |        --------------- field in this struct
+...
+1008 |     agent_plan: AgentExecutor,
+     |     ^^^^^^^^^^
+
+warning: method `kind` is never used
+   --> crates/server/src/acp_session.rs:132:8
+    |
+118 | impl DaemonEvent {
+    | ---------------- method in this implementation
+...
+132 |     fn kind(&self) -> &'static str {
+    |        ^^^^
+
+warning: field `round_started_loaded` is never read
+  --> crates/server/src/rules_globs.rs:44:5
+   |
+42 | struct RuleState {
+   |        --------- field in this struct
+43 |     last_match_round: i64,
+44 |     round_started_loaded: bool,
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `RuleState` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: `opencode-rk-server` (lib) generated 4 warnings
+    Checking opencode-rk-cli v0.1.0-alpha.1 (/Users/mymac/Projects/opencode-rk-phase1-restored/crates/cli)
+warning: unused import: `StoreError as AuthStoreError`
+ --> crates/cli/src/main.rs:3:60
+  |
+3 | use opencode_rk_providers::auth_store::{write_atomic_file, StoreError as AuthStoreError};
+  |                                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `Path`
+  --> crates/cli/src/main.rs:24:77
+   |
+24 | use std::{env, fs, io::{BufRead as _, Read, Write}, net::SocketAddr, path::{Path, PathBuf}, str::FromStr, sync::Arc};
+   |                                                                             ^^^^
+
+error[E0599]: no method named `is_committed` found for struct `PersistentAccountStore` in the current scope
+   --> crates/cli/src/main.rs:177:23
+    |
+ 69 | struct PersistentAccountStore {
+    | ----------------------------- method `is_committed` not found for this struct
+...
+177 |             if !store.is_committed(&provider) {
+    |                       ^^^^^^^^^^^^ method not found in `PersistentAccountStore`
+    |
+   ::: crates/cli/src/onboarding.rs:350:8
+    |
+350 |     fn is_committed(&self, provider_id: &str) -> bool;
+    |        ------------ the method is available for `PersistentAccountStore` here
+    |
+    = help: items from traits can only be used if the trait is in scope
+help: trait `AccountStore` which provides `is_committed` is implemented but not in scope; perhaps you want to import it
+    |
+  2 + use crate::onboarding::AccountStore;
+    |
+
+error[E0034]: multiple applicable items in scope
+    --> crates/cli/src/main.rs:1069:10
+     |
+1069 |     file.by_ref()
+     |          ^^^^^^ multiple `by_ref` found
+     |
+     = note: candidate #1 is defined in an impl of the trait `std::io::Read` for the type `std::fs::File`
+     = note: candidate #2 is defined in an impl of the trait `std::io::Write` for the type `std::fs::File`
+help: disambiguate the method for candidate #1
+     |
+1069 -     file.by_ref()
+1069 +     std::io::Read::by_ref(&mut file)
+     |
+help: disambiguate the method for candidate #2
+     |
+1069 -     file.by_ref()
+1069 +     std::io::Write::by_ref(&mut file)
+     |
+
+warning: variable does not need to be mutable
+  --> crates/cli/src/medown.rs:54:9
+   |
+54 |     let mut flush = |buf: &mut String, spans: &mut Vec<Span>, bold: bool, code: bool| {
+   |         ----^^^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `line_len` is never read
+   --> crates/cli/src/native_timeline.rs:277:21
+    |
+277 |                     line_len = wlen;
+    |                     ^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `line_len` is never read
+   --> crates/cli/src/native_transcript.rs:465:21
+    |
+465 |                     line_len = wlen;
+    |                     ^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+
+Some errors have detailed explanations: E0034, E0599.
+For more information about an error, try `rustc --explain E0034`.
+warning: `opencode-rk-cli` (bin "oc2") generated 5 warnings
+error: could not compile `opencode-rk-cli` (bin "oc2") due to 2 previous errors; 5 warnings emitted

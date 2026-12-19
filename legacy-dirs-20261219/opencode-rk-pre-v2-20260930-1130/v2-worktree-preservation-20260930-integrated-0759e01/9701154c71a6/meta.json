@@ -1,0 +1,30 @@
+{
+  "worktree": "/Users/mymac/Projects/opencode-rk-phase1-restored",
+  "head": "62f7eb1ba1b744604762cd022118390784be8d41",
+  "branch": "refs/heads/main",
+  "observedAt": "2026-09-30T09:31:28.489262+00:00",
+  "stagedBytes": 75568,
+  "unstagedBytes": 0,
+  "stagedPaths": [
+    "tasks/completion/local.json"
+  ],
+  "unstagedPaths": [],
+  "untrackedCopied": [
+    "_claims_check.sh",
+    "_diff.sh",
+    "_state.sh",
+    "approvedtemp/TUI013-RAW-MODE-INTEGRATION-PROPOSAL.md",
+    "build_errors.txt",
+    "off/local_application-2ehf3e7si4xk1/s-hmpovy2m2f-0gtpxc4-working/dep-graph.part.bin",
+    "off/local_application-2ehf3e7si4xk1/s-hmpovy2m2f-0gtpxc4.lock",
+    "worklog/APP-001-FILE0600-SETUP-W4.md",
+    "worklog/BRANCH-INVESTIGATION-b53a492.md",
+    "worklog/CUSTOM-PROVIDER-RESPONSES-ADAPTER-W1.md",
+    "worklog/GAP-EXTENSIBILITY-34-W1.md",
+    "worklog/GAP-INTEGRATIONS-RECONCILE-W2.md",
+    "worklog/GAP-REQ017-34-W1.md",
+    "worklog/_sub_steps.sh"
+  ],
+  "untrackedTotal": 14,
+  "untrackedLinks": 0
+}

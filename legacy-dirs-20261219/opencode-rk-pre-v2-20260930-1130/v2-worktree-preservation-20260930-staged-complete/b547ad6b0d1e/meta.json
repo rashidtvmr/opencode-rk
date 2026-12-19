@@ -1,0 +1,17 @@
+{
+  "worktree": "/Users/mymac/Projects/opencode-rk-web006-integrate",
+  "head": "de560e83680a9a02c85e32841c0978f09e27da47",
+  "branch": "refs/heads/lane/WEB-006-integration",
+  "observedAt": "2026-09-30T09:19:32.420641+00:00",
+  "stagedBytes": 0,
+  "unstagedBytes": 607,
+  "stagedPaths": [],
+  "unstagedPaths": [
+    "tasks/completion/claims.json"
+  ],
+  "untrackedCopied": [
+    "worklog/DISC-003-PHASE1-CONVERGENCE.md"
+  ],
+  "untrackedTotal": 2,
+  "untrackedLinks": 1
+}

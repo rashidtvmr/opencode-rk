@@ -1,0 +1,203 @@
+diff --git a/worklog/V2-AGENT-LOOP-CONTRACT.md b/worklog/V2-AGENT-LOOP-CONTRACT.md
+deleted file mode 100644
+index 98097bb6..00000000
+--- a/worklog/V2-AGENT-LOOP-CONTRACT.md
++++ /dev/null
+@@ -1,90 +0,0 @@
+-# V2 agent-loop contract evaluator candidate
+-
+-Package: **V2-AGENT-LOOP-CONTRACT**  
+-Role: independent contract evaluator / test owner (source-only)  
+-Base: `96edb1b18438e1d7311b280374e43ffa8b6e22d9`  
+-Allowed changed paths: `crates/server/tests/agent_loop_turns.rs`,
+-`worklog/V2-AGENT-LOOP-CONTRACT.md`
+-
+-## Disposition
+-
+-The historical assertion at `crates/server/tests/agent_loop_turns.rs:310` was
+-unambiguously superseded. It asserted only the second provider delta
+-(`"Loop done"`) and discarded the first-round assistant text
+-(`"Running ls…"`). That contradicts both the pinned upstream session
+-accumulation behavior and the already accepted native streaming contract. The
+-correction is exact, not a `contains`/flexible assertion:
+-
+-```text
+-Running ls…Loop done
+-```
+-
+-All other assertion intent is preserved: real bash execution, provider-round
+-count, tool schema and typed call/output replay, transcript persistence, cap
+-semantics, deny-by-default behavior, capabilities honesty, and metadata/stop
+-reason checks. No fixture provider response, product code, E2/E3 scenario, or
+-safety policy was changed. The unused `mpsc` import was removed mechanically.
+-
+-## Authority evidence
+-
+-Pinned upstream is commit
+-`95daf90670b7c039c436c85537da5fbfe2205b41`, inspected in the full read-only
+-checkout `/Users/mymac/Projects/opencode-upstream-reference`:
+-
+-* `packages/core/src/session/runner/publish-llm-event.ts:255-263`, symbol
+-  `publish` (`text-delta`): appends each provider delta to the text accumulator
+-  and publishes the same delta.
+-* `packages/core/src/session/message-updater.ts:230-247`, handlers
+-  `session.next.text.started`, `session.next.text.delta`, and
+-  `session.next.text.ended`: create one text part, append every delta with
+-  `match.text += event.data.delta`, and settle it with the complete text.
+-* `packages/core/src/session/runner/to-llm-message.ts:70-112`, helper
+-  `assistant`: sends the durable assistant content (including the accumulated
+-  text part) back to the provider alongside tool call/result parts.
+-* `packages/tui/src/context/sync.tsx:398-414`, `message.part.delta` handler:
+-  applies each delta as `existing + delta`, preserving prior streamed text.
+-
+-The accepted local native streaming contract
+-`worklog/V2-NATIVE-STREAM-TOOL-LIVE.md:11-15,61-69` explicitly requires
+-accumulated assistant/reasoning text across server tool rounds and cites the
+-same upstream accumulation symbols. Its approved fixture
+-`tests/e2e/native_stream_tool.py:59-64,206-208` freezes
+-`ASSISTANT_FIRST = PARTIAL + " " + FINAL` and requires that exact accumulated
+-assistant history after continuation and restart. This is the higher-authority
+-current requirement over the stale historical line 310 expectation.
+-
+-## RED evidence preserved
+-
+-The approved canonical RED artifact parent was
+-`/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/v2-agent-loop-canonical-red-96edb1b-htz899kv`.
+-The target compiled and reported `0 pass / 1 fail` at the historical line 310:
+-actual `Running ls…Loop done`, expected `Loop done`. The same failure was
+-observed on mechanical candidate `ae99bf4` (`215 pass / 1 fail`), independently
+-showing this is not a lint-work regression.
+-
+-This candidate does **not** claim GREEN or acceptance. Existing helper reads and
+-provider accepts remain as-is; no source-only bounded-resource or cleanup claim
+-is made. The parent must run the complete server gate with its serial bounded
+-runner and fresh HOME after integration.
+-
+-## Verification and handoff
+-
+-Performed only the owned-file formatting and whitespace checks requested:
+-
+-```text
+-rustfmt --edition 2021 crates/server/tests/agent_loop_turns.rs
+-git diff --check
+-```
+-
+-Both completed successfully. Candidate status: **CANDIDATE**, not
+-PREVERIFIED/ACCEPTED. Required next exact verification is the parent’s complete
+-server gate on the exact integrated SHA, using the canonical serial bounded
+-runner and fresh HOME; acceptance requires that gate to pass on that integrated
+-revision. No Cargo/build/runtime/network/child-agent command was run by this
+-contract evaluator.
+-
+-Original test file at base `96edb1b18438e1d7311b280374e43ffa8b6e22d9`:
+-`crates/server/tests/agent_loop_turns.rs` (original blob/hash must be retained
+-by Git history; this candidate changes only the stale exact expectation and the
+-unused import). Candidate hash and full candidate SHA are supplied by the
+-controller after the normal commit is created from these two paths.
+diff --git a/worklog/V2-CI-MODE-FIXTURE.md b/worklog/V2-CI-MODE-FIXTURE.md
+index b93f89b2..ab3a888c 100644
+--- a/worklog/V2-CI-MODE-FIXTURE.md
++++ b/worklog/V2-CI-MODE-FIXTURE.md
+@@ -66,3 +66,36 @@ are bounded; output overflow/read failure and provider panic cannot pass through
+ the original ignored join result. The provider checks actual unqualified
+ `gpt-5.6` and the final user message. Both subprocess environments include all
+ disposable HOME/XDG paths. The three frozen test bodies remain byte-identical.
++
++Prepared current-base source is based on
++`358690524cb82c5f9d49ce3043868195686d23b6`. Original worker and controller
++commits remain preserved in `v2/ci-mode-fixture-current`; normal cherry-picks
++`314d833` and `beeaf3a` carry only this helper and worklog to the current base.
++Full prepared fixture SHA-256:
++`12adcc77ad0f245c548e04e9917a8f370f32ecdc1d73737a5a121f0367abfa37`.
++Independent runtime preverification is still pending.
++
++## Exact integrated acceptance
++
++Independent verifier `ses_f0a624a71ffeCRLPv0cbD4wDZ8` PREVERIFIED exact
++`3abcc879dd68f5cf7df413d3118d03785f86fca2`. After fast-forward integration,
++the controller repeated the same bounded isolated manifest on that exact SHA:
++
++```text
++cargo fmt --all -- --check
++  exit 0
++cargo test --offline --locked -p opencode-rk-cli --test ci_mode -- --test-threads=1 --nocapture
++  9 passed; 0 failed; 0 ignored; exit 0
++```
++
++The actual successful turn and both deterministic runs reach the real
++authenticated daemon and exactly one provider request each. Provider and output
++guards report no protocol, overflow, read, timeout or cleanup failure. The three
++original test function bodies remain frozen at the suffix hash above. Product
++code and Cargo.lock are unchanged by this package.
++
++Receipts are retained under the approved artifact parent at
++`v2-ci-mode-preverify-3abcc87-504tj1l4` and
++`v2-ci-mode-integrated-3abcc87-pg4t_2n_`. State: **ACCEPTED for mechanical
++CI-MODE-AUTH-READINESS on exact integrated `3abcc87`**. The original workspace
++timeout and source-only worker preparation remain preserved.
+diff --git a/worklog/V2-MCP-CONFIG-COMPILER.md b/worklog/V2-MCP-CONFIG-COMPILER.md
+index 21169896..4edb617d 100644
+--- a/worklog/V2-MCP-CONFIG-COMPILER.md
++++ b/worklog/V2-MCP-CONFIG-COMPILER.md
+@@ -6,3 +6,35 @@ Base: `de7e05fefba5374246078674432dcba07b0b5ff2`.
+ The fresh canonical workspace gate recorded by the requester fails during compilation at `crates/tools/tests/mcp_config.rs` lines 76 and 87: Rust repetition syntax was embedded inside `json!`, and line 76 additionally referenced an undefined `i`. This maintenance replaces those expressions with real Rust vectors of exactly 100 generated arguments and 10 cloned long arguments, respectively, preserving the bound scenarios and assertions. It imports the already-used `HashMap`. No semantic assertion, test name, product file, manifest, or lockfile is modified.
+ 
+ Verification is limited to the exclusive focused Cargo gate specified by the requester. Any runtime semantic failure will be recorded without changing assertions. This is a CANDIDATE only; acceptance requires the parent integrator's verification on the integrated revision.
++
++## Exact integrated acceptance
++
++The independent test owner committed candidate
++`2db02c0dcc7b37af4a989f8c3bc8dfa427b6543e`, preserving predecessor
++`cf53c7e4eda9079dd1abef9bfeedc0a7c2b5a404`. The final unused iterator parameter
++repair was not covered by the owner's earlier gate; the controller independently
++reviewed the final diff and ran the exact final candidate before integration.
++
++The only changed paths are this handoff and
++`crates/tools/tests/mcp_config.rs`. All twenty named tests, bounds and assertion
++intent are preserved. The final test SHA-256 is
++`fb5b4bd9cf94bd689dc3598ad1fc9d75ea693422b66f01ee7356ff5fc75eb426`.
++
++Candidate preverification and exact integrated verification both run:
++
++```text
++cargo test --offline --locked -p opencode-rk-tools --test mcp_config -- --test-threads=1
++20 passed; 0 failed; exit 0
++```
++
++Both commands use two Cargo jobs, one test thread and fresh disposable HOME/XDG
++state. Final integrated SHA is
++**`4ab19b78edd7f31ed76d1b06deb5ec3ed26573bc`**. Actual commands, environments,
++source/test/log hashes and results are retained at
++`v2-mcp-compile-preverify-dg2lsi4n` and
++`v2-mcp-compile-integrated-6ihhaphu`, under
++`/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/`.
++
++State: **ACCEPTED on exact integrated `4ab19b7` for MCP test compiler
++maintenance**. This removes the observed mechanical workspace-build blocker;
++it is not a workspace-wide pass or new product completion claim.
+diff --git a/worklog/V2-SERVER-LIB-LINT.md b/worklog/V2-SERVER-LIB-LINT.md
+deleted file mode 100644
+index ca79b062..00000000
+--- a/worklog/V2-SERVER-LIB-LINT.md
++++ /dev/null
+@@ -1,20 +0,0 @@
+-# V2 server library mechanical diagnostics
+-
+-- Package/gate: SOURCE-ONLY SERVER-LIB-MECHANICAL coherent14actualworkspace diagnostics.
+-- Base SHA: `96edb1b18438e1d7311b280374e43ffa8b6e22d9`.
+-- Evidence: `/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/v2-workspace-clippy-current-96edb1b-njo1x7ti/clippy.log`, which recorded 14 `opencode-rk-server` library lint errors (plus the unrelated duplicate CLI-target warning).
+-- Scope: mechanical source-only lint fixes in the nine granted server source files. `TurnStreamState.agent_plan` is `_agent_plan` with the same `AgentExecutor` allocation and plan; test-only `DaemonEvent::kind` is cfg-gated without changing its body; `RuleState` keeps Clone and a manual Debug that preserves the derived field-name/order/value output. Map-value iteration, equality-preserving `contains`, explicit `.truncate(false)`, the equivalent readability loop, a projector alias, and artifact control vector construction address the remaining diagnostics.
+-- Frozen test protection: suffixes after the first `#[cfg(test)]` marker were compared as exact bytes to base and match for `lib.rs` (`3875581d0a6b09249c1b6b3101b61a4f23bdeef2a733c1b41e726814fb64036c`), `acp_session.rs` (`c163f6f2eefef5032abe5b455e1b5db71e6b2730bc44ceafeac8a803b7306406`), `rules_globs.rs` (`0d9a0e307c4c80e4de9b7c168d22a952f662b967d63f6d544bad1d5f936fefbc`), `clients.rs` (`2bc48adfa311829d8c340916f1907c89bb589cfdadfb31674041866823f1f1dd`), `daemon.rs` (`91b3c99ebe6b949a2febf0676c418433fa2f5eb209f0a4dd06ebf24a722e62c2`), `remote_files.rs` (`38a2c05396799be67c75ca9b99fbce5411c72c92230c229a76305452c45ddf7f`), and `runtime_wiring.rs` (`3ce3dbb535ebd8d0f9ccd2ddb6e90c14ca9cafe7618a1f2d3d32b0553306ffbe`). `sync_log.rs` and `web_artifact.rs` contain no `#[cfg(test)]` suffix regions.
+-- Verification performed: `rustfmt --edition 2021` on the nine granted sources; `git diff --check`; byte-exact protected suffix verification. No Cargo/build/clippy/test/runtime/network commands were run per package constraints.
+-- Remaining observed failure: the clippy log remains a baseline diagnostic artifact; no post-change clippy gate was run. No product behavior completion or GREEN is claimed.
+-- Candidate status: source candidate only; parent owns preverification and integrated acceptance.
+-
+-Independent preverification of `78d968f3d96037437802697f9aa0141ddd260571`
+-passed formatting, then compilation failed: the local `alloc` module reexports
+-only `Vec`, not the `vec!` macro. Receipt
+-`v2-server-library-preverify-78d968f-qvw1o81q` is preserved under the approved
+-artifact parent. No test gate ran and no equivalence/acceptance was inferred.
+-The controller corrected the new constructor to `std::vec!` and restored the
+-original two conditional code-control pushes, avoiding an unnecessary temporary
+-vector. All five initial controls and the two conditional controls retain their
+-exact order and fields. The full same gate remains required.

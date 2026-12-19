@@ -1,0 +1,17 @@
+{
+  "worktree": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/stack-verify-retry",
+  "head": "2798d151dd20f05408cb600384f0a944c6576600",
+  "branch": null,
+  "observedAt": "2026-09-30T09:19:32.046502+00:00",
+  "stagedBytes": 45564,
+  "unstagedBytes": 0,
+  "stagedPaths": [
+    "crates/storage/src/lib.rs",
+    "crates/storage/tests/typed_history_boundary_regression.rs",
+    "crates/storage/tests/typed_history_component.rs"
+  ],
+  "unstagedPaths": [],
+  "untrackedCopied": [],
+  "untrackedTotal": 0,
+  "untrackedLinks": 0
+}

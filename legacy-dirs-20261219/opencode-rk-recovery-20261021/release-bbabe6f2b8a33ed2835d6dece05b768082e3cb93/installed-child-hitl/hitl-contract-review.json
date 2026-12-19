@@ -1,0 +1,76 @@
+{
+  "verdict": "APPROVE",
+  "scope": "installed-child-hitl journey.rb contract review; script approved for execution. Runtime execution not performed by this review; runtime evidence remains separate.",
+  "script": "journey.rb",
+  "script_sha256": "a7b5cff21ae0a8006803cee844ff93374b1b111dfbcf9b842099e668365401cc",
+  "expected_script_sha256": "a7b5cff21ae0a8006803cee844ff93374b1b111dfbcf9b842099e668365401cc",
+  "binary": "/Users/mymac/.local/bin/oc2",
+  "binary_sha256": "989ca928b9d047337e4eb2719d253a0fa4c40ce8d111c61eb2ab68ab882109fa",
+  "native_library": "/Users/mymac/.local/lib/libopentui.dylib",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "ruby": "/opt/homebrew/bin/ruby",
+  "verification": {
+    "script_sha256": "PASS",
+    "ruby_syntax": "PASS: ruby -c target/phase1-convergence-20261021/release-bbabe6f2b8a33ed2835d6dece05b768082e3cb93/installed-child-hitl/journey.rb",
+    "installed_binary_sha256_matches_expected": "PASS",
+    "installed_library_sha256_matches_expected": "PASS",
+    "native_popup_all_6_choices": "PASS: Screen.feed parses SGR 2026h/2026l sync frames; wait_for_frame requires all 6 choices from crates/cli/src/native_view_dialogs.rs:592 to appear in a completed frame before acting",
+    "native_popup_completed_frame_post_action": "PASS: wait_for_any_dialog_frame drains completed 2026 frames with counter > baseline to verify post-action repaint, not pre-action buffer state",
+    "parent_projected_child_permission_correlation": "PASS: child_pending checks action==Subagent: write, sessionID==parent_id, source.type==tool, child.parent_id==parent_id, generation==1, awaiting_permission==true, source.callID matches fixture child write call_id (hitl_write_KEY), resources include isolated fixture target path",
+    "child_owned_permission_request": "PASS: wait_child_permission queries /api/session/{child_id}/permission and verifies the request is bound to the child session (sessionID==child.session_id), source code: crates/server/src/run_owner.rs:27 PermissionRequest struct, crates/server/src/lib.rs:520 list_session_permissions",
+    "deny_no_file_no_side_effect": "PASS: DENY case asserts fixture file does not exist, child write is not dispatched, provider receives explicit denial result, child terminates in terminal state; source: crates/server/src/lib.rs:1988, 2033 PermissionReply::Reject returns 'write rejected'",
+    "allow_actual_file_typed_result": "PASS: ALLOW case asserts fixture file exists with exact approved content, typed tool output persisted via function_call_output event, child completes; source: crates/server/src/lib.rs:2026-2064 execute_write with execute_human_approved",
+    "cancel_stale_reply_404": "PASS: CANCEL case stops child via POST /api/sessions/{parent}/children/{child}/stop, waits for cancelled terminal state, wait_request_removed polls /api/session/{parent}/permission until pending request gone, stale reply returns 404 via reply_session_permission not-found path (crates/server/src/lib.rs:586-588)",
+    "cancel_no_duplicate_provider_requests": "PASS: CANCEL case monitors 3s quiet window verifying provider.calls_for(key).count == 1 (only initial child call, no replay)",
+    "restart_new_daemon_distinct_pid": "PASS: run_restart_case verifies new_daemon_pid != old_daemon_pid; backend.json descriptor includes pid field (crates/server/src/daemon.rs:789)",
+    "restart_preserves_parent_history": "PASS: queries /api/sessions/{parent}/messages?limit=50 and asserts history includes 'PARENT_HITL_RESTART_OLD'; messages are durable in storage layer (crates/server/src/sessions.rs)",
+    "restart_registry_empty_no_auto_replay": "PASS: after restart, children listing is empty ([]), and stale reply returns 404, and pre-restart provider call count unchanged",
+    "restart_stale_reply_404_preserves_new_pending": "PASS: stale reply to old_request_id returns 404 after new child is pending; fresh_pending found by current call_id, not stale request_id; new child has distinct session_id and request_id",
+    "restart_new_child_denied_no_effect": "PASS: DENY on restart_new case asserts fixture file does not exist and child settles in completed/error state",
+    "tempfile_home_xdg_isolation": "PASS: all paths under timestamped run-ROOT; HOME, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_CACHE_HOME, OPENCODE_RK_CONFIG_DIR all point to fixture dirs; OPENCODE_DATA_DIR and OPENCODE_RK_HOME set to fixture data dir",
+    "loopback_http_only": "PASS: api() verifies uri.scheme == 'http' && uri.host == '127.0.0.1'; wait_for_backend verifies http_origin is loopback",
+    "bounded_requests_and_output": "PASS: MAX_PROVIDER_REQUESTS=64, MAX_HTTP_BODY=1_048_576, MAX_PTY_BYTES=2_097_152; FixtureProvider enforces worker limit and body size; Screen raises on overflow",
+    "cleanup_safety": "PASS: stop_client only signals daemon_pid, client.pid, and owned_fixture_pids; owned_fixture_process? verifies argv contains BINARY and --data-dir with fixture @data; refuses to signal unowned PIDs",
+    "no_user_db_access": "PASS: no existing user database or protected file is used; all state under fixture root"
+  },
+  "cases": [
+    {
+      "name": "deny",
+      "method": "run_decision_case('DENY', 'Deny once')",
+      "scope": "Parent task approved via native popup, child write permission appears as Subagent: write, user clicks Deny once in native dialog, deny has no side effect"
+    },
+    {
+      "name": "allow",
+      "method": "run_decision_case('ALLOW', 'Allow once')",
+      "scope": "Parent task approved via native popup, child write permission appears as Subagent: write, user clicks Allow once in native dialog, allow creates fixture file with exact content"
+    },
+    {
+      "name": "cancel",
+      "method": "run_cancel_case",
+      "scope": "Parent task approved, child pending permission observed, child stopped via API, stale reply returns 404, no side effects"
+    },
+    {
+      "name": "restart",
+      "method": "run_restart_case",
+      "scope": "Old daemon stopped, backend.json removed, new daemon spawned with distinct PID, parent history preserved, stale replies 404, new child distinct session_id and request_id, new child denied with no side effect"
+    }
+  ],
+  "source_mapping": [
+    "crates/cli/src/tui_entry.rs:2929-2967 native permission dialog open via open_permission on parent-projected child permissions",
+    "crates/cli/src/tui_entry.rs:3551-3571 SGR mouse press handling for dialog choices at modal.x+2 offset",
+    "crates/cli/src/native_view_dialogs.rs:577-597 open_permission with choices [Allow once, Deny once, Allow for this session, Always allow, Deny for this session, Always deny]",
+    "crates/cli/src/native_view_dialogs.rs:783-816 confirm_at_cell finds 'click here confirm' footer for press-release confirm",
+    "crates/cli/src/native_view_dialogs.rs:818-910 layout renders dialog with heading, choices, and 1-based 'N. choice' labels",
+    "crates/cli/src/native_input_decoder.rs:464-485 decode_sgr_mouse converts 1-based SGR coords to 0-based x,y; kind 0=pressed",
+    "crates/server/src/lib.rs:520-545 list_session_permissions projects child permissions to parent with action 'Subagent: {action}'",
+    "crates/server/src/lib.rs:572-602 reply_session_permission returns 404 for stale/unowned requests (line 586-588)",
+    "crates/server/src/lib.rs:1638-1679 task tool permission request with action from call.name (line 1650)",
+    "crates/server/src/lib.rs:1952-2066 execute_write creates PermissionRequest with session_id=owner.session_id, action='write'",
+    "crates/server/src/run_owner.rs:27-34 PermissionRequest struct with id, sessionID, action, resources, source",
+    "crates/server/src/task_children.rs:244-257 snapshot includes parent_id, generation, awaiting_permission",
+    "crates/server/src/task_children.rs:271-278 stop handler cancels current generation",
+    "crates/server/src/daemon.rs:789 backend.json descriptor includes pid, http_origin, auth_token",
+    "crates/server/tests/session_child_approval_lifecycle.rs:147-225 reference test for child approval lifecycle"
+  ],
+  "run_command": "ruby target/phase1-convergence-20261021/release-bbabe6f2b8a33ed2835d6dece05b768082e3cb93/installed-child-hitl/journey.rb"
+}

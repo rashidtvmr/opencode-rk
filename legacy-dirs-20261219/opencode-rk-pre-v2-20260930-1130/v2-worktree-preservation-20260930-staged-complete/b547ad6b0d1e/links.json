@@ -1,0 +1,6 @@
+[
+  {
+    "path": "crates/opentui-bridge/native/lib/aarch64-apple-darwin/libopentui.dylib",
+    "target": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/opentui-pinned/packages/native/lib/aarch64-macos/libopentui.dylib"
+  }
+]

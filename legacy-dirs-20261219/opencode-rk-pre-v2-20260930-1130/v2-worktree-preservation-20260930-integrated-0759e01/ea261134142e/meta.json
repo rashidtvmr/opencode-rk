@@ -1,0 +1,15 @@
+{
+  "worktree": "/Users/mymac/Projects/opencode-rk-tui011",
+  "head": "606a820ec094022066008437f297b3e63bcdda7a",
+  "branch": "refs/heads/lane/TUI-011-prod",
+  "observedAt": "2026-09-30T09:31:28.630183+00:00",
+  "stagedBytes": 0,
+  "unstagedBytes": 0,
+  "stagedPaths": [],
+  "unstagedPaths": [],
+  "untrackedCopied": [
+    "_claim_check.py"
+  ],
+  "untrackedTotal": 1,
+  "untrackedLinks": 0
+}

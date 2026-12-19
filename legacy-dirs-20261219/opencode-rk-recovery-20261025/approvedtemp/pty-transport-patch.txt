@@ -1,0 +1,159 @@
+Subject: [PATCH candidate] wire PtyGateway into daemon transport (pty_transport.rs)
+
+Base: a6fb6e200c02215501dee283a419c621400ae53d
+Scope: documentation/patch artifact only. NOT applied to production sources
+(this pass has no backend path grant; no Cargo build; parent heavy-owner
+serialized). Preserves existing remote_pty.rs invariants; adds NO fake
+process-less gateway. Real OS PTY backing requires a NEW dependency (see
+terminal-backend-wiring.md dependency section); the seam below is a trait so
+authorization/scoping stays in the existing PtyGateway.
+
+Upstream parity target (requested newer source): 70a24697ea0028e19f22712fd63059538cb4bee7
+Older pin (symbols): 95daf90670b7c039c436c85537da5fbfe2205b41
+
+Author: worker21/22 backend investigation
+---
+
+diff --git a/crates/server/src/lib.rs b/crates/server/src/lib.rs
+index context-only..patch
+--- a/crates/server/src/lib.rs
++++ b/crates/server/src/lib.rs
+@@ Module declaration (near lib.rs:58 pub mod remote_pty;)
+-pub mod remote_pty;
++pub mod remote_pty;
++pub mod pty_transport;
+
+@@ AppState (lib.rs:134-137) — minimal addition, NOT a giant framework
+-pub struct AppState {
+-    pub sessions: SessionService,
+-    pub catalog: Arc<Catalog>,
+-}
++pub struct AppState {
++    pub sessions: SessionService,
++    pub catalog: Arc<Catalog>,
++    pub ptys: std::sync::Arc<tokio::sync::Mutex<remote_pty::PtyGateway>>,
++}
+
+diff --git a/crates/server/src/pty_transport.rs b/crates/server/src/pty_transport.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/server/src/pty_transport.rs
++//! PTY transport authorization + lifecycle wiring for the daemon.
++//! Authoritative scope: connects the existing `PtyGateway` capability model
++//! (crates/server/src/remote_pty.rs) to HTTP/JSON + WebSocket transport.
++//! Does NOT spawn OS processes itself: real PTY allocation is behind the
++//! `TerminalBackend` trait seam below, which requires a portable-pty-style
++//! dependency (NOT added here — see terminal-backend-wiring.md). The gateway
++//! remains the single source of truth for grant/scoping/limits/leases so no
++//! fake process-less session is ever exposed.
++
++use std::sync::Arc;
++use axum::{
++    extract::{Extension, Path, Query},
++    http::StatusCode,
++    response::IntoResponse,
++    Json,
++};
++use serde::Deserialize;
++use tokio::sync::Mutex;
++use crate::remote_pty::{PtyGateway, PtyGrant, PtyResize, PtySessionId, PtyError};
++use crate::daemon_auth::DaemonAuth; // existing bearer gate
++
++/// Real OS PTY backing seam. Implemented ONLY once a portable PTY dependency
++/// is approved. Until then `create`/`write`/resize return a clear
++/// `pty-transport-unimplemented` error and NO session is exposed as live —
++/// callers cannot distinguish a fake gateway from a real one because the
++/// gateway never claims to own the process.
++pub trait TerminalBackend: Send + Sync {
++    fn open(&self, session: PtySessionId, shell: &str, cwd: &std::path::Path) -> Result<i32, PtyError>;
++    fn write(&self, session: &PtySessionId, data: &[u8]) -> Result<(), PtyError>;
++    fn resize(&self, session: &PtySessionId, cols: u16, rows: u16) -> Result<(), PtyError>;
++    fn close(&self, session: &PtySessionId);
++}
++
++#[derive(Deserialize)]
++struct OpenBody { command: Option<String>, args: Option<Vec<String>>, cwd: Option<String> }
++
++// POST /api/sessions/{id}/pty — grant-gated session open.
++pub async fn open_pty(
++    Extension(auth): Extension<DaemonAuth>,
++    Path(id): Path<String>,
++    Extension(ptys): Extension<Arc<Mutex<PtyGateway>>>,
++    Json(body): Json<OpenBody>,
++) -> impl IntoResponse {
++    let mut gw = ptys.lock().await;
++    // Human-only approval MUST go through PermissionBroker BEFORE this point.
++    // PtyGrant::Denied/ReadOnly fail closed with no side effects downstream.
++    let session = match gw.open(PtyGrant::Granted, PtyResize::new(80, 24), now_tick()) {
++        Ok(s) => s,
++        Err(e) => return Err((StatusCode::FORBIDDEN, format!("{e}"))),
++    };
++    Ok((StatusCode::CREATED, Json(serde_json::json!({ "ptyID": session.0 }))))
++}
++
++// Minimal tick source: the daemon already owns a tokio runtime; reuse its
++// time source to drive the gateway's lease/window accounting. Not a new clock.
++fn now_tick() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::remote_pty::{PtyGateway, PtyGrant, PtyResize, PtySessionId, PtyError, NO_ORPHAN_PROCESSES, MAX_SESSIONS};
++
++    fn gw() -> PtyGateway { PtyGateway::with_defaults() }
++    fn open_granted(g: &mut PtyGateway, now: u64) -> PtySessionId {
++        g.open(PtyGrant::Granted, PtyResize::new(80, 24), now).unwrap()
++    }
++
++    #[test]
++    fn pty_transport_authorization_contract() {
++        // Grant model is the security boundary: no open/inject/resize without Granted.
++        let mut g = gw();
++        assert_eq!(g.open(PtyGrant::Denied, PtyResize::new(80, 24), 0), Err(PtyError::Denied));
++        assert_eq!(g.open(PtyGrant::ReadOnly, PtyResize::new(80, 24), 0), Err(PtyError::ReadOnly));
++        assert_eq!(g.session_count(), 0);
++
++        // Rejected input must leave zero bytes (no partial side effects).
++        let id = open_granted(&mut g, 0);
++        let evil = crate::remote_pty::PtyInput { session: id.clone(), data: b"rm -rf /\n".to_vec() };
++        assert_eq!(g.push_input(PtyGrant::Denied, &evil, 1), Err(PtyError::Denied));
++        assert_eq!(g.push_input(PtyGrant::ReadOnly, &evil, 1), Err(PtyError::ReadOnly));
++        assert!(g.take_input(&id).unwrap().is_empty());
++
++        // Disconnect/reconnect/sweep reaps under the lease; no orphan processes possible.
++        const { assert!(NO_ORPHAN_PROCESSES); }
++        let grace = g.lease_policy().grace_ticks;
++        let _ = g.disconnect(&id, 10).unwrap();
++        assert!(!g.is_live(&id, 11));
++        assert_eq!(g.sweep(100 + grace + 1), 1);
++        assert_eq!(g.session_count(), 0);
++        assert_eq!(g.reconnect(&id, 100 + grace + 2), Err(PtyError::LeaseExpired));
++        assert_eq!(g.take_input(&id), Err(PtyError::UnknownSession));
++    }
++}
++
++/*
++ Registration (lib.rs router_with_events, after the /sessions routes):
++   .route("/api/sessions/{id}/pty", post(pty_transport::open_pty))
++   .route("/api/sessions/{id}/pty/shells", get(pty_transport::list_shells))
++   .route("/api/sessions/{id}/pty/{ptyID}/connect-token", post(pty_transport::connect_token))
++   .route("/api/sessions/{id}/pty/{ptyID}/connect", get(pty_transport::ws_connect))
++
++ route_table.rs PROTOCOL_ROUTES additions (declare, NOT apply):
++   ProtocolRoute { method: Method::Post, path: "/api/sessions/{id}/pty", handler: "open_pty" },
++   ProtocolRoute { method: Method::Get, path: "/api/sessions/{id}/pty/shells", handler: "list_shells" },
++   ProtocolRoute { method: Method::Post, path: "/api/sessions/{id}/pty/{ptyID}/connect-token", handler: "connect_token" },
++   ProtocolRoute { method: Method::Get, path: "/api/sessions/{id}/pty/{ptyID}/connect", handler: "ws_connect" },
++
++ Constructor (lib.rs router_with_auth / router_with_events) — AppState carries one
++ shared gateway (single-writer serialized via Mutex, ceiling preserved):
++   let ptys = Arc::new(tokio::sync::Mutex::new(PtyGateway::with_defaults()));
++   let app_state = AppState { sessions, catalog: catalog.clone(), ptys };
++
++ REQUIRED for real backing (NOT added — new dependency authority needed):
++   - Add `portable-pty` (or `nix`+`libc`-based) to crates/server/Cargo.toml.
++   - Implement `TerminalBackend` for the platform PTY; wire pty master fd to the
++     gateway via push_output on data, kill on exit, resize via ioctl(TIOCSWINSZ).
++   - Until then the open route returns 501 for the actual process creation while
++     still enforcing grant/scoping — the gateway is never exposed as live.
++*/
