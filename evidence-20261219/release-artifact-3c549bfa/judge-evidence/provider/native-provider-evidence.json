@@ -1,0 +1,36 @@
+{
+  "resumed_session_id": "2fc6a645-8658-4885-951e-565fcb54d024",
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "binary_sha256": "6163455353281fdc8f742b90fc04cadb2a5eb5546df43df4c878d901aba40dba",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "model": "gpt-5.6-mini",
+  "request_count": 2,
+  "requests": [
+    {
+      "model": "gpt-5.6-mini",
+      "input": [
+        {
+          "content": "native provider contract first",
+          "role": "user"
+        }
+      ]
+    },
+    {
+      "model": "gpt-5.6-mini",
+      "input": [
+        {
+          "content": "native provider contract first",
+          "role": "user"
+        },
+        {
+          "content": "G2 first response",
+          "role": "assistant"
+        },
+        {
+          "content": "native provider contract second",
+          "role": "user"
+        }
+      ]
+    }
+  ]
+}

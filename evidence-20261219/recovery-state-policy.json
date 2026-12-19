@@ -1,0 +1,110 @@
+{
+  "activationSha": "bdc0d29cfb3d61b9136c674a7888951f180176f9",
+  "createdAt": "2026-10-05T12:24:48.025878+00:00",
+  "originalDriverGitBlob": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+  "originalHookPinned": true,
+  "originalHookPinnedBy": "main-operator",
+  "protectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "3406437b0362fb3066a1f70c0ed33cdafd7e44b6",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "f67aee152a2c60526ae0d48b13530546045939de",
+    "tests/e2e/native_escape_input.py": "53157aaa2f8d4b5d1217a0dc29e9b36290205444",
+    "tests/e2e/native_interactive_pty.py": "ac2e0f271f0a0da27bdde112c350824fbda1c734",
+    "tests/e2e/native_provider_setup.py": "878ae855cbf67674fe8e649571513b81f7543f82",
+    "tests/e2e/native_resize.py": "12976f110631bb0ab0d90de39cf10c3298595c8f",
+    "tests/e2e/native_stream_tool.py": "586c9ff3069e02224017a11c6d0167d8d97eef4a",
+    "tests/e2e/native_utf8_input.py": "7964ad096da38527c7a5c8d7ab9b5d82107cdfea",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "654c35440ad10e8e07cfc2b79a3b9a3ab70da196",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9"
+  },
+  "referenceHookDriverSha256": "338cb170c9618066caba2bae3b4ea03833c21c752e193573ca27db4795f744a6",
+  "referenceHookSha256": "a6574942792457318cc9e3d6dc4d8c8b9133d919386c9212bc9ae25f94a20de4",
+  "refreshedAt": "2026-11-13T16:08:10.111285+00:00",
+  "repinHistory": [
+    {
+      "at": "2026-10-31T11:58:37.240921+00:00",
+      "canonicalSha": "c90eb792671990d456d117a6a5e1165124e3e75b",
+      "evidence": "/tmp/oc2-recon/evidence-20261031/repin-diff.txt",
+      "paths": {
+        "config/recovery-mode.json": {
+          "from": "7602ecf691f2c022ab5ea515b71dbc0cde760374",
+          "to": "3d11c67a73ef8dd68a454a743b1334590e234c45"
+        },
+        "tests/e2e/native_bracketed_paste.py": {
+          "from": "41535b8a0d5a8718bc52bd98885cd23793027e96",
+          "to": "64f2315e927eceaeae74dceaddbcaef8f7671950"
+        },
+        "tests/e2e/native_escape_input.py": {
+          "from": "c4e834ed397a7351b3c9552a555c05701c47abf3",
+          "to": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2"
+        },
+        "tests/e2e/native_provider_setup.py": {
+          "from": "9eb9c1f332ce67b7ff5aeac8009504497294adea",
+          "to": "690bf781daae77ee61ee329c31410b8535058fa6"
+        },
+        "tests/e2e/native_resize.py": {
+          "from": "155c748824c72c9d36a950c7488fca1227d29ecd",
+          "to": "31dee678dc0bd21cd0c79080cd2f93309755ed4e"
+        },
+        "tests/e2e/native_stream_tool.py": {
+          "from": "69ea6c87fa3904012ca8fc9e34b25254de7d1d9b",
+          "to": "d17a5f19cf09371931168327e3ca8584a226557b"
+        },
+        "tests/e2e/native_utf8_input.py": {
+          "from": "14233c07a77dbdb7633aebf0ffd24257cb0eda1d",
+          "to": "80ee1abe61b298770a6d821699c162e4c021a7a7"
+        },
+        "tools/recovery_guard.py": {
+          "from": "f92ac2f8c2b5bf774010d34043cce40490ddc4eb",
+          "to": "f1012cb61b28f0fd44a5155291fb0c3eea49f059"
+        }
+      },
+      "reviewer": "orchestrator-main",
+      "scope": "tooling"
+    },
+    {
+      "at": "2026-11-02T11:35:33.395530+00:00",
+      "canonicalSha": "e37521b0e54b8e7b62415da274e3d15fb1f12428",
+      "evidence": "hook-fix-review-test APPROVE of e37521b0e54b8e7b62415da274e3d15fb1f12428 (observer-correction subset fix); to-blob verified equal to git rev-parse e37521b0:tools/recovery_ref_hook.py; from-blob verified equal to parent blob and current policy.json protectedEvaluatorBlobs pin",
+      "paths": {
+        "tools/recovery_ref_hook.py": {
+          "from": "f737165d09b34613d067dacb3878febbc2f61ead",
+          "to": "1e8fd27502993d638188d2e1e8bf391fce30afaf"
+        }
+      },
+      "reviewer": "th-free-hook-test",
+      "scope": "tooling"
+    },
+    {
+      "at": "2026-11-02T14:18:24.149179+00:00",
+      "canonicalSha": "5e91ffaed16644d38004327d9fe44d4add150859",
+      "evidence": "/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/wave40/REVIEWJUDGE/review.md",
+      "paths": {
+        "tools/phase1_judge.py": {
+          "from": "302e6f7e224f8d34b9c4e1d50d0cb1b345f37633",
+          "to": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341"
+        }
+      },
+      "reviewer": "REVIEWJUDGE (test-role independent reviewer, wave40)",
+      "scope": "tooling"
+    },
+    {
+      "at": "2026-11-13T10:21:13.594866+00:00",
+      "canonicalDriverBlob": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+      "capabilityId": "driver-policy-reconciliation-8080d2d1a95ac483",
+      "newDriverSha256": "45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03",
+      "oldDriverSha256": "33134ce917b94326d7b38798aa2c4b5a5891899ff01774ae0d28f11893065eea"
+    }
+  ],
+  "schemaVersion": 1,
+  "transitionApplied": {
+    "appliedSha": "fa21904b62ede471f1b99dcc1f4b3a66880c6809",
+    "at": "2026-12-08T04:26:06.138865+00:00",
+    "capabilityId": "observer-correction-f3b50f718e63288a"
+  }
+}

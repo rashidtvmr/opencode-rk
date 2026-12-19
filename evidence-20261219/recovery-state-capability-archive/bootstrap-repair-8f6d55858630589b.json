@@ -1,0 +1,69 @@
+{
+  "allowedPaths": [
+    "config/recovery-mode.json",
+    "tools/recovery_ref_hook.py",
+    "tools/recovery_transition.py",
+    "tools/recovery_state.py",
+    "tools/recovery_guard.py"
+  ],
+  "appliedAt": "2026-12-08T04:11:24.161192+00:00",
+  "appliedSha": "b4272abb798631e77ce7f404f176de6ff027f7c3",
+  "approvals": [
+    {
+      "at": "2026-12-08T04:10:44.387712+00:00",
+      "capabilityDigest": "bacd75a4fda51866b054a11e0b7f54687a1e4450fca8c763140404da976f7439",
+      "evidence": "Reviewed exact diffs. Hook changes only add tests/e2e/native_interactive_pty.py to observer set plus explanatory comment; proposal observer set equals fixed OBSERVER_PATHS. Fixed validator: 60->61 rejected (ceiling 60); no-op returns []; bootstrap unauthorized fixedMutableBranches edit rejected. MAX_FEATURE_REFS=60. Transition diff preserves mode, canonicalBranch, phase1Contract, legacyRefsMutable; newly admitted path is tests/e2e/native_interactive_pty.py, within tests/e2e. No listed rejection condition found.",
+      "receiptFile": "security.json",
+      "reviewer": "sec-evaluator-v4",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-12-08T04:10:44.387935+00:00",
+      "capabilityDigest": "bacd75a4fda51866b054a11e0b7f54687a1e4450fca8c763140404da976f7439",
+      "evidence": "Ran requested Python checks: syntax ok; validate_bootstrap_repair_delta(c,c)=[]; validate_workspace_capacity_delta(c,c)=[]. Both requested test diffs are empty (native_bracketed_paste.py and native_interactive_pty.py); bracketed-paste assertions remain in unchanged source: exact FIRST_EXPECTED provider body includes `/connect stays inert`, no request/history before Enter, exact two-turn durable history. Interactive source retains first Ctrl-C alive assertion and second Ctrl-C deadline-bounded wait (DEADLINE=8.0), then requires rc=0; timeout raises test failure, cleanup SIGKILL cannot turn it into pass. Interactive diff was EMPTY, confirming earlier report. Static checks only; no native PTY execution.",
+      "receiptFile": "test.json",
+      "reviewer": "test-evaluator-v4",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-12-08T04:11:22.734155+00:00",
+  "armedBy": "mymac",
+  "author": "mymac",
+  "authorizedObserverBlobs": {},
+  "baseSha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "canonicalHead": "main-v2",
+  "capabilityId": "bootstrap-repair-8f6d55858630589b",
+  "createdAt": "2026-12-08T04:07:54.619985+00:00",
+  "expiresAt": "2026-12-08T04:22:54.620095+00:00",
+  "kind": "bootstrap-repair",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "3406437b0362fb3066a1f70c0ed33cdafd7e44b6",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "0bb0b0997e3531f17fabbc408c7c0cc3dd137735",
+    "tests/e2e/native_escape_input.py": "53157aaa2f8d4b5d1217a0dc29e9b36290205444",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "878ae855cbf67674fe8e649571513b81f7543f82",
+    "tests/e2e/native_resize.py": "12976f110631bb0ab0d90de39cf10c3298595c8f",
+    "tests/e2e/native_stream_tool.py": "586c9ff3069e02224017a11c6d0167d8d97eef4a",
+    "tests/e2e/native_utf8_input.py": "7964ad096da38527c7a5c8d7ab9b5d82107cdfea",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "8469853742653a6b12b230928686734ce9af76be",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9"
+  },
+  "pinPlan": null,
+  "proposedBlobs": {
+    "config/recovery-mode.json": "3406437b0362fb3066a1f70c0ed33cdafd7e44b6",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "654c35440ad10e8e07cfc2b79a3b9a3ab70da196",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9",
+    "tools/recovery_transition.py": "751a1ae128a86aefd6bb1359691f369c82a68acb"
+  },
+  "schemaVersion": 2,
+  "status": "APPLIED"
+}

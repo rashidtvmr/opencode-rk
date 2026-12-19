@@ -1,0 +1,69 @@
+{
+  "allowedPaths": [
+    "config/recovery-mode.json",
+    "tools/recovery_ref_hook.py",
+    "tools/recovery_transition.py",
+    "tools/recovery_state.py",
+    "tools/recovery_guard.py"
+  ],
+  "appliedAt": "2026-11-25T15:04:04.452720+00:00",
+  "appliedSha": "c8dd641ebcf9ab49e1daf5f5e15282a164b5c6b0",
+  "approvals": [
+    {
+      "at": "2026-11-25T15:04:03.541561+00:00",
+      "capabilityDigest": "147c6e05ed75763451933f9e4b632c387ea33d1e3888e18767f7ac62caa70a60",
+      "evidence": "Exact same reviewed repair bytes; new capability binding verified.",
+      "receiptFile": "security.json",
+      "reviewer": "hy4-security-20261125",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-11-25T15:04:03.541706+00:00",
+      "capabilityDigest": "147c6e05ed75763451933f9e4b632c387ea33d1e3888e18767f7ac62caa70a60",
+      "evidence": "Exact same reviewed repair bytes; new capability binding verified.",
+      "receiptFile": "test.json",
+      "reviewer": "ses_ded3c0618ffeIG6zNw6h80B8XH",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-11-25T15:04:03.739239+00:00",
+  "armedBy": "mymac",
+  "author": "mymac",
+  "authorizedObserverBlobs": {},
+  "baseSha": "088ef7a58bcb585ecd47cc7ed44402f2411f0a1c",
+  "canonicalHead": "main-v2",
+  "capabilityId": "bootstrap-repair-7be3f6865d463a86",
+  "createdAt": "2026-11-25T15:00:27.736897+00:00",
+  "expiresAt": "2026-11-25T15:15:27.736988+00:00",
+  "kind": "bootstrap-repair",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "72cce4a0f1d59f9c75946fd8238bd4aa92906a88",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6",
+    "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "1f27378686588ff3926cc0ee86949da8e4b50814",
+    "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+    "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+    "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "488d2e2f8a6fec17b5ed6d47112baa22cde52c9f",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9"
+  },
+  "pinPlan": null,
+  "proposedBlobs": {
+    "config/recovery-mode.json": "72cce4a0f1d59f9c75946fd8238bd4aa92906a88",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "488d2e2f8a6fec17b5ed6d47112baa22cde52c9f",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9",
+    "tools/recovery_transition.py": "468c6ff3e26d5146dd48e4403f8374cc7895243d"
+  },
+  "schemaVersion": 2,
+  "status": "APPLIED"
+}

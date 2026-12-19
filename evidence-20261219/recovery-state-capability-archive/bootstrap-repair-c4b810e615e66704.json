@@ -1,0 +1,69 @@
+{
+  "allowedPaths": [
+    "config/recovery-mode.json",
+    "tools/recovery_ref_hook.py",
+    "tools/recovery_transition.py",
+    "tools/recovery_state.py",
+    "tools/recovery_guard.py"
+  ],
+  "appliedAt": "2026-11-13T16:07:55.891590+00:00",
+  "appliedSha": "aecb57b7643fd8e3a343491b6fb8164d72c341d0",
+  "approvals": [
+    {
+      "at": "2026-11-13T16:07:54.568228+00:00",
+      "capabilityDigest": "a3323ccd78dae1006a5b138d9bb7f104107a5faa1680acff28a4fb1f268a3f87",
+      "evidence": "live-checkpoint-repair-install-fd87/security-plan-review.md; refusal-preservation-security-fd87/REPORT.md (46d9f68a1626604ed1e04e38414dd00545da59ab82c0b11db09fe22213e615c4); refusal-preservation-main-full-fd87 manifest proof (1e0a94ccd213be3e1df2c93358768ecfcf72cafe3f03960b355ae53d4dff3e4f)",
+      "receiptFile": "security.json",
+      "reviewer": "ses_e2bc0ad53ffehMW0Yubosfs0uf",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-11-13T16:07:54.568441+00:00",
+      "capabilityDigest": "a3323ccd78dae1006a5b138d9bb7f104107a5faa1680acff28a4fb1f268a3f87",
+      "evidence": "{'narrowTestPlanReview': 'narrow-test-plan-review.md', 'narrowTestPlanReviewSha256': 'a784c44a015dbc4b09d040a5478ab482380dc72808bdc7986d5948dc5c7ec95b', 'prior41ReviewSha256': '19c24a57ad3fe08402e8601973381299c11de43282d828e875d1d30266dc51f4', 'main196Proof': {'manifestBeforeSha256': '1e0a94ccd213be3e1df2c93358768ecfcf72cafe3f03960b355ae53d4dff3e4f', 'manifestAfterSha256': '1e0a94ccd213be3e1df2c93358768ecfcf72cafe3f03960b355ae53d4dff3e4f', 'resultSha256': '4bbaddad7e323c1078aed86d21ebc9e21af5c87944f859447278c4b63797cb04', 'executedTestCount': 196, 'rc': 0}}",
+      "receiptFile": "test.json",
+      "reviewer": "ses_e2a737d5dffeh3YaTJxzAAzza5",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-11-13T16:07:55.073634+00:00",
+  "armedBy": "main-operator",
+  "author": "mymac",
+  "authorizedObserverBlobs": {},
+  "baseSha": "d758f70c3f45b97dcc3b962de831f8cd8b35d7f3",
+  "canonicalHead": "main-v2",
+  "capabilityId": "bootstrap-repair-c4b810e615e66704",
+  "createdAt": "2026-11-13T16:04:37.007928+00:00",
+  "expiresAt": "2026-11-13T16:19:37.008026+00:00",
+  "kind": "bootstrap-repair",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "72cce4a0f1d59f9c75946fd8238bd4aa92906a88",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6",
+    "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "1f27378686588ff3926cc0ee86949da8e4b50814",
+    "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+    "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+    "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "10d232ce75d06a6b9cbba9835d233afd0f72e015",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9"
+  },
+  "pinPlan": null,
+  "proposedBlobs": {
+    "config/recovery-mode.json": "72cce4a0f1d59f9c75946fd8238bd4aa92906a88",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "488d2e2f8a6fec17b5ed6d47112baa22cde52c9f",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9",
+    "tools/recovery_transition.py": "8329af798a6c566369e953ac98ab9c2cc2e549f9"
+  },
+  "schemaVersion": 2,
+  "status": "APPLIED"
+}

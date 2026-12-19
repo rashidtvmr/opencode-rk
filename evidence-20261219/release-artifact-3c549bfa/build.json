@@ -1,0 +1,39 @@
+{
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "profile": "release",
+  "native": true,
+  "platform": "mac",
+  "target": "installed-binary",
+  "binary_sha256": "8ec92ea24944bd2510f9b862943312efc8615b6d5c8992d4034e6c39064ab62a",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "archive_sha256": "d74584413048855a5e42e08f37e78d8de42ac52a38e94d956a1df7f80b5a4600",
+  "runner_sha256": "f78e61851805fd91b5d75b5d0409181a8bac0b338e94937acf725b4772e2ea27",
+  "frozen_tests": {
+    "tests/bootstrap/test_native_provider_auth_control.py": "f5b7dd3372b1d0aac4e285d16fb4295833854c8ab9b6ec836bacdb9205d8809d",
+    "tests/e2e/native_interactive_pty.py": "5f62e80b53c9de64130c9c461b6bd681e949172b7005f704ff9a289d3029368d",
+    "tests/e2e/native_utf8_input.py": "811c38172416fcef4218bba162fb4c00cb744e998f7ec865bb0ecf47a001da56",
+    "tests/e2e/native_stream_tool.py": "3d5e437441713c1720d785d69b9ca59cb68189da5e39c78b6febd20b03834375",
+    "tests/e2e/native_provider_setup.py": "224815e8a9440649c511aef44c3da72bae14ab67d968abe0a8aaecbdb6480e94",
+    "tests/e2e/native_bracketed_paste.py": "5bfd4f969a7219dc72cbc5322615c4acc0419df62a8700a94c835fcadf150a94"
+  },
+  "build_command": [
+    "cargo",
+    "build",
+    "--release",
+    "--locked",
+    "-p",
+    "opencode-rk-cli",
+    "--bin",
+    "oc2",
+    "--features",
+    "native"
+  ],
+  "install_command": [
+    "install",
+    "-m",
+    "0755",
+    "target/release/oc2",
+    "install/bin/oc2"
+  ],
+  "note": "Local native macOS release built from clean main-v2 at the exact SHA. Installed layout mirrors scripts/install-oc2.sh: bin/oc2 + lib/libopentui.dylib."
+}

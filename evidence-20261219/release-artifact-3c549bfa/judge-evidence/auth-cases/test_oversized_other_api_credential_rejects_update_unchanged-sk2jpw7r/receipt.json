@@ -1,0 +1,8 @@
+{
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "test": "tests.bootstrap.test_native_provider_auth_control.NativeProviderAuthControlTests.test_oversized_other_api_credential_rejects_update_unchanged",
+  "pid": 20693,
+  "owned_process_reaped": true,
+  "fixture_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/pa-t7kim9hn",
+  "log_sha256": "463ded26129d390378854bf99f5ddae46786bfea54f93380b92ff8f93d101b57"
+}

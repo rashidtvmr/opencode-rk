@@ -1,0 +1,940 @@
+{
+  "phase": "success",
+  "error": "",
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "binary_sha256": "6163455353281fdc8f742b90fc04cadb2a5eb5546df43df4c878d901aba40dba",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "resumed_session_id": "42949646-6891-4e08-9110-6e582d793b80",
+  "test_sha256": "811c38172416fcef4218bba162fb4c00cb744e998f7ec865bb0ecf47a001da56",
+  "requests": [
+    {
+      "input": [
+        {
+          "content": "native café 日本語 😀",
+          "role": "user"
+        }
+      ],
+      "max_output_tokens": 4096,
+      "model": "gpt-5.6",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "bash",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Apply an edit (find and replace) to an existing file.",
+          "name": "edit",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "newString": {
+                "type": "string"
+              },
+              "oldString": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "replaceAll": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "oldString",
+              "newString"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Fetch a public HTTP(S) URL as raw text or HTML. Private networks, credentials and redirects are refused.",
+          "name": "webfetch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "enum": [
+                  "text",
+                  "html"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search the public web for current information using Exa; returns sources and excerpts.",
+          "name": "websearch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "contextMaxCharacters": {
+                "maximum": 16384,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "livecrawl": {
+                "enum": [
+                  "fallback",
+                  "preferred"
+                ],
+                "type": "string"
+              },
+              "numResults": {
+                "maximum": 10,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "auto",
+                  "fast",
+                  "deep"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Match files in the workspace.",
+          "name": "glob",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search file contents using ripgrep-style patterns.",
+          "name": "grep",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "shell",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Read a file or directory listing.",
+          "name": "read",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Write or overwrite a file.",
+          "name": "write",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Delegate a bounded child session. Predefined: explore, research, planner, reviewer, plan are enforceably read-only; general, build, implementer, debug and tester use the full tool loop. Configured agents and explicit prompts are honored. Background tasks can be inspected, followed up and retried through the Subagents panel.",
+          "name": "task",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "background": {
+                "type": "boolean"
+              },
+              "description": {
+                "maxLength": 160,
+                "type": "string"
+              },
+              "prompt": {
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "subagent_type": {
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "description",
+              "prompt",
+              "subagent_type"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Create and maintain the current session's ordered task list.",
+          "name": "todowrite",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "todos": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "id": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "priority": {
+                      "enum": [
+                        "high",
+                        "medium",
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "pending",
+                        "in_progress",
+                        "completed",
+                        "cancelled"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "content",
+                    "status",
+                    "priority"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              }
+            },
+            "required": [
+              "todos"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label",
+          "name": "question",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "questions": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "header": {
+                      "maxLength": 30,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "multiple": {
+                      "type": "boolean"
+                    },
+                    "options": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "description": {
+                            "maxLength": 1024,
+                            "type": "string"
+                          },
+                          "label": {
+                            "maxLength": 256,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "description"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 32,
+                      "type": "array"
+                    },
+                    "question": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question",
+                    "header",
+                    "options"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "input": [
+        {
+          "content": "native café 日本語 😀",
+          "role": "user"
+        },
+        {
+          "content": "UTF8_FIRST_RESPONSE",
+          "role": "assistant"
+        },
+        {
+          "content": "native utf8 resumed",
+          "role": "user"
+        }
+      ],
+      "max_output_tokens": 4096,
+      "model": "gpt-5.6",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Match files in the workspace.",
+          "name": "glob",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search the public web for current information using Exa; returns sources and excerpts.",
+          "name": "websearch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "contextMaxCharacters": {
+                "maximum": 16384,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "livecrawl": {
+                "enum": [
+                  "fallback",
+                  "preferred"
+                ],
+                "type": "string"
+              },
+              "numResults": {
+                "maximum": 10,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "auto",
+                  "fast",
+                  "deep"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Read a file or directory listing.",
+          "name": "read",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "shell",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "bash",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Write or overwrite a file.",
+          "name": "write",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Fetch a public HTTP(S) URL as raw text or HTML. Private networks, credentials and redirects are refused.",
+          "name": "webfetch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "enum": [
+                  "text",
+                  "html"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search file contents using ripgrep-style patterns.",
+          "name": "grep",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Apply an edit (find and replace) to an existing file.",
+          "name": "edit",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "newString": {
+                "type": "string"
+              },
+              "oldString": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "replaceAll": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "oldString",
+              "newString"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Delegate a bounded child session. Predefined: explore, research, planner, reviewer, plan are enforceably read-only; general, build, implementer, debug and tester use the full tool loop. Configured agents and explicit prompts are honored. Background tasks can be inspected, followed up and retried through the Subagents panel.",
+          "name": "task",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "background": {
+                "type": "boolean"
+              },
+              "description": {
+                "maxLength": 160,
+                "type": "string"
+              },
+              "prompt": {
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "subagent_type": {
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "description",
+              "prompt",
+              "subagent_type"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Create and maintain the current session's ordered task list.",
+          "name": "todowrite",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "todos": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "id": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "priority": {
+                      "enum": [
+                        "high",
+                        "medium",
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "pending",
+                        "in_progress",
+                        "completed",
+                        "cancelled"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "content",
+                    "status",
+                    "priority"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              }
+            },
+            "required": [
+              "todos"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label",
+          "name": "question",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "questions": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "header": {
+                      "maxLength": 30,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "multiple": {
+                      "type": "boolean"
+                    },
+                    "options": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "description": {
+                            "maxLength": 1024,
+                            "type": "string"
+                          },
+                          "label": {
+                            "maxLength": 256,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "description"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 32,
+                      "type": "array"
+                    },
+                    "question": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question",
+                    "header",
+                    "options"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    }
+  ],
+  "semantic_errors": [],
+  "raw_mode_seen": [
+    true,
+    true
+  ],
+  "pty_restoration_checks": [
+    true,
+    true
+  ],
+  "cli_exit_codes": [
+    0,
+    0
+  ],
+  "termios_restored": true,
+  "cli_reaped_zero": true,
+  "validated_daemons_gone": true,
+  "provider_thread_joined": true,
+  "max_captured_bytes": 21211,
+  "captured_bytes": "\u001b[?2031h\u001b]10;?\u0007\u001b]11;?\u0007\u001b[>0q\u001b[?25l\u001b[s\u001b[6n\u001bP+q4d73\u001b\\\u001b[?1016$p\u001b[?2027$p\u001b[?2031$p\u001b[?1004$p\u001b[?2004$p\u001b[?2026$p\u001b[?u\u001b]99;i=opentui-notifications:p=?;\u001b\\\u001b]1337;Capabilities\u001b\\\u001b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u001b\\\u001b[c\u001b[H\u001b]66;w=1; \u001b\\\u001b[6n\u001b[H\u001b]66;s=2; \u001b\\\u001b[6n\u001b[u\u001b[s\u001b[?1049h\u001b[>4;1m\u001b[?2027h\u001b[?2004h\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1006h\u001b[>1u\u001b]0;OpenCode RK\u0007\u001b[?2026h\u001b[?25l\u001b[1;1H\u001b[38;2;181;181;181m\u001b[48;2;30;30;30m   \u001b[0m\u001b[1;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m\u001b[1mChat                         \u001b[0m\u001b[1;33H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m + \u001b[0m\u001b[1;36H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                             \u001b[2;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[3;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[4;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[5;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[6;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[7;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[8;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                     \u001b[0m\u001b[8;22H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[8;41H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m \u001b[0m\u001b[8;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m             ▄     \u001b[0m\u001b[8;61H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                    \u001b[9;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                     \u001b[0m\u001b[9;22H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m█▀▀█ █▀▀█ █▀▀█ █▀▀▄\u001b[0m\u001b[9;41H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m \u001b[0m\u001b[9;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m█▀▀▀ █▀▀█ █▀▀█ █▀▀█\u001b[0m\u001b[9;61H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                    \u001b[10;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                     \u001b[0m\u001b[10;22H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m█\u001b[0m\u001b[10;23H\u001b[38;2;128;128;128m\u001b[48;2;40;40;40m  \u001b[0m\u001b[10;25H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m█ █\u001b[0m\u001b[10;28H\u001b[38;2;128;128;128m\u001b[48;2;40;40;40m  \u001b[0m\u001b[10;30H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m█ █\u001b[0m\u001b[10;33H\u001b[38;2;128;128;128m\u001b[48;2;40;40;40m▀▀▀\u001b[0m\u001b[10;36H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m █\u001b[0m\u001b[10;38H\u001b[38;2;128;128;128m\u001b[48;2;40;40;40m  \u001b[0m\u001b[10;40H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m█\u001b[0m\u001b[10;41H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m \u001b[0m\u001b[10;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m█\u001b[0m\u001b[10;43H\u001b[38;2;238;238;238m\u001b[48;2;67;67;67m\u001b[1m   \u001b[0m\u001b[10;46H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m █\u001b[0m\u001b[10;48H\u001b[38;2;238;238;238m\u001b[48;2;67;67;67m\u001b[1m  \u001b[0m\u001b[10;50H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m█ █\u001b[0m\u001b[10;53H\u001b[38;2;238;238;238m\u001b[48;2;67;67;67m\u001b[1m  \u001b[0m\u001b[10;55H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m█ █\u001b[0m\u001b[10;58H\u001b[38;2;238;238;238m\u001b[48;2;67;67;67m\u001b[1m▀▀▀\u001b[0m\u001b[10;61H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                    \u001b[11;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                     \u001b[0m\u001b[11;22H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀\u001b[0m\u001b[11;38H\u001b[38;2;40;40;40m\u001b[48;2;10;10;10m▀▀\u001b[0m\u001b[11;40H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m▀\u001b[0m\u001b[11;41H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m \u001b[0m\u001b[11;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m\u001b[1m▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀\u001b[0m\u001b[11;61H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                    \u001b[12;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[13;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[14;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   \u001b[0m\u001b[14;4H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[14;5H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                          \u001b[0m\u001b[14;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[15;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   \u001b[0m\u001b[15;4H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[15;5H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m  Ask anything… \"Fix a TODO in the codebase\"                              \u001b[0m\u001b[15;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[16;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   \u001b[0m\u001b[16;4H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[16;5H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                          \u001b[0m\u001b[16;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[17;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   \u001b[0m\u001b[17;4H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[17;5H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m  Build · UTF8 fixture OpenAI                                     \u001b[0m\u001b[17;71H\u001b[38;2;128;128;128m\u001b[48;2;30;30;30m[Send]\u001b[0m\u001b[17;77H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m  \u001b[0m\u001b[17;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[18;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   \u001b[0m\u001b[18;4H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[18;5H\u001b[38;2;30;30;30m\u001b[48;2;10;10;10m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\u001b[0m\u001b[18;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[19;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m   …0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/nutf8-ho69rlp0/project  ctrl+p commands  \u001b[20;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[21;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[22;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[23;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                 0.1.0-alpha.1  \u001b[24;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[0m\u001b]12;#eeeeee\u0007\u001b[0 q\u001b[15;7H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[14;4H\u001b[38;2;72;74;76m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[15;4H\u001b[38;2;72;74;76m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[15;7H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mn  \u001b[0m\u001b[15;11H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m         \u001b[0m\u001b[15;21H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m    \u001b[0m\u001b[15;26H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m \u001b[0m\u001b[15;28H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m    \u001b[0m\u001b[15;33H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m  \u001b[0m\u001b[15;36H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m   \u001b[0m\u001b[15;40H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m         \u001b[0m\u001b[16;4H\u001b[38;2;72;74;76m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[17;4H\u001b[38;2;72;74;76m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[17;71H\u001b[38;2;250;178;131m\u001b[48;2;30;30;30m\u001b[1m[Send]\u001b[0m\u001b[18;4H\u001b[38;2;72;74;76m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[0m\u001b[15;8H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[14;4H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[15;4H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[15;8H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30ma\u001b[0m\u001b[16;4H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[17;4H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[18;4H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[0m\u001b[15;9H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;9H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mt\u001b[0m\u001b[0m\u001b[15;10H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;10H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mi\u001b[0m\u001b[0m\u001b[15;11H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;11H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mv\u001b[0m\u001b[0m\u001b[15;12H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;12H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30me\u001b[0m\u001b[0m\u001b[15;13H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;14H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;14H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mc\u001b[0m\u001b[0m\u001b[15;15H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;15H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30ma\u001b[0m\u001b[0m\u001b[15;16H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;16H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mf\u001b[0m\u001b[0m\u001b[15;17H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;17H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mé\u001b[0m\u001b[0m\u001b[15;18H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;19H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;19H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m日\u001b[0m\u001b[0m\u001b[15;21H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;21H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m本\u001b[0m\u001b[0m\u001b[15;23H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;23H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m語\u001b[0m\u001b[0m\u001b[15;25H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;26H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;26H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m😀\u001b[0m\u001b[0m\u001b[15;28H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;28H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m🧪\u001b[0m\u001b[0m\u001b[15;30H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[15;28H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m  \u001b[0m\u001b[0m\u001b[15;28H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[1;1H\u001b[38;2;250;178;131m\u001b[48;2;30;30;30m ⠦ \u001b[0m\u001b[8;22H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[8;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[9;22H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[9;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[10;22H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[10;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[11;22H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[11;42H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                   \u001b[0m\u001b[14;4H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                           \u001b[0m\u001b[15;4H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                           \u001b[0m\u001b[16;4H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                           \u001b[0m\u001b[17;4H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                           \u001b[0m\u001b[18;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[18;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                           \u001b[0m\u001b[19;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                           \u001b[0m\u001b[20;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[20;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                           \u001b[0m\u001b[21;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  \u001b[0m\u001b[21;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;4H\u001b[38;2;30;30;30m\u001b[48;2;30;30;30m  Build · UTF8 fixture OpenAI                                      [Send]  \u001b[0m\u001b[21;79H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  \u001b[22;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[22;4H\u001b[38;2;30;30;30m\u001b[48;2;10;10;10m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\u001b[0m\u001b[23;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  \u001b[0m\u001b[23;3H\u001b[38;2;250;178;131m\u001b[48;2;10;10;10m ■⬝⬝⬝⬝⬝⬝⬝\u001b[0m\u001b[23;13H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10mesc\u001b[0m\u001b[23;17H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10minterrupt                                                       \u001b[24;3H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  · \u001b[0m\u001b[24;7H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10mctrl+p\u001b[0m\u001b[24;14H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10mcommands\u001b[0m\u001b[24;66H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m0.1.0-alpha.1\u001b[0m\u001b[0m\u001b[19;6H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[1;1H\u001b[38;2;181;181;181m\u001b[48;2;30;30;30m   \u001b[0m\u001b[2;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃                                                                           \u001b[0m\u001b[3;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃  native café 日\u001b[0m\u001b[3;20H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m本\u001b[0m\u001b[3;22H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m語\u001b[0m\u001b[3;24H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m 😀\u001b[0m\u001b[3;27H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m                                                    \u001b[0m\u001b[4;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃                                                                           \u001b[0m\u001b[6;6H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10mUTF8_FIRST_RESPONSE\u001b[0m\u001b[7;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      · openai/gpt-5.6 · 1ms                                                    \u001b[18;3H\u001b[38;2;73;74;77m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;3H\u001b[38;2;73;74;77m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[20;3H\u001b[38;2;73;74;77m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;3H\u001b[38;2;73;74;77m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;4H\u001b[38;2;33;33;33m\u001b[48;2;30\u001b[?2031h\u001b]10;?\u0007\u001b]11;?\u0007\u001b[>0q\u001b[?25l\u001b[s\u001b[6n\u001bP+q4d73\u001b\\\u001b[?1016$p\u001b[?2027$p\u001b[?2031$p\u001b[?1004$p\u001b[?2004$p\u001b[?2026$p\u001b[?u\u001b]99;i=opentui-notifications:p=?;\u001b\\\u001b]1337;Capabilities\u001b\\\u001b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\u001b\\\u001b[c\u001b[H\u001b]66;w=1; \u001b\\\u001b[6n\u001b[H\u001b]66;s=2; \u001b\\\u001b[6n\u001b[u\u001b[s\u001b[?1049h\u001b[>4;1m\u001b[?2027h\u001b[?2004h\u001b[?1000h\u001b[?1002h\u001b[?1003h\u001b[?1006h\u001b[>1u\u001b]0;OpenCode RK\u0007\u001b[?2026h\u001b[?25l\u001b[1;1H\u001b[38;2;181;181;181m\u001b[48;2;30;30;30m   \u001b[0m\u001b[1;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m\u001b[1mChat                         \u001b[0m\u001b[1;33H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m + \u001b[0m\u001b[1;36H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                             \u001b[2;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[2;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃                                                                           \u001b[0m\u001b[2;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[3;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[3;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃  native café 日本語 😀                                                    \u001b[0m\u001b[3;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[4;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[4;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃                                                                           \u001b[0m\u001b[4;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[5;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[6;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m     UTF8_FIRST_RESPONSE                                                        \u001b[7;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      · openai/gpt-5.6 · 1ms                                                    \u001b[8;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[9;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[10;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[11;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[12;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[13;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[14;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[15;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[16;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[17;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                                                                \u001b[18;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[18;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[18;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                           \u001b[0m\u001b[18;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[19;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[19;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                           \u001b[0m\u001b[19;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[20;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[20;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[20;4H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m                                                                           \u001b[0m\u001b[20;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[21;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  \u001b[0m\u001b[21;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;4H\u001b[38;2;30;30;30m\u001b[48;2;30;30;30m  Build · UTF8 fixture OpenAI                                      [Send]  \u001b[0m\u001b[21;79H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  \u001b[22;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[22;3H\u001b[38;2;72;72;72m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[22;4H\u001b[38;2;30;30;30m\u001b[48;2;10;10;10m▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\u001b[0m\u001b[22;79H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[23;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  /…/p…/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/nutf8-ho69rlp0/project  \u001b[24;1H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m  \u001b[0m\u001b[24;3H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m  · \u001b[0m\u001b[24;7H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10mctrl+p \u001b[0m\u001b[24;14H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10mcommands\u001b[0m\u001b[24;22H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m                                            0.1.0-alpha.1  \u001b[0m\u001b]12;#eeeeee\u0007\u001b[0 q\u001b[19;6H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[18;3H\u001b[38;2;73;75;78m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;3H\u001b[38;2;73;75;78m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;6H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mn\u001b[0m\u001b[20;3H\u001b[38;2;73;75;78m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;3H\u001b[38;2;73;75;78m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;4H\u001b[38;2;33;33;33m\u001b[48;2;30;30;30m  Build · UTF8 fixture OpenAI                                      \u001b[0m\u001b[21;71H\u001b[38;2;33;33;33m\u001b[48;2;30;30;30m\u001b[1m[Send]\u001b[0m\u001b[21;77H\u001b[38;2;33;33;33m\u001b[48;2;30;30;30m  \u001b[0m\u001b[22;3H\u001b[38;2;73;75;78m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[0m\u001b[19;7H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[18;3H\u001b[38;2;74;79;86m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;3H\u001b[38;2;74;79;86m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;7H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30ma\u001b[0m\u001b[20;3H\u001b[38;2;74;79;86m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;3H\u001b[38;2;74;79;86m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;4H\u001b[38;2;38;38;38m\u001b[48;2;30;30;30m  Build · UTF8 fixture OpenAI                                      \u001b[0m\u001b[21;71H\u001b[38;2;38;38;38m\u001b[48;2;30;30;30m\u001b[1m[Send]\u001b[0m\u001b[21;77H\u001b[38;2;38;38;38m\u001b[48;2;30;30;30m  \u001b[0m\u001b[22;3H\u001b[38;2;74;79;86m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[0m\u001b[19;8H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[18;3H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;3H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[19;8H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mt\u001b[0m\u001b[20;3H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;3H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m┃\u001b[0m\u001b[21;4H\u001b[38;2;128;128;128m\u001b[48;2;30;30;30m  Build · UTF8 fixture OpenAI                                      \u001b[0m\u001b[21;71H\u001b[38;2;128;128;128m\u001b[48;2;30;30;30m\u001b[1m[Send]\u001b[0m\u001b[21;77H\u001b[38;2;128;128;128m\u001b[48;2;30;30;30m  \u001b[0m\u001b[22;3H\u001b[38;2;92;156;245m\u001b[48;2;10;10;10m╹\u001b[0m\u001b[0m\u001b[19;9H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;9H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mi\u001b[0m\u001b[0m\u001b[19;10H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;10H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mv\u001b[0m\u001b[0m\u001b[19;11H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;11H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30me\u001b[0m\u001b[0m\u001b[19;12H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;13H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;13H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mu\u001b[0m\u001b[0m\u001b[19;14H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;14H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mt\u001b[0m\u001b[0m\u001b[19;15H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;15H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mf\u001b[0m\u001b[0m\u001b[19;16H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;16H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m8\u001b[0m\u001b[0m\u001b[19;17H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;18H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;18H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mr\u001b[0m\u001b[0m\u001b[19;19H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;19H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30me\u001b[0m\u001b[0m\u001b[19;20H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;20H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30ms\u001b[0m\u001b[0m\u001b[19;21H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;21H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mu\u001b[0m\u001b[0m\u001b[19;22H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;22H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30mm\u001b[0m\u001b[0m\u001b[19;23H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;23H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30me\u001b[0m\u001b[0m\u001b[19;24H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[19;24H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30md\u001b[0m\u001b[0m\u001b[19;25H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[1;1H\u001b[38;2;250;178;131m\u001b[48;2;30;30;30m ⠸ \u001b[0m\u001b[19;6H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m      \u001b[0m\u001b[19;13H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m    \u001b[0m\u001b[19;18H\u001b[38;2;238;238;238m\u001b[48;2;30;30;30m       \u001b[0m\u001b[21;71H\u001b[38;2;128;128;128m\u001b[48;2;30;30;30m[Send]\u001b[0m\u001b[23;3H\u001b[38;2;250;178;131m\u001b[48;2;10;10;10m ■⬝⬝⬝⬝⬝⬝⬝\u001b[0m\u001b[23;12H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10m esc \u001b[0m\u001b[23;17H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10minterrupt                                                     \u001b[0m\u001b[0m\u001b[19;6H\u001b[?25h\u001b[?2026l\u001b[?2026h\u001b[?25l\u001b[1;1H\u001b[38;2;181;181;181m\u001b[48;2;30;30;30m   \u001b[0m\u001b[9;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃                                                                           \u001b[0m\u001b[10;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃  native utf8 resumed                                                      \u001b[0m\u001b[11;3H\u001b[38;2;238;238;238m\u001b[48;2;20;20;20m┃                                                                           \u001b[0m\u001b[13;6H\u001b[38;2;238;238;238m\u001b[48;2;10;10;10mUTF8_RESUMED_RESPONSE\u001b[0m\u001b[14;1H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m      · openai/gpt-5.6 · 1ms                                                    \u001b[23;3H\u001b[38;2;128;128;128m\u001b[48;2;10;10;10m/…/p…/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/nutf8-ho69rlp0/project\u001b[0m\u001b[0m\u001b[19;6H\u001b[?25h\u001b[?2026l"
+}

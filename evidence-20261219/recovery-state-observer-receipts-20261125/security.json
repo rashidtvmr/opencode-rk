@@ -1,0 +1,7 @@
+{
+  "reviewer": "hy4-security-20261125",
+  "role": "security",
+  "verdict": "APPROVE",
+  "capabilityDigest": "59796a7dcc7bd1b1e1b137d712433bec3087618e65a150fb6be78443850f20a6",
+  "evidence": "Exact same reviewed observer bytes; new capability binding verified; no security assertion weakened."
+}

@@ -1,0 +1,60 @@
+{
+  "allowedPaths": [
+    "tools/recovery_state.py"
+  ],
+  "appliedAt": "2026-11-13T10:31:49.969328+00:00",
+  "appliedSha": "7e6d02d96ea1127da6f09b20f57bf392713fe2ae",
+  "approvals": [
+    {
+      "at": "2026-11-13T10:31:48.457441+00:00",
+      "capabilityDigest": "3528c4f5a4938cfd6828ad488075d291593914f69512089b5bfb4cf0a5ebb42e",
+      "evidence": "live-stage2-3a7b/security-plan-review.md; prior stage-1 security approval 3bf6c6d8da314ef815582e7c6afc5e368f937dce27ce5cea5e22d3f32ed4adab; prior full disposition 365a1bc252e1a0f5a355a0e676ad3af46e72c3d0e7c9e758b43dc24faf464e6f",
+      "receiptFile": "security.json",
+      "reviewer": "ses_e2bc0ad53ffehMW0Yubosfs0uf",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-11-13T10:31:48.457580+00:00",
+      "capabilityDigest": "3528c4f5a4938cfd6828ad488075d291593914f69512089b5bfb4cf0a5ebb42e",
+      "evidence": "Exact pending one-path lane-sync-controller plan review plus independently approved 178-test report; no live lifecycle operation executed",
+      "receiptFile": "test.json",
+      "reviewer": "ses_e2cf0f843ffevSFSnL1s8FV0N0",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-11-13T10:31:49.110417+00:00",
+  "armedBy": "main-operator",
+  "author": "mymac",
+  "authorizedObserverBlobs": {},
+  "baseSha": "e27ba53813c9d9155fb2a685b92908866c08f2e3",
+  "canonicalHead": "main-v2",
+  "capabilityId": "lane-sync-controller-f6fa3a02aca8f79d",
+  "createdAt": "2026-11-13T10:29:17.329806+00:00",
+  "expiresAt": "2026-11-13T10:44:17.329911+00:00",
+  "kind": "lane-sync-controller",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "41c5cbe1fb6a20d3b6deb401c279117b3ea54598",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6",
+    "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "1f27378686588ff3926cc0ee86949da8e4b50814",
+    "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+    "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+    "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "f1012cb61b28f0fd44a5155291fb0c3eea49f059",
+    "tools/recovery_ref_hook.py": "f110202dd4b9e43cc44f9778bd576188f0bd85e7",
+    "tools/recovery_state.py": "43b1e60e8151f5376f4e49077b2cc7ecdb809f2f"
+  },
+  "proposedBlobs": {
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9"
+  },
+  "schemaVersion": 3,
+  "status": "APPLIED"
+}

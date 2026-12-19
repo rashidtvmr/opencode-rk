@@ -1,0 +1,8 @@
+{
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "test": "tests.bootstrap.test_native_provider_auth_control.NativeProviderAuthControlTests.test_daemon_bearer_descriptor_is_owner_only",
+  "pid": 20684,
+  "owned_process_reaped": true,
+  "fixture_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/pa-jc2md9f9",
+  "log_sha256": "c2e8088009363467341d7eb7b45fbbd42bbd01295d21e58fb54d5f43d9827c4a"
+}

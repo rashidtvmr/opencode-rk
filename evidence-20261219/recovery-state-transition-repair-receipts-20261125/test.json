@@ -1,0 +1,7 @@
+{
+  "reviewer": "ses_ded3c0618ffeIG6zNw6h80B8XH",
+  "role": "test",
+  "verdict": "APPROVE",
+  "capabilityDigest": "147c6e05ed75763451933f9e4b632c387ea33d1e3888e18767f7ac62caa70a60",
+  "evidence": "Exact same reviewed repair bytes; new capability binding verified."
+}

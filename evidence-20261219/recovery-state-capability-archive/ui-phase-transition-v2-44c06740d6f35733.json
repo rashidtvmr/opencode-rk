@@ -1,0 +1,71 @@
+{
+  "allowedPaths": [
+    "config/recovery-mode.json",
+    "tools/recovery_ref_hook.py",
+    "tools/recovery_transition.py"
+  ],
+  "appliedAt": "2026-10-20T04:47:38.066669+00:00",
+  "appliedSha": "78aedc42eddf0800716cf64c9a98f653f4a8758b",
+  "approvals": [
+    {
+      "at": "2026-10-20T04:47:26.926971+00:00",
+      "capabilityDigest": "55a1b310990fb7ff0fb3ad820db545c6c3f25dd0aafdad3f2e9bcf9891e8da9b",
+      "evidence": "/Users/mymac/Projects/opencode-rk/.git/recovery-evidence/1977b1ec411c11848153a827d2cf6a33420f0b91/controller-v16-capability-security-review/REVIEW.md",
+      "receiptFile": "security.json",
+      "reviewer": "ses_eaaeac6beffe5AQPHfKYoeQa2F",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-10-20T04:47:26.927119+00:00",
+      "capabilityDigest": "55a1b310990fb7ff0fb3ad820db545c6c3f25dd0aafdad3f2e9bcf9891e8da9b",
+      "evidence": "/Users/mymac/Projects/opencode-rk/.git/recovery-evidence/1977b1ec411c11848153a827d2cf6a33420f0b91/controller-v16-capability-test-review/REVIEW.md",
+      "receiptFile": "test.json",
+      "reviewer": "ses_eaa94fcc6ffecrfMWv2Vgene1M",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-10-20T04:47:37.507254+00:00",
+  "armedBy": "user-delegated-operator-ses_ef3b17240ffeYKnIlsBn552l4m",
+  "author": "mymac",
+  "authorizedObserverBlobs": {
+    "tests/e2e/native_bracketed_paste.py": "41535b8a0d5a8718bc52bd98885cd23793027e96",
+    "tests/e2e/native_escape_input.py": "c4e834ed397a7351b3c9552a555c05701c47abf3",
+    "tests/e2e/native_provider_setup.py": "9eb9c1f332ce67b7ff5aeac8009504497294adea",
+    "tests/e2e/native_resize.py": "155c748824c72c9d36a950c7488fca1227d29ecd",
+    "tests/e2e/native_stream_tool.py": "69ea6c87fa3904012ca8fc9e34b25254de7d1d9b",
+    "tests/e2e/native_utf8_input.py": "14233c07a77dbdb7633aebf0ffd24257cb0eda1d"
+  },
+  "baseSha": "1977b1ec411c11848153a827d2cf6a33420f0b91",
+  "canonicalHead": "main-v2",
+  "capabilityId": "ui-phase-transition-v2-44c06740d6f35733",
+  "createdAt": "2026-10-20T04:42:44.056991+00:00",
+  "expiresAt": "2026-10-20T04:57:44.057146+00:00",
+  "kind": "bootstrap-controller",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "a44e2f9042239ee6bbf7841f9196ec535ee688f1",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "41535b8a0d5a8718bc52bd98885cd23793027e96",
+    "tests/e2e/native_escape_input.py": "c4e834ed397a7351b3c9552a555c05701c47abf3",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "9eb9c1f332ce67b7ff5aeac8009504497294adea",
+    "tests/e2e/native_resize.py": "155c748824c72c9d36a950c7488fca1227d29ecd",
+    "tests/e2e/native_stream_tool.py": "69ea6c87fa3904012ca8fc9e34b25254de7d1d9b",
+    "tests/e2e/native_utf8_input.py": "14233c07a77dbdb7633aebf0ffd24257cb0eda1d",
+    "tools/phase1_judge.py": "302e6f7e224f8d34b9c4e1d50d0cb1b345f37633",
+    "tools/recovery_guard.py": "f92ac2f8c2b5bf774010d34043cce40490ddc4eb",
+    "tools/recovery_ref_hook.py": "4efc6d119b194decac294c5a7b6edf6ff23737bb",
+    "tools/recovery_state.py": "1295b6c7d94664b0dcc8a11cf29917913ba7ca94"
+  },
+  "proposedBlobs": {
+    "config/recovery-mode.json": "bf9cd8f8ca4693590c3e22b3f736b856edeccf15",
+    "tools/recovery_ref_hook.py": "ca1786a8accbe3454d3ea73c5c2dc20931e9764d",
+    "tools/recovery_transition.py": "a419e234bc98e8f9a5d62a70df8209d947f92d8c"
+  },
+  "schemaVersion": 1,
+  "status": "APPLIED"
+}

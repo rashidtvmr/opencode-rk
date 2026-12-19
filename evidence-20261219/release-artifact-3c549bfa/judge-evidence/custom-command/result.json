@@ -1,0 +1,19 @@
+{
+  "pass": false,
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "binary_sha256": "6163455353281fdc8f742b90fc04cadb2a5eb5546df43df4c878d901aba40dba",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "test_sha256": "216d17c3f9474ea689224853b549a574c640b5f8dd2ba93bae217da63a1b3763",
+  "provider_requests": 1,
+  "expanded_prompt": "Inspect <\"first value\"\n  second 世界>\nfirst=first value tail=second 世界",
+  "agent_and_model_applied": true,
+  "unknown_command_side_effect_free": true,
+  "assertions": [
+    {
+      "journey": "journey",
+      "name": "termios-restored",
+      "pass": false
+    }
+  ],
+  "cleanup_error": "native CLI did not exit cleanly: Command '['/Users/mymac/Projects/opencode-rk-recovery-lanes/workspaces/evidence/session-20261121/release-artifact-3c549bfa/install/bin/oc2', '--data-dir', '/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/efmbe05m9']' timed out after 8 seconds; native CLI exited nonzero: -15; terminal attributes were not restored"
+}

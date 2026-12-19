@@ -1,0 +1,8 @@
+{
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "test": "tests.bootstrap.test_native_provider_auth_control.NativeProviderAuthControlTests.test_authorized_api_put_persists0600_without_secret_echo",
+  "pid": 20683,
+  "owned_process_reaped": true,
+  "fixture_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/pa-xgtngfps",
+  "log_sha256": "6d45cdff10f69aef89b049683a8c4291051aab26274810713395a5a3f0304237"
+}

@@ -1,0 +1,126 @@
+{
+  "allowedPaths": [
+    "config/recovery-mode.json",
+    "tools/recovery_ref_hook.py",
+    "tools/recovery_transition.py"
+  ],
+  "appliedAt": "2026-11-13T10:28:53.021478+00:00",
+  "appliedSha": "e27ba53813c9d9155fb2a685b92908866c08f2e3",
+  "approvals": [
+    {
+      "at": "2026-11-13T10:28:51.321317+00:00",
+      "capabilityDigest": "8cd2125338b10e4de9a29ca7f81ad224ebdad1f3653e32891e48dc487335bdff",
+      "evidence": "live-stage1-3a7b/security-plan-review.md; prior full code approval disposition365a1bc252e1a0f5a355a0e676ad3af46e72c3d0e7c9e758b43dc24faf464e6f; prior transition approval 63e9fc84833403f2999c0831893ef601ab04439037f13f74319207371f7e2e2c",
+      "receiptFile": "security.json",
+      "reviewer": "ses_e2bc0ad53ffehMW0Yubosfs0uf",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-11-13T10:28:51.321530+00:00",
+      "capabilityDigest": "8cd2125338b10e4de9a29ca7f81ad224ebdad1f3653e32891e48dc487335bdff",
+      "evidence": "Exact pending stage-1 plan review plus independently approved 178-test delivery report; six observer baseline and three proposed blobs verified; no live lifecycle operation executed",
+      "receiptFile": "test.json",
+      "reviewer": "ses_e2cf0f843ffevSFSnL1s8FV0N0",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-11-13T10:28:52.328262+00:00",
+  "armedBy": "main-operator",
+  "author": "mymac",
+  "authorizedObserverBlobs": {
+    "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6",
+    "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+    "tests/e2e/native_provider_setup.py": "1f27378686588ff3926cc0ee86949da8e4b50814",
+    "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+    "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+    "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7"
+  },
+  "baseSha": "d5dc6966ac7c5891092c9914ff848abf512281ed",
+  "canonicalHead": "main-v2",
+  "capabilityId": "ui-phase-transition-v2-e3c29f992e040a6d",
+  "createdAt": "2026-11-13T10:24:50.222228+00:00",
+  "expiresAt": "2026-11-13T10:39:50.222381+00:00",
+  "futureControllerBlob": "300f5027cc1fa016ed642440bfb01f4b3a922ab9",
+  "interstageReceipt": {
+    "at": "2026-11-13T10:29:17.083417+00:00",
+    "driverGitBlob": "f110202dd4b9e43cc44f9778bd576188f0bd85e7",
+    "wrapperSha256": "d6ad103bed145103277f54948c8bbca4e56a304e2a09e245e7f04696c1f336b7"
+  },
+  "kind": "bootstrap-controller",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "3d11c67a73ef8dd68a454a743b1334590e234c45",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6",
+    "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "1f27378686588ff3926cc0ee86949da8e4b50814",
+    "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+    "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+    "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "f1012cb61b28f0fd44a5155291fb0c3eea49f059",
+    "tools/recovery_ref_hook.py": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+    "tools/recovery_state.py": "43b1e60e8151f5376f4e49077b2cc7ecdb809f2f"
+  },
+  "pinJournalCompleted": {
+    "baseSha": "d5dc6966ac7c5891092c9914ff848abf512281ed",
+    "newDriverSha256": "45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03",
+    "newPolicySha256": "d047a5dea489f67b2dfa7a8d050d2cb639d6bba98037501fcf500c5b5dc16f23",
+    "newPolicyWrapperSha256": "e51c1c7794fd25422c8ee04fb116f5086c2d4602bc1eb8218a189b6b2dba1ed2",
+    "newWrapperSha256": "e51c1c7794fd25422c8ee04fb116f5086c2d4602bc1eb8218a189b6b2dba1ed2",
+    "oldDriverSha256": "45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03",
+    "oldPolicyText": "{\n  \"activationSha\": \"bdc0d29cfb3d61b9136c674a7888951f180176f9\",\n  \"createdAt\": \"2026-10-05T12:24:48.025878+00:00\",\n  \"protectedEvaluatorBlobs\": {\n    \"config/recovery-mode.json\": \"3d11c67a73ef8dd68a454a743b1334590e234c45\",\n    \"docs/PHASE1_ACCEPTANCE.md\": \"aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf\",\n    \"recovery/failures.json\": \"c706d2d44f7bb0a039a239b020a2034b1845ea75\",\n    \"recovery/phase1-gates.json\": \"01067d362830c6f566ac3ef6bc0389b1e871ff22\",\n    \"tests/bootstrap/test_native_provider_auth_control.py\": \"54019b0f4da5628cc791afd39e9cbfd0e80311a0\",\n    \"tests/e2e/native_bracketed_paste.py\": \"1dbe4c08a02c78febe62110b4b649bd7846bdae6\",\n    \"tests/e2e/native_escape_input.py\": \"3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2\",\n    \"tests/e2e/native_interactive_pty.py\": \"28cbf8307dd7dcd2572166ec92df60e4bfffe7cb\",\n    \"tests/e2e/native_provider_setup.py\": \"1f27378686588ff3926cc0ee86949da8e4b50814\",\n    \"tests/e2e/native_resize.py\": \"31dee678dc0bd21cd0c79080cd2f93309755ed4e\",\n    \"tests/e2e/native_stream_tool.py\": \"d17a5f19cf09371931168327e3ca8584a226557b\",\n    \"tests/e2e/native_utf8_input.py\": \"80ee1abe61b298770a6d821699c162e4c021a7a7\",\n    \"tools/phase1_judge.py\": \"f9c7ebf3c03263a1ecfdc2842577747dd34c8341\",\n    \"tools/recovery_guard.py\": \"f1012cb61b28f0fd44a5155291fb0c3eea49f059\",\n    \"tools/recovery_ref_hook.py\": \"1e8fd27502993d638188d2e1e8bf391fce30afaf\",\n    \"tools/recovery_state.py\": \"43b1e60e8151f5376f4e49077b2cc7ecdb809f2f\"\n  },\n  \"referenceHookDriverSha256\": \"45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03\",\n  \"referenceHookSha256\": \"c279dacfc977e3d6607b4a417acb82dc99ba085419ea33c8509480efba367206\",\n  \"repinHistory\": [\n    {\n      \"at\": \"2026-10-31T11:58:37.240921+00:00\",\n      \"canonicalSha\": \"c90eb792671990d456d117a6a5e1165124e3e75b\",\n      \"evidence\": \"/tmp/oc2-recon/evidence-20261031/repin-diff.txt\",\n      \"paths\": {\n        \"config/recovery-mode.json\": {\n          \"from\": \"7602ecf691f2c022ab5ea515b71dbc0cde760374\",\n          \"to\": \"3d11c67a73ef8dd68a454a743b1334590e234c45\"\n        },\n        \"tests/e2e/native_bracketed_paste.py\": {\n          \"from\": \"41535b8a0d5a8718bc52bd98885cd23793027e96\",\n          \"to\": \"64f2315e927eceaeae74dceaddbcaef8f7671950\"\n        },\n        \"tests/e2e/native_escape_input.py\": {\n          \"from\": \"c4e834ed397a7351b3c9552a555c05701c47abf3\",\n          \"to\": \"3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2\"\n        },\n        \"tests/e2e/native_provider_setup.py\": {\n          \"from\": \"9eb9c1f332ce67b7ff5aeac8009504497294adea\",\n          \"to\": \"690bf781daae77ee61ee329c31410b8535058fa6\"\n        },\n        \"tests/e2e/native_resize.py\": {\n          \"from\": \"155c748824c72c9d36a950c7488fca1227d29ecd\",\n          \"to\": \"31dee678dc0bd21cd0c79080cd2f93309755ed4e\"\n        },\n        \"tests/e2e/native_stream_tool.py\": {\n          \"from\": \"69ea6c87fa3904012ca8fc9e34b25254de7d1d9b\",\n          \"to\": \"d17a5f19cf09371931168327e3ca8584a226557b\"\n        },\n        \"tests/e2e/native_utf8_input.py\": {\n          \"from\": \"14233c07a77dbdb7633aebf0ffd24257cb0eda1d\",\n          \"to\": \"80ee1abe61b298770a6d821699c162e4c021a7a7\"\n        },\n        \"tools/recovery_guard.py\": {\n          \"from\": \"f92ac2f8c2b5bf774010d34043cce40490ddc4eb\",\n          \"to\": \"f1012cb61b28f0fd44a5155291fb0c3eea49f059\"\n        }\n      },\n      \"reviewer\": \"orchestrator-main\",\n      \"scope\": \"tooling\"\n    },\n    {\n      \"at\": \"2026-11-02T11:35:33.395530+00:00\",\n      \"canonicalSha\": \"e37521b0e54b8e7b62415da274e3d15fb1f12428\",\n      \"evidence\": \"hook-fix-review-test APPROVE of e37521b0e54b8e7b62415da274e3d15fb1f12428 (observer-correction subset fix); to-blob verified equal to git rev-parse e37521b0:tools/recovery_ref_hook.py; from-blob verified equal to parent blob and current policy.json protectedEvaluatorBlobs pin\",\n      \"paths\": {\n        \"tools/recovery_ref_hook.py\": {\n          \"from\": \"f737165d09b34613d067dacb3878febbc2f61ead\",\n          \"to\": \"1e8fd27502993d638188d2e1e8bf391fce30afaf\"\n        }\n      },\n      \"reviewer\": \"th-free-hook-test\",\n      \"scope\": \"tooling\"\n    },\n    {\n      \"at\": \"2026-11-02T14:18:24.149179+00:00\",\n      \"canonicalSha\": \"5e91ffaed16644d38004327d9fe44d4add150859\",\n      \"evidence\": \"/private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/wave40/REVIEWJUDGE/review.md\",\n      \"paths\": {\n        \"tools/phase1_judge.py\": {\n          \"from\": \"302e6f7e224f8d34b9c4e1d50d0cb1b345f37633\",\n          \"to\": \"f9c7ebf3c03263a1ecfdc2842577747dd34c8341\"\n        }\n      },\n      \"reviewer\": \"REVIEWJUDGE (test-role independent reviewer, wave40)\",\n      \"scope\": \"tooling\"\n    },\n    {\n      \"at\": \"2026-11-13T10:21:13.594866+00:00\",\n      \"canonicalDriverBlob\": \"1e8fd27502993d638188d2e1e8bf391fce30afaf\",\n      \"capabilityId\": \"driver-policy-reconciliation-8080d2d1a95ac483\",\n      \"newDriverSha256\": \"45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03\",\n      \"oldDriverSha256\": \"33134ce917b94326d7b38798aa2c4b5a5891899ff01774ae0d28f11893065eea\"\n    }\n  ],\n  \"schemaVersion\": 1,\n  \"transitionApplied\": {\n    \"appliedSha\": \"f3c6f689e338b856a854c87ea8da8cde3b0d146f\",\n    \"at\": \"2026-11-07T12:24:41.458728+00:00\",\n    \"capabilityId\": \"observer-correction-2fc4947c34b6f6c7\"\n  }\n}\n",
+    "oldPolicyWrapperSha256": "c279dacfc977e3d6607b4a417acb82dc99ba085419ea33c8509480efba367206",
+    "oldWrapperSha256": "c279dacfc977e3d6607b4a417acb82dc99ba085419ea33c8509480efba367206",
+    "oldWrapperText": "#!/bin/sh\nexec /usr/bin/env python3 /Users/mymac/Projects/opencode-rk-recovery-20261005/tools/recovery_ref_hook.py \"$@\"\n",
+    "phase": "COMPLETED",
+    "protectedMap": {
+      "config/recovery-mode.json": "3d11c67a73ef8dd68a454a743b1334590e234c45",
+      "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+      "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+      "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+      "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+      "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6",
+      "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+      "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+      "tests/e2e/native_provider_setup.py": "1f27378686588ff3926cc0ee86949da8e4b50814",
+      "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+      "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+      "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7",
+      "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+      "tools/recovery_guard.py": "f1012cb61b28f0fd44a5155291fb0c3eea49f059",
+      "tools/recovery_ref_hook.py": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+      "tools/recovery_state.py": "43b1e60e8151f5376f4e49077b2cc7ecdb809f2f"
+    }
+  },
+  "pinPlan": {
+    "baseSha": "d5dc6966ac7c5891092c9914ff848abf512281ed",
+    "driverGitBlob": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+    "driverPath": "tools/recovery_ref_hook.py",
+    "driverSha256": "45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03",
+    "hookPath": "reference-transaction",
+    "newDriverSha256": "45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03",
+    "newWrapperSha256": "e51c1c7794fd25422c8ee04fb116f5086c2d4602bc1eb8218a189b6b2dba1ed2",
+    "pinnedPath": "/Users/mymac/Projects/opencode-rk/.git/hooks/pinned-drivers/original_recovery_ref_hook.py",
+    "wrapperSha256": "c279dacfc977e3d6607b4a417acb82dc99ba085419ea33c8509480efba367206"
+  },
+  "pinReceipt": {
+    "at": "2026-11-13T10:28:51.744919+00:00",
+    "driverGitBlob": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+    "driverSha256": "45722cb1a85a9a5396fd462411fd05a9a3ccc46e28ecc0318c8eb21e331f8a03",
+    "operator": "main-operator",
+    "wrapperSha256": "e51c1c7794fd25422c8ee04fb116f5086c2d4602bc1eb8218a189b6b2dba1ed2"
+  },
+  "proposedBlobs": {
+    "config/recovery-mode.json": "41c5cbe1fb6a20d3b6deb401c279117b3ea54598",
+    "tools/recovery_ref_hook.py": "f110202dd4b9e43cc44f9778bd576188f0bd85e7",
+    "tools/recovery_transition.py": "14276b4a45e44d55f2d98dff23531f640ebe37a0"
+  },
+  "schemaVersion": 1,
+  "status": "APPLIED"
+}

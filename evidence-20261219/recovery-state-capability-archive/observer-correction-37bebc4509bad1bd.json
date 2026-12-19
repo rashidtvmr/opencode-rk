@@ -1,0 +1,60 @@
+{
+  "allowedPaths": [
+    "tests/e2e/native_bracketed_paste.py"
+  ],
+  "appliedAt": "2026-11-02T11:37:00.967335+00:00",
+  "appliedSha": "18dc32bac8fff46a4cc50e69c2472ba05bbd622e",
+  "approvals": [
+    {
+      "at": "2026-11-02T11:37:00.175298+00:00",
+      "capabilityDigest": "b32d6c3317a58d6e257663bc2cd8c25a62b5b5a309a7952f77c2c61c78ae0fea",
+      "evidence": "Diff between canonical tests/e2e/native_bracketed_paste.py and the proposal is exactly three added lines (478a479,481): `tui_config = root / \"home\" / \".config\" / \"opencode\"`, `tui_config.mkdir()`, and `(tui_config / \"tui.json\").write_text(json.dumps({\"prompt\": {\"paste\": \"full\"}}) + \"\\n\")`. Confinement: the fixture builds a disposable root via `tempfile.mkdtemp(prefix=\"npaste-\", dir=tmpdir)` (line 419) and the child env maps `XDG_CONFIG_HOME` to `str(root / \"home\" / \".config\")` (line 468), so the seed lands at $XDG_CONFIG_HOME/opencode/tui.json inside the throwaway HOME only; the only write targets in the file are paths under `root` and the explicit `--artifact-dir` (line 687); no write touches the real user config. No env leakage: `os.environ` is only read (`os.environ.get(\"TMPDIR\")` line 418, `os.environ.get(\"PATH\")` line 466) or copied into the child's execve env (line 491); the fixture process env is never mutated, and the child receives the fixture-built `env` dict (lines 465-477). No assertion, phase, provider interaction (State/Handler lines 147-231), secret handling (KEY checks lines 116-117, 155, 644-646) or permission behavior is altered; diff -u shows additions only. Proposal path scope: the proposal dir contains five additional fixture files (native_escape_input.py, native_provider_setup.py, native_resize.py, native_stream_tool.py, native_utf8_input.py) but every one is byte-identical to canonical (`diff -q` IDENTICAL) and their git blobs match the baseline.json entries exactly, so the only content-changed path is tests/e2e/native_bracketed_paste.py; the extras are unchanged context copies (native_bracketed_paste.py imports native_provider_setup at line 54). Blob match: `git hash-object <proposal file>` returned 1dbe4c08a02c78febe62110b4b649bd7846bdae6, matching the claimed proposedBlobs value; canonical blob 64f2315e927eceaeae74dceaddbcaef8f7671950 matches baseline.json. Additive and re-run safe: three lines inserted, none removed; the seed config is created before the child spawn (order at lines 478-482) inside a fresh mkdtemp root, so repeated runs leave no persistent state.",
+      "receiptFile": "security-reviewer.json",
+      "reviewer": "th-free-security",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-11-02T11:37:00.175484+00:00",
+      "capabilityDigest": "b32d6c3317a58d6e257663bc2cd8c25a62b5b5a309a7952f77c2c61c78ae0fea",
+      "evidence": "Commands: `diff -u tests/e2e/native_bracketed_paste.py /private/var/folders/.../proposals/tests/e2e/native_bracketed_paste.py` (proposal at /private/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/opencode/paste-observer-correction/proposal/tests/e2e/native_bracketed_paste.py, sha256 b9a4183055c702622035e0279bf9a9c1d985978ae8634a8bc6be92bb84c9e1f3). (1) Diff is exactly one hunk at baseline line 479 (after existing `(root / \"home\" / \".config\").mkdir()` at line 478) adding three lines: `tui_config = root / \"home\" / \".config\" / \"opencode\"; tui_config.mkdir(); (tui_config / \"tui.json\").write_text(json.dumps({\"prompt\": {\"paste\": \"full\"}}) + \"\\n\")`. Purely additive env setup; no change to PASTE_RAW, assertions (line 528 'normalized paste draft is not visible after framing' unchanged), phases, framing, protocol/history checks (line 718 un-normalized paste check unchanged), or timeouts. (2) PASTE_RAW (line 63) is 'paste contract alpha caf\\u00e9\\r\\n\\u65e5\\u672c\\u8a9e line \\U0001f980\\r:quit /connect stays inert'; normalize_paste (lines 124-126) maps CRLF then residual CR to LF, yielding exactly 3 lines, satisfying upstream `lineCount >= 3`. (3) Product reads `$XDG_CONFIG_HOME/opencode/tui.json`: tui_entry.rs:6177-6199 (`native_tui_config_paths()` resolves `XDG_CONFIG_HOME` -> `global.join(\"opencode\")` -> `tui.json` first, fixture sets XDG_CONFIG_HOME=root/home/.config at line 467); config paths feed `UiPreferences::load` at tui_entry.rs:6667-6674; native_ui_preferences.rs:352-377 parses `prompt.paste` accepting only the literals \"compact\"/\"full\" (anything else is a malformed-config diagnostic and surfaces None, so the seed value 'full' is valid); fold call site tui_entry.rs:10405-10417: `PasteMode::from_config(preferences.prompt_paste.as_deref())` gating `insert_paste_at_cursor`; native_paste.rs:192-202: only `Some(\"full\")` -> `PasteMode::Full`, default Fold. (4) Seed dir creation correct: `(root/\"home\"/\".config\").mkdir()` already exists at line 478 so the inserted no-parents `tui_config.mkdir()` succeeds; `import json` present at line 34. (5) Upstream pin 450e7b92412c780a7b5a75226bb8d49aaca24e22 verified at /Users/mymac/Projects/tmp/opencode: packages/tui/src/component/prompt/index.tsx line 1462 `if ((lineCount >= 3 || pastedContent.length > 150) && config.prompt?.paste !== \"full\")` folds to `[Pasted ~N lines]`; the 3-line paste folds unless prompt.paste is 'full'. Conclusion: the fixture is under-configured (it exercises an installed product that honors user TUI config but seeds none), while the product behavior mirrors upstream exactly. Seeding prompt.paste=full makes the fixture test its actual intent (literal normalized multiline draft visible and submitted) without weakening any assertion or folding/diagnostic semantics; a reader wanting fold coverage still exercises the default-Fold path elsewhere. Legitimate observer correction, not a test weakening.",
+      "receiptFile": "test-reviewer.json",
+      "reviewer": "river-glm-5-3-flash-test",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-11-02T11:37:00.413836+00:00",
+  "armedBy": "mymac",
+  "author": "mymac",
+  "authorizedObserverBlobs": {},
+  "baseSha": "e37521b0e54b8e7b62415da274e3d15fb1f12428",
+  "canonicalHead": "main-v2",
+  "capabilityId": "observer-correction-37bebc4509bad1bd",
+  "createdAt": "2026-11-02T11:35:38.912446+00:00",
+  "expiresAt": "2026-11-02T11:50:38.912585+00:00",
+  "kind": "observer-correction",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "3d11c67a73ef8dd68a454a743b1334590e234c45",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "64f2315e927eceaeae74dceaddbcaef8f7671950",
+    "tests/e2e/native_escape_input.py": "3fd691a0789190bbfd1c34bc9a6e3b6fde57d7b2",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "690bf781daae77ee61ee329c31410b8535058fa6",
+    "tests/e2e/native_resize.py": "31dee678dc0bd21cd0c79080cd2f93309755ed4e",
+    "tests/e2e/native_stream_tool.py": "d17a5f19cf09371931168327e3ca8584a226557b",
+    "tests/e2e/native_utf8_input.py": "80ee1abe61b298770a6d821699c162e4c021a7a7",
+    "tools/phase1_judge.py": "302e6f7e224f8d34b9c4e1d50d0cb1b345f37633",
+    "tools/recovery_guard.py": "f1012cb61b28f0fd44a5155291fb0c3eea49f059",
+    "tools/recovery_ref_hook.py": "1e8fd27502993d638188d2e1e8bf391fce30afaf",
+    "tools/recovery_state.py": "43b1e60e8151f5376f4e49077b2cc7ecdb809f2f"
+  },
+  "proposedBlobs": {
+    "tests/e2e/native_bracketed_paste.py": "1dbe4c08a02c78febe62110b4b649bd7846bdae6"
+  },
+  "schemaVersion": 2,
+  "status": "APPLIED"
+}

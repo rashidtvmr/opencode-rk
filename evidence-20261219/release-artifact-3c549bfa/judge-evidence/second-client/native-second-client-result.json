@@ -1,0 +1,31 @@
+{
+  "phase": "success",
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "binary_sha256": "6163455353281fdc8f742b90fc04cadb2a5eb5546df43df4c878d901aba40dba",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "test_sha256": "ec106a46a3aed115e64e2b9c5186e0d1169fa600117a429092303fd0b041abed",
+  "second_client": {
+    "attached_to_existing_daemon": true,
+    "daemon_pid": 20181,
+    "native_composer_observed": true,
+    "explicit_session_resume": "7639cfb8-6ef2-4e25-831e-069214814122",
+    "unchanged_persisted_message_count": 1,
+    "unchanged_persisted_records": true,
+    "no_tool_effect_during_attachment": true,
+    "live_session_title": "Chat",
+    "live_session_id_match": true,
+    "first_turn_prompt_rendered": true,
+    "persisted_user_message_observed": true,
+    "active_session_count": 1,
+    "provider_requests_during_attachment": 1,
+    "client_exit_status": 0,
+    "foreground_controlling_terminal": true,
+    "raw_terminal_observed": true,
+    "terminal_restored": true,
+    "child_reaped": true,
+    "credential_echo": false
+  },
+  "provider_requests": 4,
+  "golden_journey_completed": true,
+  "golden_journey_scope": "native_stream_tool.run completed its provider typed-history and restart assertions after the overlap callback"
+}

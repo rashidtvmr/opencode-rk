@@ -1,0 +1,64 @@
+{
+  "allowedPaths": [
+    "config/recovery-mode.json",
+    "tools/recovery_ref_hook.py",
+    "tools/recovery_transition.py"
+  ],
+  "appliedAt": "2026-11-26T07:36:34.151671+00:00",
+  "appliedSha": "66225aaf629536189ee3928b0b4941b469d15dca",
+  "approvals": [
+    {
+      "at": "2026-11-26T07:36:33.165125+00:00",
+      "capabilityDigest": "3dc35cc114915d5f06ee08f4e94adba28c05a796eb856005c10ca4b4e5d0f2d1",
+      "evidence": "Same reviewed three-path capacity delta rebased; stale-PENDING rejection is exact-digest/operator/reason bound and grants no ref authority.",
+      "receiptFile": "security.json",
+      "reviewer": "hy4-security-20261125",
+      "role": "security",
+      "verdict": "APPROVE"
+    },
+    {
+      "at": "2026-11-26T07:36:33.165264+00:00",
+      "capabilityDigest": "3dc35cc114915d5f06ee08f4e94adba28c05a796eb856005c10ca4b4e5d0f2d1",
+      "evidence": "Same reviewed three-path capacity delta rebased; validator and exact path/blob binding reverified.",
+      "receiptFile": "test.json",
+      "reviewer": "hy4-test-workspace-20261126",
+      "role": "test",
+      "verdict": "APPROVE"
+    }
+  ],
+  "armedAt": "2026-11-26T07:36:33.395531+00:00",
+  "armedBy": "mymac",
+  "author": "mymac",
+  "authorizedObserverBlobs": {},
+  "baseSha": "f28c51e35b60bb0a512332aa1eee32808b142d84",
+  "canonicalHead": "main-v2",
+  "capabilityId": "workspace-capacity-04b0f030eb4e7e2b",
+  "createdAt": "2026-11-26T07:35:10.133755+00:00",
+  "expiresAt": "2026-11-26T07:50:10.133860+00:00",
+  "kind": "workspace-capacity",
+  "originalProtectedEvaluatorBlobs": {
+    "config/recovery-mode.json": "72cce4a0f1d59f9c75946fd8238bd4aa92906a88",
+    "docs/PHASE1_ACCEPTANCE.md": "aa0c3192bf3fd3f7945bc62c998d95c4828dbbaf",
+    "recovery/failures.json": "c706d2d44f7bb0a039a239b020a2034b1845ea75",
+    "recovery/phase1-gates.json": "01067d362830c6f566ac3ef6bc0389b1e871ff22",
+    "tests/bootstrap/test_native_provider_auth_control.py": "54019b0f4da5628cc791afd39e9cbfd0e80311a0",
+    "tests/e2e/native_bracketed_paste.py": "0bb0b0997e3531f17fabbc408c7c0cc3dd137735",
+    "tests/e2e/native_escape_input.py": "53157aaa2f8d4b5d1217a0dc29e9b36290205444",
+    "tests/e2e/native_interactive_pty.py": "28cbf8307dd7dcd2572166ec92df60e4bfffe7cb",
+    "tests/e2e/native_provider_setup.py": "878ae855cbf67674fe8e649571513b81f7543f82",
+    "tests/e2e/native_resize.py": "12976f110631bb0ab0d90de39cf10c3298595c8f",
+    "tests/e2e/native_stream_tool.py": "586c9ff3069e02224017a11c6d0167d8d97eef4a",
+    "tests/e2e/native_utf8_input.py": "7964ad096da38527c7a5c8d7ab9b5d82107cdfea",
+    "tools/phase1_judge.py": "f9c7ebf3c03263a1ecfdc2842577747dd34c8341",
+    "tools/recovery_guard.py": "27246a918acc06deb3a55ea67cdb9fb4593ad561",
+    "tools/recovery_ref_hook.py": "488d2e2f8a6fec17b5ed6d47112baa22cde52c9f",
+    "tools/recovery_state.py": "300f5027cc1fa016ed642440bfb01f4b3a922ab9"
+  },
+  "proposedBlobs": {
+    "config/recovery-mode.json": "3406437b0362fb3066a1f70c0ed33cdafd7e44b6",
+    "tools/recovery_ref_hook.py": "8469853742653a6b12b230928686734ce9af76be",
+    "tools/recovery_transition.py": "19c364e5f0d5ff981fbcccb3ff53a4d00da584c6"
+  },
+  "schemaVersion": 2,
+  "status": "APPLIED"
+}

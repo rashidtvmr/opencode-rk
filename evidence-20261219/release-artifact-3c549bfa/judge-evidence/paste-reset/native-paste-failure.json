@@ -1,0 +1,968 @@
+{
+  "phase": "failed",
+  "error": "[{'request': 1, 'users': ['paste contract alpha café'], 'assistants': [], 'expected_users': ['paste contract alpha café\\n日本語 line 🦀\\n:quit /connect stays inert'], 'expected_assistants': []}, {'request': 2, 'users': ['paste contract alpha café', '\\n日本語 line 🦀'], 'assistants': ['PASTE_FIRST_RESPONSE'], 'expected_users': ['paste contract alpha café\\n日本語 line 🦀\\n:quit /connect stays inert', 'paste contract second turn plain'], 'expected_assistants': ['PASTE_FIRST_RESPONSE']}]",
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "binary_sha256": "6163455353281fdc8f742b90fc04cadb2a5eb5546df43df4c878d901aba40dba",
+  "native_library_sha256": "9e3325596b6217e6e00c9326ce1cb99a2cd613ed6771ef0c37093500243ee5be",
+  "test_sha256": "0dba80a2fec1b727771a4a200bbabb3ad628dc1922efa03ff0062116a4250a01",
+  "requests": [
+    {
+      "input": [
+        {
+          "content": "paste contract alpha café",
+          "role": "user"
+        }
+      ],
+      "max_output_tokens": 4096,
+      "model": "gpt-5.6",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "bash",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Read a file or directory listing.",
+          "name": "read",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Write or overwrite a file.",
+          "name": "write",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search file contents using ripgrep-style patterns.",
+          "name": "grep",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Fetch a public HTTP(S) URL as raw text or HTML. Private networks, credentials and redirects are refused.",
+          "name": "webfetch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "enum": [
+                  "text",
+                  "html"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search the public web for current information using Exa; returns sources and excerpts.",
+          "name": "websearch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "contextMaxCharacters": {
+                "maximum": 16384,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "livecrawl": {
+                "enum": [
+                  "fallback",
+                  "preferred"
+                ],
+                "type": "string"
+              },
+              "numResults": {
+                "maximum": 10,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "auto",
+                  "fast",
+                  "deep"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Apply an edit (find and replace) to an existing file.",
+          "name": "edit",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "newString": {
+                "type": "string"
+              },
+              "oldString": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "replaceAll": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "oldString",
+              "newString"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Match files in the workspace.",
+          "name": "glob",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "shell",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Delegate a bounded child session. Predefined: explore, research, planner, reviewer, plan are enforceably read-only; general, build, implementer, debug and tester use the full tool loop. Configured agents and explicit prompts are honored. Background tasks can be inspected, followed up and retried through the Subagents panel.",
+          "name": "task",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "background": {
+                "type": "boolean"
+              },
+              "description": {
+                "maxLength": 160,
+                "type": "string"
+              },
+              "prompt": {
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "subagent_type": {
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "description",
+              "prompt",
+              "subagent_type"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Create and maintain the current session's ordered task list.",
+          "name": "todowrite",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "todos": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "id": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "priority": {
+                      "enum": [
+                        "high",
+                        "medium",
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "pending",
+                        "in_progress",
+                        "completed",
+                        "cancelled"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "content",
+                    "status",
+                    "priority"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              }
+            },
+            "required": [
+              "todos"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label",
+          "name": "question",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "questions": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "header": {
+                      "maxLength": 30,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "multiple": {
+                      "type": "boolean"
+                    },
+                    "options": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "description": {
+                            "maxLength": 1024,
+                            "type": "string"
+                          },
+                          "label": {
+                            "maxLength": 256,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "description"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 32,
+                      "type": "array"
+                    },
+                    "question": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question",
+                    "header",
+                    "options"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    {
+      "input": [
+        {
+          "content": "paste contract alpha café",
+          "role": "user"
+        },
+        {
+          "content": "PASTE_FIRST_RESPONSE",
+          "role": "assistant"
+        },
+        {
+          "content": "\n日本語 line 🦀",
+          "role": "user"
+        }
+      ],
+      "max_output_tokens": 4096,
+      "model": "gpt-5.6",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Write or overwrite a file.",
+          "name": "write",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "content"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "shell",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search the public web for current information using Exa; returns sources and excerpts.",
+          "name": "websearch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "contextMaxCharacters": {
+                "maximum": 16384,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "livecrawl": {
+                "enum": [
+                  "fallback",
+                  "preferred"
+                ],
+                "type": "string"
+              },
+              "numResults": {
+                "maximum": 10,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "auto",
+                  "fast",
+                  "deep"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Apply an edit (find and replace) to an existing file.",
+          "name": "edit",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "newString": {
+                "type": "string"
+              },
+              "oldString": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "replaceAll": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "path",
+              "oldString",
+              "newString"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Match files in the workspace.",
+          "name": "glob",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Fetch a public HTTP(S) URL as raw text or HTML. Private networks, credentials and redirects are refused.",
+          "name": "webfetch",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "format": {
+                "enum": [
+                  "text",
+                  "html"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Search file contents using ripgrep-style patterns.",
+          "name": "grep",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "caseSensitive": {
+                "type": "boolean"
+              },
+              "hidden": {
+                "type": "boolean"
+              },
+              "include": {
+                "maxLength": 256,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 1000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "literal": {
+                "default": true,
+                "description": "Literal text matching; regular expressions are not supported.",
+                "enum": [
+                  true
+                ],
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              },
+              "pattern": {
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Read a file or directory listing.",
+          "name": "read",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Execute a shell command in the workspace directory.",
+          "name": "bash",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "timeout": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "workdir": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Delegate a bounded child session. Predefined: explore, research, planner, reviewer, plan are enforceably read-only; general, build, implementer, debug and tester use the full tool loop. Configured agents and explicit prompts are honored. Background tasks can be inspected, followed up and retried through the Subagents panel.",
+          "name": "task",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "background": {
+                "type": "boolean"
+              },
+              "description": {
+                "maxLength": 160,
+                "type": "string"
+              },
+              "prompt": {
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "subagent_type": {
+                "type": "string"
+              },
+              "task_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "description",
+              "prompt",
+              "subagent_type"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Create and maintain the current session's ordered task list.",
+          "name": "todowrite",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "todos": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "content": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "id": {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "priority": {
+                      "enum": [
+                        "high",
+                        "medium",
+                        "low"
+                      ],
+                      "type": "string"
+                    },
+                    "status": {
+                      "enum": [
+                        "pending",
+                        "in_progress",
+                        "completed",
+                        "cancelled"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "content",
+                    "status",
+                    "priority"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              }
+            },
+            "required": [
+              "todos"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Use this tool when you need to ask the user questions during execution. This allows you to:\n1. Gather user preferences or requirements\n2. Clarify ambiguous instructions\n3. Get decisions on implementation choices as you work\n4. Offer choices to the user about what direction to take.\n\nUsage notes:\n- A \"Type your own answer\" option is added automatically; don't include a separate option for free form answers\n- Set `multiple: true` to allow selecting more than one option\n- If you recommend a specific option, make that the first option in the list and add \"(Recommended)\" at the end of the label",
+          "name": "question",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "questions": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "header": {
+                      "maxLength": 30,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "multiple": {
+                      "type": "boolean"
+                    },
+                    "options": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "description": {
+                            "maxLength": 1024,
+                            "type": "string"
+                          },
+                          "label": {
+                            "maxLength": 256,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "label",
+                          "description"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 32,
+                      "type": "array"
+                    },
+                    "question": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "question",
+                    "header",
+                    "options"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    }
+  ],
+  "semantic_errors": [
+    {
+      "request": 1,
+      "users": [
+        "paste contract alpha café"
+      ],
+      "assistants": [],
+      "expected_users": [
+        "paste contract alpha café\n日本語 line 🦀\n:quit /connect stays inert"
+      ],
+      "expected_assistants": []
+    },
+    {
+      "request": 2,
+      "users": [
+        "paste contract alpha café",
+        "\n日本語 line 🦀"
+      ],
+      "assistants": [
+        "PASTE_FIRST_RESPONSE"
+      ],
+      "expected_users": [
+        "paste contract alpha café\n日本語 line 🦀\n:quit /connect stays inert",
+        "paste contract second turn plain"
+      ],
+      "expected_assistants": [
+        "PASTE_FIRST_RESPONSE"
+      ]
+    }
+  ],
+  "paste_expected": "paste contract alpha café\n日本語 line 🦀\n:quit /connect stays inert",
+  "pre_enter_clean": false,
+  "negatives_clean": false,
+  "bracketed_paste_enabled": true,
+  "bracketed_paste_restored": false,
+  "termios_restored": false,
+  "child_reaped": true,
+  "daemon_gone": true,
+  "cli_exit_code": -9,
+  "forced_kill": true,
+  "raw_mode_seen": true,
+  "controlling_terminal_seen": true,
+  "secret_echo": false,
+  "messages": [],
+  "fixture_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/npaste-sqyggqf8",
+  "provider_thread_joined": true,
+  "captured_bytes": 30590,
+  "max_capture": 262144
+}

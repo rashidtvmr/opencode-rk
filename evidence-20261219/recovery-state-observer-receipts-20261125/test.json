@@ -1,0 +1,7 @@
+{
+  "reviewer": "ses_ded3c0618ffeIG6zNw6h80B8XH",
+  "role": "test",
+  "verdict": "APPROVE",
+  "capabilityDigest": "59796a7dcc7bd1b1e1b137d712433bec3087618e65a150fb6be78443850f20a6",
+  "evidence": "Exact same reviewed observer bytes; new capability binding verified; focused installed journeys passed."
+}

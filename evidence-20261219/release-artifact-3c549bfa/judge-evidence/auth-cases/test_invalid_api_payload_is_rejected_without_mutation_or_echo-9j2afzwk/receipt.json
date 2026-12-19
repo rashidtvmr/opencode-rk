@@ -1,0 +1,8 @@
+{
+  "source_sha": "3c549bfa02167eeb51eac3144ddd0a57c4c4bd90",
+  "test": "tests.bootstrap.test_native_provider_auth_control.NativeProviderAuthControlTests.test_invalid_api_payload_is_rejected_without_mutation_or_echo",
+  "pid": 20686,
+  "owned_process_reaped": true,
+  "fixture_root": "/var/folders/b0/dj81nc_j2yq2bkmg0yd2sgyc0000gn/T/pa-tpt7j7lf",
+  "log_sha256": "2c6ebc0c429855c6c0135e3866cf1834d4f5e476bcd59fa4c2cbde116d6f27a5"
+}
