@@ -3763,6 +3763,108 @@ mod surface_paint_regressions {
                 "borderless Home must not retain rail or edge cells: {text:?}");
         }
     }
+
+    // LAY-10: drive the SAME `NativeView::tabs_visible()` the live loop calls,
+    // build a real `RailFrame`, paint through `native_paint` and inspect the
+    // snapshot. The 149-column case is the production threshold regression:
+    // the rail makes the panel fullscreen, tabs hide, and the painter must
+    // receive `None` so no stale rail cells survive the frame.
+    #[test]
+    fn lay10_live_frame_hides_rail_only_while_panel_fullscreen() {
+        use crate::native_navigation::SessionRef;
+        use crate::native_tab_rail::{RailFrame, RailInput};
+        use crate::native_tabs::TabFlags;
+
+        fn snapshot(cols: u16, rows: u16, fullscreen_requested: bool) -> (bool, String) {
+            // The bridge's renderer claim is process-global and single-owner
+            // (`opentui-bridge/src/handle.rs:41-53`); serialize renderer-creating
+            // tests so parallel test threads cannot race it.
+            let _renderer_lock = renderer_test_lock();
+            let shell = TabReservation::for_view_with_width(
+                TabOrientation::Vertical, cols, rows, TabReservation::VERTICAL_WIDTH,
+            );
+            let mut view = crate::native_view::NativeView::new(cols, rows);
+            view.set_session_route(true);
+            view.set_tab_reservation(shell);
+            assert!(view.toggle_diff_panel(None, fullscreen_requested));
+
+            // The exact decision `native_loop` makes before building the rail.
+            let tabs_visible = view.tabs_visible();
+            let presentation = view.presentation();
+            let lines: Vec<String> = vec![" ".repeat(usize::from(cols)); usize::from(rows)];
+
+            let inputs = vec![RailInput {
+                session: SessionRef("lay10-session".to_owned()),
+                title: "LAY10RAIL".to_owned(),
+                detail: "project".to_owned(),
+                flags: TabFlags { active: true, ..Default::default() },
+                marquee_offset: 0,
+                unread: false,
+                spinner_frame: None,
+            }];
+            let rail = RailFrame::render(&inputs, shell.width, rows, 0, None);
+            let strip = TabStrip::render(&[], TabOrientation::Horizontal, cols, 1, 0);
+            let mut renderer = NativeRenderer::create_memory(u32::from(cols), u32::from(rows))
+                .expect("memory renderer");
+            native_paint(&mut renderer, &lines, PaintCtx {
+                palette: crate::native_theme_runtime::Palette::opencode_dark(),
+                dialog: crate::native_theme_runtime::RuntimeTheme::builtin_default(
+                    crate::native_theme_runtime::ThemeMode::Dark,
+                ).dialog,
+                markdown: None, semantic: None, diff: None,
+                presentation,
+                modal_rows: None,
+                modal: view.modal_presentation(),
+                sidebar_backdrop_alpha: view.sidebar_backdrop_alpha(),
+                chat_row_classes: Vec::new(),
+                hovered_row: None,
+                chat_markdown_spans: Vec::new(),
+                selection: Vec::new(),
+                appearance: crate::native_box_style::BoxAppearance::default(),
+                modal_box: crate::native_box_style::BoxId::Dialog,
+                loading: None, home: false, rail_prompt: false,
+                composer: None, composer_agent_color: None, completion: None,
+                action_states: Vec::new(),
+                context_usage_styles: Vec::new(),
+                sidebar_span_styles: Vec::new(),
+                ui_regions: Vec::new(),
+                modal_underlay_rows: Vec::new(),
+                page_panel: None, logo: None,
+                // LAY-10: the painter receives the tab shell only while tabs
+                // are visible, exactly as `native_loop` supplies it.
+                tabs: if tabs_visible { Some(strip) } else { None },
+                animations: true, title_renaming: None,
+                vertical_rail: if tabs_visible { Some(rail) } else { None },
+                compact_tooltip: None, context_menu: None,
+                chrome: Vec::new(), toast: None,
+                transcript_scrollbar: None, sidebar_scrollbar: None,
+                scrollbar_track: Rgba::rgb(10, 10, 10),
+                scrollbar_thumb: Rgba::rgb(72, 72, 72),
+            }).expect("paint native frame");
+            (tabs_visible, renderer.snapshot_text().expect("native text snapshot"))
+        }
+
+        // 150 columns: rail 42 leaves 108 — exactly split-capable, so the panel
+        // docks, tabs stay visible, and the rail title is painted.
+        let (docked_visible, docked_frame) = snapshot(150, 40, false);
+        assert!(docked_visible, "a docked panel keeps the tabs");
+        assert!(docked_frame.contains("LAY10RAIL"),
+            "the docked frame must paint the rail title: {docked_frame:?}");
+
+        // 149 columns: rail 42 leaves 107 — below the split minimum, so the
+        // panel is forced fullscreen WITH the rail present. The shared decision
+        // hides the tabs, the painter gets `None`, and no rail title is painted.
+        let (hidden_visible, hidden_frame) = snapshot(149, 40, false);
+        assert!(!hidden_visible, "a fullscreen panel hides the tabs");
+        assert!(!hidden_frame.contains("LAY10RAIL"),
+            "the fullscreen frame must hide the rail title: {hidden_frame:?}");
+
+        // Explicit fullscreen at a wide viewport also hides the rail.
+        let (explicit_visible, explicit_frame) = snapshot(150, 40, true);
+        assert!(!explicit_visible, "an explicit fullscreen panel hides the tabs");
+        assert!(!explicit_frame.contains("LAY10RAIL"),
+            "the explicit fullscreen frame must hide the rail title: {explicit_frame:?}");
+    }
 }
 
 /// Content rows of a rendered modal block: the last non-blank rendered row
@@ -5512,6 +5614,86 @@ mod dialog20_toast_hover_tests {
     }
 }
 
+/// THEME-16: the `terminal.copy` preference drives the two selection-copy
+/// sites: `select` copies on left release, `manual` copies on right press only,
+/// win32 defaults to `manual`, and the legacy experimental flag overrides.
+#[cfg(all(test, feature = "native"))]
+mod theme16_selection_copy_tests {
+    use super::{copy_selection_to_clipboard, selection_cell_set, selection_copy_disabled};
+    use crate::native_text_selection::TextSelection;
+
+    fn dragged_selection() -> TextSelection {
+        let mut selection = TextSelection::default();
+        selection.set_rows(&["hello world".to_owned()], 0, 0, 20);
+        assert!(selection.press(0, 0));
+        selection.drag(4, 0);
+        selection.release();
+        selection
+    }
+
+    #[test]
+    fn theme16_terminal_copy_preference_drives_both_copy_sites() {
+        // `select`: copy on left release, never on right press.
+        assert!(!selection_copy_disabled(Some("select"), None, false));
+        let mut select_mode = dragged_selection();
+        assert_eq!(select_mode.copy_for_input_kind(2, false).as_deref(), Some("hello"));
+        assert!(!select_mode.spans().is_empty(), "copied cells keep their highlight/paint");
+        assert_eq!(dragged_selection().copy_for_input_kind(5, false), None);
+
+        // `manual`: right press only, never left release.
+        assert!(selection_copy_disabled(Some("manual"), None, false));
+        assert_eq!(dragged_selection().copy_for_input_kind(2, true), None);
+        assert_eq!(dragged_selection().copy_for_input_kind(5, true).as_deref(), Some("hello"));
+
+        // The env flag remains an override in both directions.
+        assert!(selection_copy_disabled(Some("select"), Some("true"), false));
+        assert!(!selection_copy_disabled(Some("manual"), Some("false"), false));
+
+        // Absent value: platform default (manual on win32, select elsewhere).
+        assert!(selection_copy_disabled(None, None, true), "win32 default manual");
+        assert!(!selection_copy_disabled(None, None, false), "select elsewhere");
+    }
+
+    #[test]
+    fn theme16_selected_cells_are_painted_from_their_span_cells() {
+        // A real selection yields one accent cell per selected grid cell.
+        let selection = dragged_selection();
+        let spans = selection.spans();
+        assert_eq!(spans.len(), 5, "cells 0..=4 are selected");
+        let cells = selection_cell_set(&spans, 20);
+        for x in 0..=4 {
+            assert!(cells.contains(&(0, x)), "cell ({x}) must paint selected");
+        }
+        assert!(!cells.contains(&(0, 5)), "unselected cell must not paint selected");
+
+        // Off-screen span widths are clipped to the visible viewport.
+        let clipped = selection_cell_set(&[(9, 18, 4)], 20);
+        assert!(clipped.contains(&(9, 18)) && clipped.contains(&(9, 19)));
+        assert!(!clipped.contains(&(9, 20)) && !clipped.contains(&(9, 21)));
+    }
+
+    #[test]
+    fn theme16_copy_path_surfaces_the_copy_toast() {
+        // Both copy sites funnel through `copy_selection_to_clipboard`, so the
+        // same "Copied to clipboard" feedback is shown whether the copy came
+        // from copy-on-release (`select`) or right-press (`manual`). Asserting
+        // the shared helper directly keeps the toast from drifting between the
+        // two callers. An in-memory sink exercises the exact path without
+        // emitting raw OSC 52 escape bytes onto the test harness's stdout.
+        use crate::native_toast::{Toast, ToastVariant};
+        let mut toast = Toast::new();
+        let mut sink = Vec::new();
+        copy_selection_to_clipboard("hello", &mut toast, &mut sink).expect("OSC 52 frame write");
+        let frame = String::from_utf8(sink).expect("OSC 52 frame is text");
+        assert!(frame.starts_with("\x1b]52;c;"), "copy writes an OSC 52 frame");
+        assert!(frame.ends_with('\x07'), "OSC 52 frame is BEL terminated");
+        let shown = toast.current().expect("copy toast must be visible");
+        assert_eq!(shown.message, "Copied to clipboard");
+        assert_eq!(shown.variant, ToastVariant::Info);
+        assert!(shown.title.is_none());
+    }
+}
+
 /// Enter (CR/LF) closes an open message menu. The option it confirms is
 /// bound by the follow-up effect dispatch; this slice closes only.
 #[cfg(feature = "native")]
@@ -5952,6 +6134,56 @@ fn selection_clipboard_frame(text: &str) -> String {
     }
     output.push('\x07');
     output
+}
+
+/// THEME-16: the single selection-copy path. Both copy sites (pointer release
+/// and Ctrl+C/manual) write the OSC 52 frame and surface the same copy toast
+/// through this helper, so the toast cannot drift between them. The output sink
+/// is injected so tests can exercise the exact path with an in-memory buffer
+/// instead of emitting raw escape bytes to the terminal (which would pollute a
+/// test harness's stdout).
+#[cfg(feature = "native")]
+fn copy_selection_to_clipboard<W: std::io::Write>(
+    text: &str,
+    toast: &mut crate::native_toast::Toast,
+    out: &mut W,
+) -> Result<(), std::io::Error> {
+    let frame = selection_clipboard_frame(text);
+    out.write_all(frame.as_bytes())?;
+    out.flush()?;
+    toast.show(crate::native_toast::ToastOptions::new(
+        crate::native_toast::ToastVariant::Info,
+        "Copied to clipboard",
+    ));
+    Ok(())
+}
+
+/// THEME-16: resolve whether copy-on-select is disabled from the live
+/// `terminal.copy` preference (`select` = copy on release, `manual` = right
+/// press only, win32 defaults to manual) with the legacy experimental flag as
+/// an override. Both selection-copy sites use this single resolution.
+#[cfg(feature = "native")]
+fn selection_copy_disabled(
+    configured: Option<&str>,
+    env_override: Option<&str>,
+    windows: bool,
+) -> bool {
+    let platform_default = crate::native_ui_preferences::TerminalCopy::from_config(configured, windows)
+        .copy_on_select_disabled();
+    crate::native_text_selection::copy_on_select_disabled(env_override, platform_default)
+}
+
+/// THEME-16: map selection highlight spans `(row, x, width)` to the exact
+/// screen cells the painter recolors with the primary accent, clipping to the
+/// visible viewport so an off-screen span cannot paint a clipped cell.
+#[cfg(feature = "native")]
+fn selection_cell_set(spans: &[(u32, u32, u32)], cols: u32) -> std::collections::BTreeSet<(u32, u32)> {
+    spans
+        .iter()
+        .flat_map(|&(row, start, width)| {
+            (start..start.saturating_add(width).min(cols)).map(move |x| (row, x))
+        })
+        .collect()
 }
 
 /// Home-row role by position over the known Home structure (logo block,
@@ -6593,13 +6825,7 @@ fn native_paint(
     let rows = renderer.rows();
     let presentation = ctx.presentation;
     use crate::native_theme_runtime::Slot;
-    let selected_cells: std::collections::BTreeSet<(u32, u32)> = ctx
-        .selection
-        .iter()
-        .flat_map(|&(row, start, width)| {
-            (start..start.saturating_add(width).min(renderer.cols())).map(move |x| (row, x))
-        })
-        .collect();
+    let selected_cells = selection_cell_set(&ctx.selection, renderer.cols());
     let background = paint_color(ctx.palette, Slot::Background);
     let panel = paint_color(ctx.palette, Slot::BackgroundPanel);
     // THEME-06: the modal surface paints the contextual `@dialog` view's
@@ -10137,243 +10363,6 @@ fn subagent_key_command(event: &native_input_decoder::InputEvent) -> &'static st
     }
 }
 
-/// CP-26: map a composer-layer key to its Shell-tab command id
-/// (`shell-tab.tsx:70-109`): up/down move the selection, Enter opens the
-/// selected shell's output and Ctrl-D kills it. `ctrl+a` is NOT a shell
-/// command, so it falls through to the composer text path (`None`).
-#[cfg(feature = "native")]
-fn shell_key_command(event: &native_input_decoder::InputEvent) -> Option<&'static str> {
-    use native_input_decoder::InputEvent;
-    match event {
-        InputEvent::ArrowUp => Some("composer.shell.up"),
-        InputEvent::ArrowDown => Some("composer.shell.down"),
-        InputEvent::Byte(13 | 10) => Some("composer.shell.select"),
-        InputEvent::Byte(4) => Some("composer.shell.kill"),
-        _ => None,
-    }
-}
-
-/// CP-27: map a composer-layer key to its Terminals-tab command id
-/// (`terminals-tab.tsx:45-65`): up/down wrap over every terminal plus the
-/// New-terminal row, and Enter selects or creates.
-#[cfg(feature = "native")]
-fn terminal_key_command(event: &native_input_decoder::InputEvent) -> Option<&'static str> {
-    use native_input_decoder::InputEvent;
-    match event {
-        InputEvent::ArrowUp => Some("composer.terminal.up"),
-        InputEvent::ArrowDown => Some("composer.terminal.down"),
-        InputEvent::Byte(13 | 10) => Some("composer.terminal.select"),
-        _ => None,
-    }
-}
-
-/// CP-27: read the first string-valued key from a JSON object. Upstream's
-/// terminal payloads use camelCase (`foregroundProcess`), while older daemon
-/// projections use snake_case; both are accepted so a producer is never missed
-/// purely on a field-name mismatch (`terminals-tab.tsx:105`).
-#[cfg(feature = "native")]
-fn json_first_str<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
-}
-
-/// CP-27: strictly parse the session's terminal records from a daemon JSON
-/// payload. `None` means "no terminal records in this payload" — the live loop
-/// still mounts the tab via [`live_terminal_projection`], so this never hides
-/// the New-terminal row. Both a top-level array and a session-nested one are
-/// accepted so the producer tracks whichever shape the daemon uses
-/// (`GET /api/sessions/{id}` ACKs nest the session under `session`). The
-/// visible/current terminal id marks the "current" row
-/// (`terminals-tab.tsx:80-106`).
-#[cfg(feature = "native")]
-fn parse_live_terminals(
-    value: &serde_json::Value,
-) -> Option<(Vec<crate::native_dock::TerminalEntry>, Option<String>)> {
-    let source = if value.get("terminals").is_some() {
-        value
-    } else {
-        value.get("session")?
-    };
-    let rows = source.get("terminals")?.as_array()?;
-    let entries = rows
-        .iter()
-        .filter_map(|row| {
-            let id = json_first_str(row, &["id"])?.to_owned();
-            if id.is_empty() {
-                return None;
-            }
-            let foreground_process =
-                json_first_str(row, &["foregroundProcess", "foreground_process"]).map(str::to_owned);
-            let title = json_first_str(row, &["title"]).map(str::to_owned);
-            Some(crate::native_dock::TerminalEntry::new(
-                id,
-                foreground_process,
-                title,
-            ))
-        })
-        .collect();
-    let visible_id = json_first_str(
-        source,
-        &[
-            "visible_terminal_id",
-            "visibleTerminalId",
-            "visibleTerminalID",
-            "current_terminal_id",
-            "currentTerminalId",
-            "currentTerminalID",
-        ],
-    )
-    .filter(|id| !id.is_empty())
-    .map(str::to_owned);
-    Some((entries, visible_id))
-}
-
-/// CP-27: the total projection used by the live session loop. Strict parsing
-/// (`parse_live_terminals`) proves whether a `terminals` field exists; the
-/// composer Terminals tab, however, is mounted for *every* live session in
-/// upstream (`props.terminals` is the session's terminal context), and always
-/// paints the trailing New-terminal row (`terminals-tab.tsx:71,105`). A session
-/// payload without terminal records therefore yields an empty list rather than
-/// skipping the mount: real daemon terminals are painted when present, and no
-/// row is ever invented when absent.
-#[cfg(feature = "native")]
-fn live_terminal_projection(
-    value: &serde_json::Value,
-) -> (Vec<crate::native_dock::TerminalEntry>, Option<String>) {
-    parse_live_terminals(value).unwrap_or_default()
-}
-
-#[cfg(all(test, feature = "native"))]
-mod cp26_cp27_dock_producer_tests {
-    use super::*;
-    use native_input_decoder::InputEvent;
-
-    // CP-26: only composer-layer keys the Shell tab owns map to shell
-    // commands; ctrl+a (a composer text chord) must stay unclaimed.
-    #[test]
-    fn cp26_dock_shell_key_command_mapping_is_exact() {
-        assert_eq!(
-            shell_key_command(&InputEvent::ArrowUp),
-            Some("composer.shell.up")
-        );
-        assert_eq!(
-            shell_key_command(&InputEvent::ArrowDown),
-            Some("composer.shell.down")
-        );
-        assert_eq!(
-            shell_key_command(&InputEvent::Byte(13)),
-            Some("composer.shell.select")
-        );
-        assert_eq!(
-            shell_key_command(&InputEvent::Byte(10)),
-            Some("composer.shell.select")
-        );
-        assert_eq!(
-            shell_key_command(&InputEvent::Byte(4)),
-            Some("composer.shell.kill")
-        );
-        assert_eq!(shell_key_command(&InputEvent::Byte(1)), None);
-    }
-
-    // CP-27: the Terminals tab claims only up/down/Enter; other keys fall
-    // through to the composer.
-    #[test]
-    fn cp27_dock_terminal_key_command_mapping_is_exact() {
-        assert_eq!(
-            terminal_key_command(&InputEvent::ArrowUp),
-            Some("composer.terminal.up")
-        );
-        assert_eq!(
-            terminal_key_command(&InputEvent::ArrowDown),
-            Some("composer.terminal.down")
-        );
-        assert_eq!(
-            terminal_key_command(&InputEvent::Byte(13)),
-            Some("composer.terminal.select")
-        );
-        assert_eq!(terminal_key_command(&InputEvent::Byte(4)), None);
-        assert_eq!(terminal_key_command(&InputEvent::Byte(1)), None);
-    }
-
-    // CP-27: the producer reads only daemon-reported terminal records and the
-    // visible terminal id; a missing producer mounts nothing.
-    #[test]
-    fn cp27_dock_parse_live_terminals_from_daemon_payload() {
-        let payload = serde_json::json!({
-            "terminals": [
-                {"id": "t1", "foreground_process": "vim", "title": "editor"},
-                {"id": "t2", "title": "server"},
-                {"id": "", "title": "ignored"}
-            ],
-            "visible_terminal_id": "t2"
-        });
-        let (entries, visible) = parse_live_terminals(&payload).expect("producer present");
-        assert_eq!(entries.len(), 2, "empty ids are dropped");
-        assert_eq!(entries[0].label(), "vim", "foreground process wins");
-        assert_eq!(entries[1].label(), "server", "title fallback");
-        assert_eq!(visible.as_deref(), Some("t2"));
-
-        let nested = serde_json::json!({
-            "session": {
-                "terminals": [{"id": "t9", "title": "nested"}],
-                "visible_terminal_id": "t9"
-            }
-        });
-        let (nested_entries, nested_visible) =
-            parse_live_terminals(&nested).expect("nested producer present");
-        assert_eq!(nested_entries.len(), 1);
-        assert_eq!(nested_visible.as_deref(), Some("t9"));
-
-        // Upstream camelCase fields are accepted too: the daemon may emit
-        // `foregroundProcess` and `currentTerminalId` instead of the
-        // snake_case spellings (`terminals-tab.tsx:80-106`).
-        let camel = serde_json::json!({
-            "terminals": [
-                {"id": "c1", "foregroundProcess": "top", "title": "ignored"}
-            ],
-            "currentTerminalId": "c1"
-        });
-        let (camel_entries, camel_visible) =
-            parse_live_terminals(&camel).expect("camelCase producer present");
-        assert_eq!(camel_entries.len(), 1);
-        assert_eq!(camel_entries[0].label(), "top", "camelCase process wins");
-        assert_eq!(camel_visible.as_deref(), Some("c1"));
-
-        // A missing producer proves nothing to the strict parser.
-        assert!(parse_live_terminals(&serde_json::json!({"state": "idle"})).is_none());
-        assert!(parse_live_terminals(&serde_json::json!({
-            "session": {"state": "idle"}
-        }))
-        .is_none());
-    }
-
-    // CP-27: a session payload without terminal records must still feed an
-    // empty producer so the Terminals tab mounts and paints the always-present
-    // New-terminal row; malformed bodies are non-fatal too.
-    #[test]
-    fn cp27_dock_terminals_projection_mounts_without_daemon_terminals() {
-        let shipped = serde_json::json!({
-            "session": {
-                "id": "ses_1",
-                "title": "chat",
-                "created_at": 1,
-                "updated_at": 2,
-                "messages": []
-            }
-        });
-        // The strict parser correctly reports "no terminal records"...
-        assert!(parse_live_terminals(&shipped).is_none());
-        // ...but the total projection feeds an empty list, never a failure.
-        let (entries, visible) = live_terminal_projection(&shipped);
-        assert!(entries.is_empty(), "no invented terminal rows");
-        assert_eq!(visible, None);
-
-        let (entries, visible) = live_terminal_projection(&serde_json::json!(null));
-        assert!(entries.is_empty());
-        assert_eq!(visible, None);
-    }
-}
-
 /// CP-28: the live footer shortcut hints (`prompt/footer.tsx:99-120`). Both
 /// chords ARE dispatched live: `command.palette.show` on the hardcoded Ctrl-P
 /// byte (`16 =>` in the input loop) and `agent.cycle` on
@@ -11516,35 +11505,13 @@ fn native_loop(
                             }
                         }
                         // The painted seam: the dock's Shell tab reads the
-                        // live rows (command + status) that this scan just
-                        // advanced. `set_live_shell_rows` feeds the running-only
-                        // Shell model (`SessionDock::set_shells`) that paints
-                        // the body and answers `composer.shell.*`.
+                        // live rows (command + status + output tail) that this
+                        // scan just advanced.
                         if let Ok(entries) = crate::native_shell::parse_live_shell_entries(&value) {
                             view.set_live_shell_rows(entries, &live_shells);
                         }
                     }
                 }
-                // CP-27: the session's terminal records are the producer for
-                // the guarded Terminals tab. This GET stays INSIDE the
-                // SHELL_POLL_INTERVAL_MS gate above, so the feed runs at ~1 s
-                // cadence instead of once per frame/keystroke. The tab mounts
-                // for every live session: the total projection paints real
-                // daemon terminals when present and otherwise only the
-                // always-present New-terminal row — never an invented row.
-                let (terminal_entries, terminal_visible) = match http_request(
-                    &snapshot.origin,
-                    "GET",
-                    &format!("/api/sessions/{}", snapshot.session_id),
-                    None,
-                    auth,
-                ) {
-                    Ok(body) => serde_json::from_str::<serde_json::Value>(&body)
-                        .map(|value| live_terminal_projection(&value))
-                        .unwrap_or_default(),
-                    Err(_) => (Vec::new(), None),
-                };
-                view.set_live_terminals(terminal_entries, terminal_visible.as_deref());
             }
             view_ack.observe(
                 true,
@@ -11569,11 +11536,6 @@ fn native_loop(
                     }
                 }
             }
-        } else {
-            // CP-27: with no active session there is no terminal context, so
-            // unmount the guarded tab and drop stale rows instead of letting a
-            // later session inherit them.
-            view.clear_live_terminals();
         }
         // Persist the open-tab order/titles whenever open/close/move/rename
         // changed them. One small bounded write per actual change; titles are
@@ -13300,6 +13262,14 @@ fn native_loop(
             );
         }
         view.set_tab_reservation(tab_reservation);
+        // LAY-10 (`app.tsx:615-619`): `tabsVisible = tabsAvailable &&
+        // !fullscreenPanel`. Resolve this once per frame, before the rail is
+        // built, through the same method the live-view tests call. It reads the
+        // authoritative fullscreen fact for the *current* shell reservation, so
+        // a docked panel keeps the tabs and only a fullscreen panel hides them;
+        // recomputing every frame means a resize that re-docks the panel brings
+        // the tabs back without any sticky state.
+        let tabs_visible = view.tabs_visible();
         // A pending permission decision is the "!" attention flag upstream
         // derives from `permission.list(session).length > 0`, and a pending
         // question is "?" from `form.list(session).length > 0`
@@ -13447,7 +13417,9 @@ fn native_loop(
         // `session-tabs.tsx:1241-1278`: a hovered compact rail entry opens the
         // four-row title/detail tooltip to the right of the rail; drag and an
         // open context menu suppress it.
-        let (frame_rail, frame_tooltip) = if effective_orientation == TabOrientation::Vertical {
+        // LAY-10: with tabs hidden no rail (and no tooltip) is built at all, so
+        // the painter receives `None` and skips the rail paint entirely.
+        let (frame_rail, frame_tooltip) = if tabs_visible && effective_orientation == TabOrientation::Vertical {
             let rail_inputs = rail_inputs_for_navigation(&navigation, &tab_inputs);
             let rail = crate::native_tab_rail::RailFrame::render_cells_with_search_hover(&rail_inputs, tab_reservation.width, viewport.1, rendered_rail.as_ref().map_or(0, |r| r.scroll_cells), tab_hovered.as_ref(), navigation.active().is_none(), rail_search_hovered);
             let tooltip = if tab_reservation.width < crate::native_tab_rail::COMPACT_BREAKPOINT
@@ -13975,7 +13947,9 @@ fn native_loop(
                     } else {
                         view.home_logo_region(draft_echo)
                     },
-            tabs: Some(frame_tabs.clone()),
+            // LAY-10: hidden tabs paint neither the strip nor the rail; the
+            // fullscreen panel owns the whole frame.
+            tabs: if tabs_visible { Some(frame_tabs.clone()) } else { None },
             semantic: theme.semantic.clone(),
             animations,
             title_renaming: Some(Box::new({
@@ -13984,7 +13958,7 @@ fn native_loop(
                     inflight.as_ref() == Some(session)
                 }
             })),
-            vertical_rail: frame_rail.clone(),
+            vertical_rail: if tabs_visible { frame_rail.clone() } else { None },
             compact_tooltip: frame_tooltip,
             toast: toast_frame,
             chrome: chrome_frames,
@@ -14010,8 +13984,10 @@ fn native_loop(
         let paint_panicked = paint_outcome.is_err();
         let paint_result = paint_outcome.unwrap_or_else(|_| Ok(()));
         paint_result?;
-            rendered_tabs = Some(frame_tabs);
-            rendered_rail = frame_rail;
+            // LAY-10: keep the hit-test mirrors in sync with what was actually
+            // painted — no stale rail/strip cells survive a fullscreen frame.
+            rendered_tabs = if tabs_visible { Some(frame_tabs) } else { None };
+            rendered_rail = if tabs_visible { frame_rail } else { None };
             needs_paint = false;
             // DIALOG-20 crash half: recover AFTER the frame bookkeeping so the
             // repaint flag survives the `needs_paint = false` reset above —
@@ -14620,114 +14596,6 @@ fn native_loop(
                 native_input_decoder::InputEvent::ArrowUp
                 | native_input_decoder::InputEvent::ArrowDown
                 | native_input_decoder::InputEvent::Byte(13 | 10 | 4 | 1) => {
-                    // CP-26/CP-27: route the list keys to whichever tab owns
-                    // the dock. Only the active tab's commands are live; every
-                    // other key falls through to the composer text path.
-                    match view.dock_active_tab() {
-                        Some(crate::native_dock::DockTabId::Shell) => {
-                            if let Some(command) = shell_key_command(&event) {
-                                if let Some(action) = view.dock_shell_command(command) {
-                                    match action {
-                                        crate::native_shell::ShellAction::Output(id) => {
-                                            // `composer.shell.select` opens the
-                                            // selected shell's output. Surface
-                                            // the captured output truthfully in
-                                            // the transcript; the held shells are
-                                            // the only source of those bytes.
-                                            let output = live_shells
-                                                .iter()
-                                                .find(|shell| shell.shell_id() == Some(id.as_str()))
-                                                .and_then(crate::native_shell::BackgroundShell::output_text)
-                                                .unwrap_or_default();
-                                            append_transcript(
-                                                &mut transcript,
-                                                format!("shell {id} output: {output}"),
-                                            );
-                                        }
-                                        crate::native_shell::ShellAction::Kill(id) => {
-                                            // `composer.shell.kill` is upstream's
-                                            // `client.api.shell.remove({ id })`.
-                                            // The command is dispatched live and
-                                            // the real daemon request is issued. A
-                                            // non-2xx status (this build's server
-                                            // has no DELETE shell route, so it
-                                            // returns 405) is surfaced honestly
-                                            // rather than faking a local removal
-                                            // that the next poll would restore.
-                                            if let Some(snapshot) = live.as_ref() {
-                                                let path = format!("/api/shell/{id}");
-                                                match http_request_with_status(
-                                                    &snapshot.origin,
-                                                    "DELETE",
-                                                    &path,
-                                                    None,
-                                                    auth,
-                                                ) {
-                                                    Ok((_, status)) if !(200..300).contains(&status) => {
-                                                        append_transcript(
-                                                            &mut transcript,
-                                                            format!("error: kill shell {id}: daemon returned HTTP {status}"),
-                                                        );
-                                                    }
-                                                    Ok(_) => {}
-                                                    Err(error) => {
-                                                        append_transcript(
-                                                            &mut transcript,
-                                                            format!("error: kill shell {id}: {error}"),
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        crate::native_shell::ShellAction::CloseComposer => {
-                                            view.toggle_dock();
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                needs_paint = true;
-                                continue;
-                            }
-                        }
-                        Some(crate::native_dock::DockTabId::Terminals) => {
-                            if let Some(command) = terminal_key_command(&event) {
-                                if let Some(selection) = view.dock_terminal_command(command) {
-                                    if selection.close_composer {
-                                        view.toggle_dock();
-                                    }
-                                    // Upstream closes the composer, then asks the
-                                    // session terminals context to select/create.
-                                    // This build's daemon exposes no terminal host
-                                    // routes (`crates/server/src/lib.rs`), so the
-                                    // operation cannot be performed. Record the
-                                    // exact upstream failure toast and surface it
-                                    // instead of claiming a successful effect.
-                                    match selection.effect {
-                                        crate::native_dock::TerminalEffect::Noop => {}
-                                        crate::native_dock::TerminalEffect::Select(id) => {
-                                            view.terminals_fail();
-                                            let reason = view.terminals_take_toast().unwrap_or_default();
-                                            append_transcript(
-                                                &mut transcript,
-                                                format!("error: select terminal {id}: {reason}"),
-                                            );
-                                        }
-                                        crate::native_dock::TerminalEffect::Create => {
-                                            view.terminals_fail();
-                                            let reason = view.terminals_take_toast().unwrap_or_default();
-                                            append_transcript(
-                                                &mut transcript,
-                                                format!("error: new terminal: {reason}"),
-                                            );
-                                        }
-                                    }
-                                }
-                                needs_paint = true;
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
                     let command = subagent_key_command(&event);
                     match view.dock_command(command) {
                         Some(crate::native_children::SubagentAction::Navigate(child)) => {
@@ -16518,7 +16386,11 @@ fn native_loop(
                     }
                 }
                 if matches!(kind, 2 | 5 | 6) {
-                    let disable_copy = crate::native_text_selection::copy_on_select_disabled(
+                    // THEME-16: the live `terminal.copy` preference drives
+                    // copy-on-release (select) vs right-press-only (manual);
+                    // the legacy experimental flag remains an override.
+                    let disable_copy = selection_copy_disabled(
+                        preferences.terminal_copy.as_deref(),
                         env::var("OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT")
                             .ok()
                             .as_deref(),
@@ -16526,10 +16398,9 @@ fn native_loop(
                     );
                     let copied = selection.copy_for_input_kind(kind, disable_copy);
                     if let Some(text) = copied {
-                        let frame = selection_clipboard_frame(&text);
                         let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(frame.as_bytes())?;
-                        stdout.flush()?;
+                        copy_selection_to_clipboard(&text, &mut toast, &mut stdout)?;
+                        needs_paint = true;
                     } else if kind == 2
                         && message_menu.is_none()
                         && !view.dialogs.is_open()
@@ -17233,7 +17104,8 @@ fn native_loop(
             // the highlight when copy-on-select is off; a failed copy on a real
             // multi-cell selection clears and propagates, exactly like the
             // copy-on-select branch.
-            let copy_on_select = !crate::native_text_selection::copy_on_select_disabled(
+            let copy_on_select = !selection_copy_disabled(
+                preferences.terminal_copy.as_deref(),
                 env::var("OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT")
                     .ok()
                     .as_deref(),
@@ -17261,10 +17133,8 @@ fn native_loop(
                 // highlight and click history, only repaint.
                 crate::native_text_selection::CtrlCKeyAction::Retain => {
                     if let Some(text) = selection.selected_text() {
-                        let frame = selection_clipboard_frame(&text);
                         let mut stdout = std::io::stdout().lock();
-                        stdout.write_all(frame.as_bytes())?;
-                        stdout.flush()?;
+                        copy_selection_to_clipboard(&text, &mut toast, &mut stdout)?;
                         crate::native_debug::event(
                             "ui.selection_copy",
                             serde_json::json!({"bytes":text.len()}),
