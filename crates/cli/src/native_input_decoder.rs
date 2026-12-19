@@ -37,9 +37,6 @@ const CONTROL_STRING_TIMEOUT: Duration = Duration::from_secs(5);
 const PASTE_END: &[u8] = b"\x1b[201~";
 const MAX_SEQUENCE: usize = 32;
 const MAX_EVENTS: usize = 8;
-/// TAB-23: bounded side channel for canonical `Chord(String)` events, kept
-/// independent of the frozen byte-stream queue.
-const MAX_CHORDS: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InputEvent {
@@ -116,13 +113,6 @@ pub(crate) enum InputEvent {
     /// composer input. `index` is the queried color slot (10 foreground,
     /// 11 background) and `rgb` is the resolved opaque color.
     OscColorReply { index: u8, rgb: [u8; 4] },
-    /// TAB-23: a modified key whose physical chord is carried as a canonical
-    /// keybind string (`ctrl+`, `shift+`, `alt+` order). Emitted on a SEPARATE
-    /// side channel (see `chords`) so the byte-stream queue and every frozen
-    /// decoder contract stay byte-for-byte unchanged. The live loop drains
-    /// these first and drops the companion composer byte only when the chord
-    /// resolves to a navigation command.
-    Chord(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,11 +146,6 @@ pub(crate) struct TerminalInputDecoder {
     events: [Option<InputEvent>; MAX_EVENTS],
     head: usize,
     count: usize,
-    /// TAB-23: side channel for generic modifier chords. Dedicated so a
-    /// synthetic chord can never displace or alter a byte-stream event.
-    chords: [Option<InputEvent>; MAX_CHORDS],
-    chord_head: usize,
-    chord_count: usize,
     /// THEME-13: bounded payload capture for an in-flight OSC 10/11 reply.
     control_capture: Option<ControlCapture>,
 }
@@ -204,9 +189,6 @@ impl Default for TerminalInputDecoder {
             events: std::array::from_fn(|_| None),
             head: 0,
             count: 0,
-            chords: std::array::from_fn(|_| None),
-            chord_head: 0,
-            chord_count: 0,
             control_capture: None,
         }
     }
@@ -215,18 +197,6 @@ impl Default for TerminalInputDecoder {
 impl TerminalInputDecoder {
     pub(crate) fn has_event(&self) -> bool {
         self.count != 0
-    }
-
-    /// TAB-23: true when a generic chord is waiting on the side channel.
-    pub(crate) fn has_chord(&self) -> bool {
-        self.chord_count != 0
-    }
-
-    /// TAB-23: true when either the byte-stream queue or the chord side
-    /// channel holds an event. The live loop uses this so a leader follow-up
-    /// chord enqueued by the dispatcher is drained without blocking on input.
-    pub(crate) fn has_any_event(&self) -> bool {
-        self.count != 0 || self.chord_count != 0
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
@@ -241,44 +211,6 @@ impl TerminalInputDecoder {
         self.head = (self.head + 1) % MAX_EVENTS;
         self.count -= 1;
         event
-    }
-
-    /// TAB-23: pop the next generic chord before any byte-stream event.
-    pub(crate) fn pop_chord(&mut self) -> Option<InputEvent> {
-        if self.chord_count == 0 {
-            return None;
-        }
-        let event = self.chords[self.chord_head].take();
-        self.chord_head = (self.chord_head + 1) % MAX_CHORDS;
-        self.chord_count -= 1;
-        event
-    }
-
-    /// TAB-23: enqueue a canonical chord string from the live loop (used to
-    /// re-dispatch a `<leader>` follow-up through the unified chord path).
-    pub(crate) fn enqueue_chord(&mut self, name: String) {
-        self.emit_chord(InputEvent::Chord(name));
-    }
-
-    /// TAB-23: drop only the leading companion bytes of a Kitty frame whose
-    /// generic chord dispatched a navigation command. The first non-byte
-    /// event and everything after it are preserved in order; the chord side
-    /// channel is untouched.
-    pub(crate) fn discard_pending_bytes(&mut self) {
-        while self.count != 0 && matches!(&self.events[self.head], Some(InputEvent::Byte(_))) {
-            self.events[self.head] = None;
-            self.head = (self.head + 1) % MAX_EVENTS;
-            self.count -= 1;
-        }
-    }
-
-    fn emit_chord(&mut self, event: InputEvent) {
-        if self.chord_count == MAX_CHORDS {
-            return;
-        }
-        let tail = (self.chord_head + self.chord_count) % MAX_CHORDS;
-        self.chords[tail] = Some(event);
-        self.chord_count += 1;
     }
 
     pub(crate) fn push(&mut self, byte: u8, now: Instant) {
@@ -311,17 +243,6 @@ impl TerminalInputDecoder {
                 b'P' | b'_' | b'^' | b'X' => self.begin_control_string(false, now),
                 0x1b => self.deadline = Some(now + ESCAPE_GRACE),
                 _ => {
-                    // TAB-23: ESC + printable byte is the legacy alt+char
-                    // encoding. Emit a canonical alt chord on the side
-                    // channel; the byte stream stays exactly as before
-                    // (Escape followed by the byte), so every frozen ESC
-                    // contract is preserved.
-                    if (0x20..0x7f).contains(&byte) {
-                        let key: String = (byte as char).to_lowercase().collect();
-                        if let Some(chord) = chord_from_key(&key, 0b010) {
-                            self.emit_chord(chord);
-                        }
-                    }
                     self.emit(InputEvent::Escape);
                     self.reset();
                     self.push(byte, now);
@@ -501,27 +422,6 @@ impl TerminalInputDecoder {
                 } else {
                     InputEvent::AltShiftArrowDown
                 });
-            } else if self.state == State::Csi
-                && matches!(byte, b'A' | b'B' | b'C' | b'D')
-                && self.sequence[..self.len].starts_with(b"1;")
-            {
-                // TAB-23: legacy CSI 1;<mods><dir> modified arrows. The xterm
-                // modifier value is the Kitty modifier bits + 1, so the same
-                // chord grammar applies. The dedicated alt/alt-shift up/down
-                // forms were consumed above; every other modified arrow stays
-                // off the byte stream and becomes a generic chord only.
-                if let Some(bits) = parse_number(&self.sequence[2..self.len]) {
-                    let bits = bits.saturating_sub(1);
-                    let key = match byte {
-                        b'A' => "up",
-                        b'B' => "down",
-                        b'C' => "right",
-                        _ => "left",
-                    };
-                    if let Some(chord) = chord_from_key(key, bits) {
-                        self.emit_chord(chord);
-                    }
-                }
             } else if matches!(byte, b'A' | b'B' | b'C' | b'D')
                 && (self.len == 0
                     || (self.state == State::Csi && &self.sequence[..self.len] == b"1"))
@@ -706,16 +606,7 @@ impl TerminalInputDecoder {
                 _ => {}
             }
         }
-        // TAB-23: compute the canonical generic chord before the private-use
-        // discard so Kitty arrow/function keys (PUA scalars) also dispatch a
-        // nav binding. This is a side channel: the byte-stream queue and all
-        // frozen decoder contracts stay byte-for-byte unchanged.
-        let modifier_bits = modifier.saturating_sub(1);
-        let generic_chord = chord_from_modifier_bits(codepoint, modifier_bits);
         if (0xE000..=0xF8FF).contains(&codepoint) || codepoint > 0x10FFFF {
-            if let Some(chord) = generic_chord.as_ref() {
-                self.emit_chord(InputEvent::Chord(chord.clone()));
-            }
             return;
         }
         let Some(character) = char::from_u32(codepoint) else {
@@ -724,6 +615,7 @@ impl TerminalInputDecoder {
         if modifier == 0 {
             return;
         }
+        let modifier_bits = modifier - 1;
         // Kitty Return-family presses are distinct from raw CR. The upstream
         // keymap binds bare Return to submit and Shift/Ctrl/Alt+Return plus
         // Ctrl-J to newline (keybind.ts:208-212). Preserve the physical event
@@ -785,14 +677,6 @@ impl TerminalInputDecoder {
                 _ => return,
             }
             return;
-        }
-        // TAB-23: any other ctrl/alt/shift + printable char becomes a generic
-        // chord on the side channel. Dedicated strokes above returned already,
-        // so a dedicated event and a generic chord are never both emitted for
-        // one stroke. Companion bytes below stay on the main channel; the live
-        // loop drops them only when the chord dispatches a navigation command.
-        if let Some(chord) = generic_chord {
-            self.emit_chord(InputEvent::Chord(chord));
         }
         // Only the explicit Ctrl-letter mapping is text-safe.  In particular,
         // never turn modified punctuation into arbitrary C0 controls.
@@ -1038,70 +922,6 @@ fn parse_number(bytes: &[u8]) -> Option<u32> {
             .and_then(|value| value.checked_add((byte - b'0') as u32))?;
     }
     Some(value)
-}
-
-/// TAB-23: canonical key name of a Kitty codepoint in the `keybinds` chord
-/// grammar. Printable scalars (letters, digits, punctuation, Unicode) map to
-/// their lowercase character; the Kitty named navigation/function keys map to
-/// their upstream keybind names. The Return family (0x0d) is deliberately
-/// absent so a generic chord can never compete with the caller's SubmitKeymap,
-/// and other private-use codes produce no synthetic chord.
-fn chord_key_name(codepoint: u32) -> Option<String> {
-    match codepoint {
-        8 => Some("backspace".to_owned()),
-        9 => Some("tab".to_owned()),
-        27 => Some("escape".to_owned()),
-        // Kitty arrow codes (left, right, up, down).
-        57350 => Some("left".to_owned()),
-        57351 => Some("right".to_owned()),
-        57352 => Some("up".to_owned()),
-        57353 => Some("down".to_owned()),
-        // Kitty functional-key private codes: F1 = 57376 .. F12 = 57387.
-        57376..=57387 => Some(format!("f{}", codepoint - 57375)),
-        // Other private-use / non-printable scalars carry no chord.
-        0xE000..=0xF8FF => None,
-        _ => char::from_u32(codepoint)
-            .filter(|character| !character.is_control())
-            .map(|character| character.to_lowercase().collect()),
-    }
-}
-
-/// TAB-23: build the canonical chord string for a named key carrying
-/// ctrl/alt/shift bits. Lock bits (Caps/Num) are accepted but never named,
-/// matching `config/v1/keybind.ts` normalization. `None` for no real modifier
-/// or an unsupported modifier bit (super/hyper/meta), so no generic chord is
-/// emitted for an unmodified stroke or protocol noise. Modifier order is the
-/// canonical `ctrl`, `shift`, `alt` grammar used by the config resolver.
-fn chord_from_key(key: &str, modifier_bits: u32) -> Option<String> {
-    const SHIFT: u32 = 0b001;
-    const ALT: u32 = 0b010;
-    const CTRL: u32 = 0b100;
-    const LOCKS: u32 = 0b11_000_000;
-    if modifier_bits & !(SHIFT | ALT | CTRL | LOCKS) != 0 {
-        return None;
-    }
-    if modifier_bits & (SHIFT | ALT | CTRL) == 0 {
-        return None;
-    }
-    let mut out = String::with_capacity(key.len() + 12);
-    if modifier_bits & CTRL != 0 {
-        out.push_str("ctrl+");
-    }
-    if modifier_bits & SHIFT != 0 {
-        out.push_str("shift+");
-    }
-    if modifier_bits & ALT != 0 {
-        out.push_str("alt+");
-    }
-    out.push_str(key);
-    Some(out)
-}
-
-/// TAB-23: build the canonical chord for a Kitty codepoint carrying
-/// ctrl/alt/shift bits (`chord_key_name` + `chord_from_key`).
-fn chord_from_modifier_bits(codepoint: u32, modifier_bits: u32) -> Option<String> {
-    let key = chord_key_name(codepoint)?;
-    chord_from_key(&key, modifier_bits)
 }
 
 /// THEME-13: one `rgb:h*/h*/h*` (xterm reply) or `#rgb`/`#rrggbb` channel
@@ -1837,192 +1657,5 @@ mod ffi11_shared_subset_equivalence_tests {
             "bridge replaces the invalid scalar instead of dropping"
         );
         assert_eq!(bridge_events[1], TerminalEvent::Text("x".into()));
-    }
-}
-
-#[cfg(test)]
-mod tab23_generic_chord_tests {
-    //! TAB-23: the generic `Chord(String)` side channel. Any ctrl/alt/shift +
-    //! printable char (letters, digits, punctuation, function/named keys) and
-    //! any ctrl/alt (+shift) + arrow becomes a canonical chord. Chords are
-    //! deliberately isolated from the byte-stream queue so every frozen
-    //! decoder contract stays byte-for-byte unchanged; the live loop opts in
-    //! and drops companion bytes only when a chord dispatches a command.
-
-    use super::*;
-
-    fn decode_all(bytes: &[u8]) -> Vec<InputEvent> {
-        let mut decoder = TerminalInputDecoder::default();
-        let now = Instant::now();
-        let mut events = Vec::new();
-        for &byte in bytes {
-            decoder.push(byte, now);
-            while let Some(event) = decoder.pop_chord() {
-                events.push(event);
-            }
-            while let Some(event) = decoder.pop() {
-                events.push(event);
-            }
-        }
-        events
-    }
-
-    fn decode_main(bytes: &[u8]) -> Vec<InputEvent> {
-        let mut decoder = TerminalInputDecoder::default();
-        let now = Instant::now();
-        let mut events = Vec::new();
-        for &byte in bytes {
-            decoder.push(byte, now);
-            while let Some(event) = decoder.pop() {
-                events.push(event);
-            }
-        }
-        events
-    }
-
-    fn chords(bytes: &[u8]) -> Vec<String> {
-        decode_all(bytes)
-            .into_iter()
-            .filter_map(|event| match event {
-                InputEvent::Chord(name) => Some(name),
-                _ => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn tab_23_modifier_char_emits_canonical_chord() {
-        // alt+n has no dedicated variant and emits no text: a pure chord.
-        assert_eq!(chords(b"\x1b[110;3u"), vec!["alt+n"]);
-        // modifier order is canonical ctrl, shift, alt; lock bits ignored.
-        assert_eq!(chords(b"\x1b[98;7u"), vec!["ctrl+alt+b"]);
-        assert_eq!(chords(b"\x1b[110;131u"), vec!["alt+n"]);
-        assert_eq!(chords(b"\x1b[65;2u"), vec!["shift+a"]);
-        assert_eq!(chords(b"\x1b[97;5u"), vec!["ctrl+a"]);
-    }
-
-    #[test]
-    fn tab_23_fkey_and_punctuation_are_chord_keys() {
-        // Kitty F9 = 57384, '/' = 47, '[' = 91: all now resolvable bindings.
-        assert_eq!(chords(b"\x1b[57384;2u"), vec!["shift+f9"]);
-        assert_eq!(chords(b"\x1b[47;5u"), vec!["ctrl+/"]);
-        assert_eq!(chords(b"\x1b[91;3u"), vec!["alt+["]);
-    }
-
-    #[test]
-    fn tab_23_shift_alt_arrow_is_canonical_regardless_of_modifier_encoding() {
-        // The frozen default tab table spells the unread binding
-        // "alt+shift+down"; the Kitty frame CSI 57353;4u (shift+alt, down)
-        // decodes to the canonical "shift+alt+down". Both normalize to the
-        // same chord, so the config resolver can dispatch the default.
-        assert_eq!(chords(b"\x1b[57353;4u"), vec!["shift+alt+down"]);
-        assert_eq!(chords(b"\x1b[57352;4u"), vec!["shift+alt+up"]);
-    }
-
-    #[test]
-    fn tab_23_modified_arrows_emit_chord_without_touching_byte_stream() {
-        // Kitty private arrow keycodes (57350 left, 57351 right, 57352 up,
-        // 57353 down).
-        assert_eq!(chords(b"\x1b[57351;3u"), vec!["alt+right"]);
-        assert_eq!(chords(b"\x1b[57350;5u"), vec!["ctrl+left"]);
-        assert_eq!(chords(b"\x1b[57352;7u"), vec!["ctrl+alt+up"]);
-        // Legacy xterm modified arrows: 1;3C/D = alt+right/left, 1;5A-D =
-        // ctrl+arrows, 1;4C = alt+shift+right. These previously dropped.
-        assert_eq!(chords(b"\x1b[1;3C"), vec!["alt+right"]);
-        assert_eq!(chords(b"\x1b[1;3D"), vec!["alt+left"]);
-        assert_eq!(chords(b"\x1b[1;5A"), vec!["ctrl+up"]);
-        assert_eq!(chords(b"\x1b[1;5D"), vec!["ctrl+left"]);
-        assert_eq!(chords(b"\x1b[1;4C"), vec!["shift+alt+right"]);
-        assert_eq!(chords(b"\x1b[1;8B"), vec!["ctrl+shift+alt+down"]);
-        // The byte-stream queue stays empty: the frozen "modified arrow stays
-        // inert" regression still holds for every byte-stream consumer.
-        assert!(decode_main(b"\x1b[57350;5u\x1b[1;5B\x1b[1;3C").is_empty());
-        // Unmodified arrows keep their plain event and emit no chord.
-        assert_eq!(decode_main(b"\x1b[57351;1u"), vec![InputEvent::ArrowRight]);
-        assert!(chords(b"\x1b[57351;1u").is_empty());
-    }
-
-    #[test]
-    fn tab_23_escape_prefixed_alt_char_emits_chord_without_changing_byte_stream() {
-        assert_eq!(chords(b"\x1ba"), vec!["alt+a"]);
-        assert_eq!(chords(b"\x1bN"), vec!["alt+n"]);
-        // The frozen Escape + re-pushed byte contract is unchanged.
-        assert_eq!(
-            decode_main(b"\x1ba"),
-            vec![InputEvent::Escape, InputEvent::Byte(b'a')]
-        );
-    }
-
-    #[test]
-    fn tab_23_frozen_byte_stream_and_dedicated_events_are_unchanged() {
-        assert!(chords(b"\x1b[99;1u").is_empty());
-        assert_eq!(decode_main(b"\x1b[99;1u"), vec![InputEvent::Byte(b'c')]);
-        for frame in [b"\x1b[9;3u".as_slice(), b"\x1b[8;3u".as_slice(), b"\x1b[49;6u".as_slice()] {
-            assert!(decode_main(frame).is_empty(), "byte stream {frame:?}");
-        }
-        // Dedicated strokes never also emit a chord: one stroke, one event.
-        for (frame, expected) in [
-            (b"\x1b[9;5u".as_slice(), InputEvent::TabNext),
-            (b"\x1b[9;6u".as_slice(), InputEvent::TabPrevious),
-            (b"\x1b[9;2u".as_slice(), InputEvent::AgentCycle),
-            (b"\x1b[49;5u".as_slice(), InputEvent::TabSlot(0)),
-            (b"\x1b[116;6u".as_slice(), InputEvent::TabReopen),
-            (b"\x1b[13;2u".as_slice(), InputEvent::ShiftEnter),
-            (b"\x1b[13;5u".as_slice(), InputEvent::CtrlJ),
-        ] {
-            assert_eq!(decode_main(frame), vec![expected.clone()], "dedicated {frame:?}");
-            assert_eq!(decode_all(frame), vec![expected], "no chord for {frame:?}");
-        }
-    }
-
-    #[test]
-    fn tab_23_companion_byte_is_preserved_for_unbound_modified_letters() {
-        // Composer bytes stay on the main channel; the live loop discards the
-        // companion byte only when the chord dispatches a navigation command.
-        assert_eq!(decode_main(b"\x1b[97;5u"), vec![InputEvent::Byte(1)]);
-        assert_eq!(decode_main(b"\x1b[65;2u"), vec![InputEvent::Byte(b'A')]);
-        assert_eq!(
-            decode_all(b"\x1b[97;5u"),
-            vec![InputEvent::Chord("ctrl+a".to_owned()), InputEvent::Byte(1)]
-        );
-    }
-
-    #[test]
-    fn tab_23_discard_pending_bytes_drops_only_leading_companion_bytes() {
-        let mut decoder = TerminalInputDecoder::default();
-        decoder.emit_chord("ctrl+a".to_owned());
-        decoder.emit(InputEvent::Byte(1));
-        decoder.emit(InputEvent::Byte(2));
-        decoder.emit(InputEvent::ArrowLeft);
-        decoder.emit(InputEvent::Byte(b'x')); // unrelated byte behind a non-byte
-        decoder.discard_pending_bytes();
-        // Chord side channel is untouched; leading companion bytes dropped;
-        // the ArrowLeft and everything after it are preserved in order.
-        assert_eq!(decoder.pop_chord(), Some(InputEvent::Chord("ctrl+a".to_owned())));
-        assert_eq!(decoder.pop(), Some(InputEvent::ArrowLeft));
-        assert_eq!(decoder.pop(), Some(InputEvent::Byte(b'x')));
-        assert_eq!(decoder.pop(), None);
-    }
-
-    #[test]
-    fn tab_23_enqueued_leader_chord_is_popped_before_main_events() {
-        let mut decoder = TerminalInputDecoder::default();
-        decoder.emit(InputEvent::Byte(b'z'));
-        decoder.enqueue_chord("<leader>b".to_owned());
-        assert!(decoder.has_chord());
-        assert!(decoder.has_any_event());
-        assert_eq!(
-            decoder.pop_chord(),
-            Some(InputEvent::Chord("<leader>b".to_owned()))
-        );
-        assert!(!decoder.has_chord());
-        assert!(decoder.has_any_event()); // main byte still queued
-        assert_eq!(decoder.pop(), Some(InputEvent::Byte(b'z')));
-    }
-
-    #[test]
-    fn tab_23_unsupported_modifiers_and_protocol_emit_no_chord() {
-        assert!(chords(b"\x1b[99;9u").is_empty()); // super bit
-        assert!(chords(b"\x1b[12;34R").is_empty());
     }
 }
