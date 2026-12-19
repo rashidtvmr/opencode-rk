@@ -124,11 +124,11 @@
     "recovery/platform"
   ],
   "approvedRecoveryWorktrees": {
-    "main-v2": "/Users/mymac/Projects/opencode-rk-recovery-20261005",
-    "recovery/core": "/Users/mymac/Projects/opencode-rk-recovery-lanes/core",
-    "recovery/runtime": "/Users/mymac/Projects/opencode-rk-recovery-lanes/runtime",
-    "recovery/ui": "/Users/mymac/Projects/opencode-rk-recovery-lanes/ui",
-    "recovery/platform": "/Users/mymac/Projects/opencode-rk-recovery-lanes/platform"
+    "main-v2": "/Users/mymac/Projects/opencode-rk-recovery-selftest-20261005",
+    "recovery/core": "/Users/mymac/Projects/opencode-rk-recovery-selftest-lanes/core",
+    "recovery/runtime": "/Users/mymac/Projects/opencode-rk-recovery-selftest-lanes/runtime",
+    "recovery/ui": "/Users/mymac/Projects/opencode-rk-recovery-selftest-lanes/ui",
+    "recovery/platform": "/Users/mymac/Projects/opencode-rk-recovery-selftest-lanes/platform"
   },
   "lanePolicy": {
     "oneActiveFailurePerLane": true,
