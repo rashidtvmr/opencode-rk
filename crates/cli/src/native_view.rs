@@ -3019,6 +3019,22 @@ impl NativeView {
             == crate::native_pane_resize::PanelPresentation::Fullscreen
     }
 
+    /// LAY-10 (`app.tsx:615-619`): `tabsVisible = tabsAvailable && !fullscreenPanel`.
+    /// The tab shell (horizontal strip or vertical rail) hides *only* while the
+    /// live diff panel is fullscreen; a docked panel keeps it. The live loop
+    /// resolves this once per frame, before it builds the rail, through this
+    /// same method the live-view tests call — so an inverted condition in the
+    /// painter cannot hide behind a re-implemented test expression. It is
+    /// computed from current state every frame, so a resize that re-docks the
+    /// panel naturally brings the tabs back with no sticky bookkeeping.
+    #[must_use]
+    pub fn tabs_visible(&self) -> bool {
+        crate::native_pane_resize::tabs_visible(
+            self.tab_reservation.orientation.is_some(),
+            self.diff_panel_fullscreen(),
+        )
+    }
+
     #[must_use]
     pub fn diff_panel_patch(&self) -> Option<&str> {
         self.diff_panel.patch.as_deref()
@@ -8565,6 +8581,56 @@ mod live_diff_panel_tests {
         assert!(view.diff_panel_fullscreen());
         assert_eq!(view.presentation().main_width, 0);
     }
+
+    // LAY-10: the live loop and the paint tests both read `tabs_visible()`, so
+    // this asserts the shared decision, not a re-implemented expression. With a
+    // 42-cell rail, 150 columns leave the 108 needed to dock the panel (tabs
+    // stay); 149 columns force fullscreen (tabs hide). Explicit fullscreen
+    // hides them at any width, and closing the panel restores them.
+    #[test]
+    fn lay10_tabs_visible_only_while_panel_is_docked() {
+        use crate::native_tabs::TabOrientation;
+        let shell = |cols: u16, rows: u16| {
+            TabReservation::for_view_with_width(
+                TabOrientation::Vertical, cols, rows, TabReservation::VERTICAL_WIDTH,
+            )
+        };
+
+        // 150 columns: rail 42 leaves 108 — exactly split-capable. Docked,
+        // so the shell is visible and the session column is still painted.
+        let docked_shell = shell(150, 40);
+        let mut docked = NativeView::new(150, 40);
+        docked.set_session_route(true);
+        docked.set_tab_reservation(docked_shell);
+        assert!(docked.toggle_diff_panel(None, false));
+        assert!(!docked.diff_panel_fullscreen());
+        assert!(docked.tabs_visible());
+        assert!(docked.presentation().main_width > 0);
+
+        // 149 columns: rail 42 leaves 107 — below the split minimum, so the
+        // panel is forced fullscreen and the shell hides.
+        let hidden_shell = shell(149, 40);
+        let mut hidden = NativeView::new(149, 40);
+        hidden.set_session_route(true);
+        hidden.set_tab_reservation(hidden_shell);
+        assert!(hidden.toggle_diff_panel(None, false));
+        assert!(hidden.diff_panel_fullscreen());
+        assert!(!hidden.tabs_visible());
+        assert_eq!(hidden.presentation().main_width, 0);
+
+        // Explicit fullscreen at a wide viewport also hides the shell.
+        let mut explicit = NativeView::new(150, 40);
+        explicit.set_session_route(true);
+        explicit.set_tab_reservation(docked_shell);
+        assert!(explicit.toggle_diff_panel(None, true));
+        assert!(!explicit.tabs_visible());
+
+        // Closing the panel restores tabs regardless of viewport width.
+        explicit.close_diff_panel();
+        assert!(explicit.tabs_visible());
+        hidden.close_diff_panel();
+        assert!(hidden.tabs_visible());
+    }
 }
 
 #[cfg(test)]
@@ -8799,6 +8865,57 @@ mod tests {
             frame[composer_start - 1].trim().is_empty(),
             "LAY-15: reserved row above an empty transcript carries no text: {:?}",
             frame[composer_start - 1]
+        );
+    }
+
+    /// LAY-15: the reserved blank row above the composer is unconditional on
+    /// jump state *and* on busy/streaming state. This is the strongest live-path
+    /// case: a busy (history-loading / streaming) assistant turn whose text
+    /// fills the body, with an empty draft and the transcript at the tail, so
+    /// no jump action is installed. The row directly above the composer must
+    /// still be reserved, carry no streaming/transcript text, and carry no
+    /// markdown run spans — nothing may reclaim it for content in any of the
+    /// three observable dimensions (row class, frame text, styled spans).
+    /// The reservation lives in `render_styled_with_spans_mode` and is restated
+    /// in screen order after the visible slice is painted, so it holds here.
+    #[test]
+    fn lay_15_reserved_blank_row_survives_busy_turn_without_jump_action() {
+        let mut view = super::NativeView::new(80, 24);
+        view.set_session_route(true);
+        let text = (0..80)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = crate::native_view_chat::ChatMessage::text(
+            crate::native_view_chat::ChatRole::Assistant,
+            text,
+        );
+        // Busy (streaming/history-loading), empty draft, tail position: no jump
+        // action is present, yet the reserved row above the composer must hold.
+        let frame = view.render_typed("", &[message], true, &[]);
+
+        let classes = view.chat_row_classes();
+        let composer_start = classes
+            .iter()
+            .position(|class| *class == crate::native_view_chat::ChatRowClass::Composer)
+            .expect("composer row painted in the live transcript render");
+        assert!(composer_start > 0, "a row exists above the composer");
+        let reserved = composer_start - 1;
+        assert_eq!(
+            classes[reserved],
+            crate::native_view_chat::ChatRowClass::Blank,
+            "LAY-15: the reserved row stays blank during a busy turn with no jump action: {classes:?}"
+        );
+        assert!(
+            frame[reserved].trim().is_empty(),
+            "LAY-15: the reserved row carries no streaming text during a busy turn: {:?}",
+            frame[reserved]
+        );
+        assert!(
+            view.chat_markdown_spans()
+                .get(reserved)
+                .map_or(true, |spans| spans.is_empty()),
+            "LAY-15: the reserved row carries no markdown spans during a busy turn"
         );
     }
 

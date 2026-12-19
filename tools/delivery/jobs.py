@@ -14,7 +14,7 @@ import subprocess
 import time
 
 from . import runtime
-from .model import digest, within
+from .model import digest, overlaps, within
 from .runtime import Failure
 from .store import WorkspaceSlotContention
 
@@ -56,6 +56,20 @@ class Git:
         else:
             bound.update({"GIT_WORK_TREE": str(self.root),
                           "GIT_INDEX_FILE": str(gitdir / "index")})
+        # Commit identity and gc suppression come from the environment, never
+        # from `git config`.  Every managed workspace is a linked worktree of the
+        # same repository, so all of them write the one shared `.git/config`;
+        # with several jobs starting at once, concurrent `git config` calls raced
+        # on `.git/config.lock` and failed a job with `could not lock config
+        # file ... File exists`.  Environment settings are per-invocation and
+        # cannot collide.
+        bound.update({"GIT_AUTHOR_NAME": "OpenCode-RK Delivery",
+                      "GIT_AUTHOR_EMAIL": "delivery@localhost.invalid",
+                      "GIT_COMMITTER_NAME": "OpenCode-RK Delivery",
+                      "GIT_COMMITTER_EMAIL": "delivery@localhost.invalid",
+                      "GIT_CONFIG_COUNT": "1",
+                      "GIT_CONFIG_KEY_0": "gc.auto",
+                      "GIT_CONFIG_VALUE_0": "0"})
         result = runtime.run(["git", *args], self.root, valid=self.valid, timeout=timeout,
                              max_bytes=8388608, env=bound)
         if result["truncated"]:
@@ -593,7 +607,7 @@ def _revision_authorized(repo, revision, ws, stage, task=None, workspace=None):
     return False
 
 
-def _select_feature_ref(store, task_id):
+def _select_feature_ref(store, task_id, revision, grant=None, valid=lambda: True):
     ws = _ws_cfg(store)
     refs = list(ws.get("feature_refs") or [])
     if not refs and ws.get("author_ref"):
@@ -603,6 +617,14 @@ def _select_feature_ref(store, task_id):
     rows = {r["id"]: r for r in store.tasks()}
     root = pathlib.Path(ws["root"]).resolve()
     repo = pathlib.Path(store.meta("repo")).resolve()
+    protected = list((store.meta("config") or {}).get("protected_paths") or [])
+
+    def protected_delta(ref, target):
+        if ref == target:
+            return False
+        changed = Git(repo).try_run("diff", "--name-only", target, ref)["output"].splitlines()
+        return any(overlaps(path, pinned) for path in changed for pinned in protected)
+
     # 1) reuse existing owned workspace/ref for same task (exact registration required)
     for ref in refs:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", ref.split("/")[-1])
@@ -613,6 +635,13 @@ def _select_feature_ref(store, task_id):
             if owner.get("task") == task_id and owner.get("feature_ref") == ref:
                 if not _registered_worktree_entry(repo, path):
                     raise Failure("owned author workspace is not an exact registered worktree", "authority")
+                # A failed attempt may leave out-of-grant staged/index bytes.
+                # Preserve that worktree untouched and allocate a fresh ref for
+                # the retry instead of refusing the whole task forever.
+                if _dirty_state(path, valid, grant):
+                    continue
+                if protected_delta(ref, revision):
+                    continue
                 return ref, path
     # 2) allocate the first entirely unused enumerated slot.
     #
@@ -630,6 +659,20 @@ def _select_feature_ref(store, task_id):
                 raise Failure("workspace slot is occupied by an unregistered/ambiguous path", "authority")
             owner = _load_owner(path) or {}
             if owner.get("task") == task_id:
+                if _dirty_state(path, valid, grant):
+                    continue
+                return ref, path
+            continue
+        # A missing directory does not make an existing branch ref unused. The
+        # branch may preserve a rejected candidate (including protected evaluator
+        # bytes) that cannot be rewound safely. Reusing it made every retry
+        # inherit the old candidate and index; allocate a genuinely new ref.
+        if Git(repo).try_run("rev-parse", "--verify", "-q", ref)["returncode"] == 0:
+            # Reuse a slot whose branch is already at or behind the requested
+            # base, or whose reset cannot touch protected evaluator blobs.
+            # Divergent protected history stays preserved and is skipped.
+            if (Git(repo).try_run("merge-base", "--is-ancestor", ref, revision)["returncode"] == 0
+                    or not protected_delta(ref, revision)):
                 return ref, path
             continue
         return ref, path
@@ -678,7 +721,7 @@ def _ensure_author_worktree(store, job, revision, valid):
     else:
         if retained is not None:
             raise Failure("retained package does not match its exact owner authorization", "authority")
-        feature_ref, path = _select_feature_ref(store, task_id)
+        feature_ref, path = _select_feature_ref(store, task_id, revision, grant, valid)
     if not _revision_authorized(repo, revision, ws, "implement", task=task_id, workspace=str(path)):
         raise Failure("requested revision/base is not authorized by allowed refs", "authority")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -787,20 +830,17 @@ def _ensure_author_worktree(store, job, revision, valid):
             if not entry or not _repo_identity_matches(repo, path):
                 raise Failure("provisioned worktree is not exactly registered", "authority")
             git = Git(path, valid)
-            git.run("config", "user.name", "OpenCode-RK Delivery")
-            git.run("config", "user.email", "delivery@localhost.invalid")
             # Linked worktrees share the repository config.  Never redirect
             # core.hooksPath here: doing so disables the canonical Recovery
-            # Mode reference-transaction hook for every worktree.
-            git.run("config", "gc.auto", "0")
-            # Some Git versions defer materializing the linked worktree index.
-            # Seed only that private index from the requested base before the
-            # worker runs; never use the canonical index or a broad reset.
-            if not (path / ".git").is_dir():
-                linked_gitdir = pathlib.Path(git.run("rev-parse", "--absolute-git-dir"))
-                private_index = linked_gitdir / "index"
-                if not private_index.exists():
-                    git.run("read-tree", revision)
+            # Mode reference-transaction hook for every worktree.  Identity and
+            # gc suppression come from the environment for the same reason:
+            # concurrent `git config` writes collide on `.git/config.lock`.
+            # Some Git versions materialize a linked worktree index from the
+            # canonical checkout rather than the new branch's tree. Reset the
+            # private branch, index and worktree to the authorized base. Slot
+            # selection above already proved this cannot change protected
+            # evaluator blobs; a new branch at the base makes this a no-op.
+            git.run("reset", "--hard", revision)
             head = git.head("HEAD")
             if head != revision:
                 _recheck_store_reservation(store, job, feature_ref, path, revision)
@@ -844,18 +884,28 @@ def _ensure_isolated_worktree(store, job, remote, revision, valid, suffix=""):
     try:
         Git(repo, valid).run("worktree", "add", "--detach", str(path), revision)
     except Failure:
-        if str(remote) != str(repo):
-            Git(repo, valid).run("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(remote), revision)
+        # Candidates are committed into the shared object database, so the
+        # revision is normally already present.  Only a genuinely absent object
+        # needs a fetch, and only from a path that still exists: the recorded
+        # author workspace is routinely reclaimed after publication, and trying
+        # to fetch from the deleted path turned a missing-object error into a
+        # FileNotFoundError that was reported as a route failure.
+        if Git(repo, valid).try_run("cat-file", "-e", revision + "^{commit}")["returncode"] != 0:
+            if str(remote) != str(repo) and pathlib.Path(str(remote)).exists():
+                try:
+                    Git(repo, valid).run("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(remote), revision)
+                except Failure:
+                    # `upload-pack` only serves advertised refs, so a bare sha is
+                    # rejected even when the object exists. Ask for every head.
+                    Git(repo, valid).run("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(remote),
+                                         "+refs/heads/*:refs/delivery-fetch/*")
+            if Git(repo, valid).try_run("cat-file", "-e", revision + "^{commit}")["returncode"] != 0:
+                raise Failure("candidate revision is neither present locally nor fetchable", "authority")
         Git(repo, valid).run("worktree", "add", "--detach", str(path), revision)
     entry = _registered_worktree_entry(repo, path)
     if not entry or not _repo_identity_matches(repo, path):
         raise Failure("isolated worktree is not exactly registered", "authority")
     git = Git(path, valid)
-    git.run("config", "user.name", "OpenCode-RK Delivery")
-    git.run("config", "user.email", "delivery@localhost.invalid")
-    # Shared-Git worktrees inherit the repository hook configuration; keep the
-    # mandatory reference-transaction guard installed.
-    git.run("config", "gc.auto", "0")
     isolated_gitdir = pathlib.Path(git.run("rev-parse", "--absolute-git-dir"))
     if not isolated_gitdir.joinpath("index").exists():
         git.run("read-tree", revision)
@@ -865,6 +915,20 @@ def _ensure_isolated_worktree(store, job, remote, revision, valid, suffix=""):
     }, sort_keys=True))
     return path
 
+
+def _fetch_source(recorded_workspace, repo):
+    """Pick a fetch source that still exists.
+
+    The recorded author workspace is temporary and is routinely reclaimed once
+    it is no longer needed. Publication used it unconditionally as its fetch
+    source, so a reclaimed workspace surfaced as FileNotFoundError and was
+    recorded as a provider route failure that stopped dispatch. A candidate
+    authored in a managed worktree already lives in the source repository's
+    shared object database, so that is the safe fallback.
+    """
+    if recorded_workspace and pathlib.Path(recorded_workspace).is_dir():
+        return recorded_workspace
+    return repo
 
 def create_workspace(store, job, remote, revision, valid, suffix=""):
     if shutil.disk_usage(store.root).free < store.meta("config")["min_free_bytes"]:
@@ -888,12 +952,9 @@ def create_workspace(store, job, remote, revision, valid, suffix=""):
     root.mkdir(exist_ok=False)
     git = Git(root, valid)
     git.run("init", "--quiet", "--template=")
-    git.run("config", "user.name", "OpenCode-RK Delivery")
-    git.run("config", "user.email", "delivery@localhost.invalid")
     git.run("config", "core.hooksPath", str(store.root / "empty-hooks"))
     git.run("fetch", "--quiet", "--no-tags", "--no-write-fetch-head", str(remote), revision)
     git.run("checkout", "--quiet", "--detach", revision)
-    git.run("config", "gc.auto", "0")
     (root / ".git" / "delivery-owner.json").write_text(json.dumps({"job": job["id"], "token": job["token"]}))
     return root
 
@@ -1437,7 +1498,7 @@ def publish(store, job, p, cfg, valid, logs):
         guards = checks(source, cfg["guard_checks"], cfg, valid, logs/"guards", cache_root=build_cache)
     except Failure as exc:
         raise Failure("canonical guard blocks publication: " + str(exc), "wait") from exc
-    workspace = create_workspace(store, job, p["workspace"], p["candidate"], valid)
+    workspace = create_workspace(store, job, _fetch_source(p.get("workspace"), repo), p["candidate"], valid)
     git = Git(workspace, valid)
     check_scope(git, p["base"], p["task"], cfg)
     with publication_lock(repo, job, valid):
