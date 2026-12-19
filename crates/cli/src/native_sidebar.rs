@@ -1150,6 +1150,10 @@ pub struct SidebarRow {
     pub role: Role,
     pub mcp_index: Option<usize>,
     pub mcp_toggle: bool,
+    /// Typed authority for the Todo disclosure (`todo.tsx:25-43`). Set only on
+    /// the heading of a list with more than two rows; text matching must never
+    /// confer click authority on a title, task, continuation, gap or footer.
+    pub todo_toggle: bool,
     /// Per-cell overrides for the cells upstream paints inside a narrower
     /// `<text>`/`<span>` (MCP dot, bold name, muted status, muted collapsed
     /// summary, faint/struck-through cancelled todo). Empty means the row is
@@ -1164,6 +1168,7 @@ impl SidebarRow {
             role,
             mcp_index: None,
             mcp_toggle: false,
+            todo_toggle: false,
             spans: Vec::new(),
         }
     }
@@ -1279,6 +1284,7 @@ impl<'a> Sidebar<'a> {
                 role: Role::SidebarHeading,
                 mcp_index: None,
                 mcp_toggle: mcp.collapsible(),
+                todo_toggle: false,
                 spans,
             }];
             if mcp.expanded() {
@@ -1289,6 +1295,7 @@ impl<'a> Sidebar<'a> {
                         role: item.status.row_role(),
                         mcp_index: Some(index),
                         mcp_toggle: false,
+                        todo_toggle: false,
                         spans,
                     });
                 }
@@ -1303,6 +1310,7 @@ impl<'a> Sidebar<'a> {
                 role: Role::SidebarHeading,
                 mcp_index: None,
                 mcp_toggle: false,
+                todo_toggle: todo.collapsible(),
                 spans,
             }];
             if todo.expanded() {
@@ -1464,6 +1472,89 @@ fn wrap_todo_row_spans(row: &TodoRow<'_>, width: usize) -> Vec<(String, Vec<Line
             (text, clamp_spans(&spans, width))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod todo_heading_tests {
+    use super::*;
+
+    fn mcp_items() -> [McpItem<'static>; 3] {
+        [
+            McpItem { name: "alpha", status: McpDisplayStatus::Connected, included: None },
+            McpItem { name: "beta", status: McpDisplayStatus::Disabled, included: None },
+            McpItem { name: "gamma", status: McpDisplayStatus::NeedsAuth, included: None },
+        ]
+    }
+
+    /// Typed disclosure authority is structural, never inferred from painted
+    /// text. A title/task that says `Todo`, MCP rows, continuations, gaps and
+    /// footer rows must all remain inert.
+    #[test]
+    fn todo_heading_is_the_only_typed_toggle_row() {
+        let todos = [
+            TodoRow {
+                content: "工作 🦀 e\u{301} alpha beta gamma delta epsilon zeta eta theta iota kappa",
+                status: TodoStatus::Pending,
+            },
+            TodoRow { content: "Second task", status: TodoStatus::InProgress },
+            TodoRow { content: "Third task", status: TodoStatus::Pending },
+        ];
+        let items = mcp_items();
+        let sidebar = Sidebar {
+            title: Some("Todo"),
+            mcp: Some(McpSection { items: &items, open: true }),
+            todo: Some(TodoSection { rows: &todos, open: false }),
+            footer: Some(Footer {
+                directory: "/projects/oc2",
+                branch: Some("main"),
+                hovered: false,
+            }),
+            onboarding: Some(Onboarding {
+                dismissed: false,
+                integrations_known: true,
+                connected_provider: false,
+            }),
+            ..Sidebar::default()
+        };
+        let rows = sidebar.render(content_width(SESSION_SIDEBAR_WIDTH), 60, 0);
+        let authorized: Vec<&SidebarRow> = rows.iter().filter(|row| row.todo_toggle).collect();
+        assert_eq!(authorized.len(), 1, "exactly one Todo heading owns the flag");
+        assert_eq!(authorized[0].text, "▶ Todo (3 remaining)");
+        assert!(!authorized[0].mcp_toggle);
+        assert!(rows.iter().any(|row| row.text == "Todo" && !row.todo_toggle));
+        assert!(rows.iter().any(|row| row.text.contains('▼') && row.mcp_toggle));
+        assert!(rows.iter().any(|row| row.text.contains("工作")));
+        assert!(rows.iter().any(|row| row.text.starts_with("    ")));
+        assert!(rows.iter().any(|row| row.text.is_empty()));
+        assert!(rows.iter().any(|row| row.text == "/projects/oc2:main"));
+        for row in rows {
+            assert_eq!(
+                row.todo_toggle,
+                row.text == "▶ Todo (3 remaining)",
+                "non-heading row inherited Todo authority: {:?}",
+                row.text
+            );
+        }
+    }
+
+    /// `todo.tsx:26/42` keeps <=2 rows visible and offers no disclosure arrow,
+    /// even when a collapsed flag was persisted from a previously longer list.
+    #[test]
+    fn todo_heading_has_no_toggle_authority_at_two_rows() {
+        let todos = [
+            TodoRow { content: "First", status: TodoStatus::Pending },
+            TodoRow { content: "Second", status: TodoStatus::Completed },
+        ];
+        let sidebar = Sidebar {
+            todo: Some(TodoSection { rows: &todos, open: false }),
+            ..Sidebar::default()
+        };
+        let rows = sidebar.render(content_width(SESSION_SIDEBAR_WIDTH), 20, 0);
+        assert_eq!(rows[1].text, "Todo");
+        assert!(rows.iter().all(|row| !row.todo_toggle));
+        assert!(rows.iter().any(|row| row.text == "[ ] First"));
+        assert!(rows.iter().any(|row| row.text == "[✓] Second"));
+    }
 }
 
 #[cfg(test)]

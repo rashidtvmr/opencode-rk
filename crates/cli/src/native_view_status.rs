@@ -739,6 +739,7 @@ struct SidebarRow {
     line: crate::native_ui_style::Line,
     mcp_index: Option<usize>,
     mcp_toggle: bool,
+    todo_toggle: bool,
     /// Per-cell overrides produced by `native_sidebar` (MCP dot/name/status,
     /// muted collapsed summaries, faint+struck-through cancelled todos),
     /// already clamped to the fitted row text.
@@ -919,6 +920,13 @@ impl StatusView {
             || self.todo_open.unwrap_or(true)
     }
 
+    /// Seed the persisted Todo disclosure before the first `apply_todos` ACK.
+    /// `None` preserves the upstream `initial: { open: true }` default; the
+    /// raw flag is retained across refreshes and <=2-row forced expansion.
+    pub fn set_todo_sidebar_open(&mut self, open: Option<bool>) {
+        self.todo_open = open;
+    }
+
     /// Scroll only the (unpinned) body; the title and footer stay pinned
     /// (`sidebar.tsx:32-76`). The offset is clamped to the real body overflow.
     pub fn scroll_sidebar(&mut self, lines: isize, height: usize) {
@@ -1053,6 +1061,7 @@ impl StatusView {
                         },
                         mcp_index: row.mcp_index,
                         mcp_toggle: row.mcp_toggle,
+                        todo_toggle: row.todo_toggle,
                         spans,
                     }
                 })
@@ -1252,6 +1261,22 @@ impl StatusView {
             McpSidebarHit::Server { name, included } => Some((name, included)),
             McpSidebarHit::Toggle => None,
         }
+    }
+
+    /// Resolve a painted row to Todo disclosure authority. Both conditions are
+    /// mandatory: the composed row carries the typed heading flag and the live
+    /// collection is still collapsible (>2). A <=2 list therefore publishes no
+    /// authority even if a collapsed flag persists from a longer list.
+    pub fn todo_sidebar_row_hit(&self, width: usize, height: usize, row: usize) -> Option<bool> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let rows = self.sidebar_rows(width, height);
+        let target = rows.get(row)?;
+        (target.todo_toggle
+            && self.todos.as_deref().map_or(0, |todos| todos.len())
+                > native_sidebar::COLLAPSE_THRESHOLD)
+        .then_some(true)
     }
 
     /// Optional context setters (confirmed values only, `None` => Unavailable).
@@ -3100,6 +3125,97 @@ mod mcp_sidebar_behavior_regression {
         assert_eq!(top.get(3).map(String::as_str), Some("▼ MCP"));
         assert_eq!(view.mcp_sidebar_row_hit(80, 5, 3), Some(McpSidebarHit::Toggle));
         assert_ne!(view.mcp_sidebar_row_hit(80, 5, 0), Some(McpSidebarHit::Toggle));
+    }
+}
+
+#[cfg(test)]
+mod todo_sidebar_behavior_regression {
+    use super::{McpSidebarHit, StatusView};
+    use serde_json::json;
+
+    fn todos(count: usize) -> serde_json::Value {
+        json!({"todos": (0..count).map(|index| json!({
+            "id": format!("t{index}"),
+            "content": if index == 0 {
+                "工作 🦀 e\u{301} alpha beta gamma delta epsilon zeta eta theta"
+            } else {
+                "Task"
+            },
+            "status": "pending",
+            "priority": "low"
+        })).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn todo_heading_row_hit_uses_typed_authority_not_text_collisions() {
+        let mut view = StatusView::default();
+        view.set_session_binding(
+            Some(opencode_rk_contracts::SessionId::new().to_string()),
+            Some("Todo".into()),
+            Some(0),
+        );
+        view.apply_todos(&todos(3)).unwrap();
+        view.apply_mcp(&json!({
+            "a":{"status":"connected"},
+            "b":{"status":"disabled"},
+            "c":{"status":"needs_auth"}
+        }))
+        .unwrap();
+        let rows = view.render_sidebar(38, 40);
+        let heading = rows
+            .iter()
+            .position(|row| row == "▼ Todo")
+            .expect("expanded Todo heading");
+        assert_eq!(view.todo_sidebar_row_hit(38, 40, heading), Some(true));
+        let title = rows.iter().position(|row| row == "Todo").unwrap();
+        let task = rows.iter().position(|row| row.contains("工作")).unwrap();
+        let mcp = rows
+            .iter()
+            .position(|row| row == "▼ MCP")
+            .expect("MCP heading");
+        assert_eq!(view.todo_sidebar_row_hit(38, 40, title), None);
+        assert_eq!(view.todo_sidebar_row_hit(38, 40, task), None);
+        assert_eq!(view.todo_sidebar_row_hit(38, 40, mcp), None);
+        assert_eq!(
+            view.mcp_sidebar_row_hit(38, 40, heading),
+            None,
+            "Todo heading never inherits MCP authority"
+        );
+        assert_eq!(
+            view.mcp_sidebar_row_hit(38, 40, mcp),
+            Some(McpSidebarHit::Toggle)
+        );
+    }
+
+    #[test]
+    fn todo_heading_persisted_collapse_survives_first_ack_and_small_list_negative() {
+        let mut view = StatusView::default();
+        view.set_todo_sidebar_open(Some(false));
+        view.apply_todos(&todos(3)).unwrap();
+        assert!(!view.todo_sidebar_open());
+        let rows = view.render_sidebar(38, 20);
+        let heading = rows
+            .iter()
+            .position(|row| row == "▶ Todo (3 remaining)")
+            .unwrap();
+        assert_eq!(view.todo_sidebar_row_hit(38, 20, heading), Some(true));
+
+        view.apply_todos(&todos(2)).unwrap();
+        assert!(view.todo_sidebar_open(), "<=2 rows stay expanded");
+        assert_eq!(view.todo_open, Some(false), "raw persisted flag survives");
+        let rows = view.render_sidebar(38, 20);
+        let heading = rows.iter().position(|row| row == "Todo").unwrap();
+        assert_eq!(view.todo_sidebar_row_hit(38, 20, heading), None);
+        assert!(!view.toggle_todo_sidebar(), "<=2 has no real toggle");
+
+        view.apply_todos(&todos(3)).unwrap();
+        assert!(!view.todo_sidebar_open(), "regrowth restores persisted collapse");
+        let rows = view.render_sidebar(38, 20);
+        let heading = rows
+            .iter()
+            .position(|row| row == "▶ Todo (3 remaining)")
+            .unwrap();
+        assert_eq!(view.todo_sidebar_row_hit(38, 20, heading), Some(true));
     }
 }
 

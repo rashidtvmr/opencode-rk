@@ -57,6 +57,11 @@ name = "ui_parity_harness"
 path = "tests/parity/ui_parity_harness.rs"
 required-features = ["native"]
 
+[[test]]
+name = "todo_sidebar_installed_pty"
+path = "tests/todo_sidebar_installed_pty.rs"
+required-features = ["native"]
+
 [dev-dependencies]
 opencode-rk-opentui-bridge = { path = "../opentui-bridge", features = ["native"] }
 serde_json = "1"

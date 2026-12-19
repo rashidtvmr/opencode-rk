@@ -362,6 +362,9 @@ pub struct NativeView {
     frame_busy: bool,
     mcp_hit: Vec<(String, bool, u16, u16, u16)>,
     mcp_toggle_hit: Option<(u16, u16, u16)>,
+    /// Absolute hit rect `(left, top, display_cells)` of the painted collapsible
+    /// Todo heading. Published only while the Sidebar owns the right pane.
+    todo_toggle_hit: Option<(u16, u16, u16)>,
     /// SIDE-12: absolute hit rect (left, top, width) of the painted
     /// getting-started dismiss row, published only while the onboarding box
     /// shows. Invalidated on any scroll/resize/route change exactly like
@@ -1059,6 +1062,351 @@ mod page_spacing_tests {
 }
 
 #[cfg(test)]
+mod todo_hit_tests {
+    use super::*;
+    use crate::native_tabs::{TabOrientation, TabReservation};
+    use serde_json::{json, Value};
+
+    fn todo_snapshot(count: usize) -> Value {
+        json!({"todos": (0..count).map(|index| json!({
+            "id": format!("t{index}"),
+            "content": match index {
+                0 => "工作 🦀 e\u{301} alpha beta gamma delta epsilon zeta eta theta iota kappa",
+                1 => "Second task",
+                _ => "Third task",
+            },
+            "status": "pending",
+            "priority": "low"
+        })).collect::<Vec<_>>()})
+    }
+
+    fn todo_view(cols: u16, rows: u16) -> NativeView {
+        let mut view = NativeView::new(cols, rows);
+        view.set_session_route(true);
+        view.apply_todos(&todo_snapshot(3)).unwrap();
+        view
+    }
+
+    fn heading_row(frame: &[String]) -> u16 {
+        frame
+            .iter()
+            .position(|line| line.contains("▼ Todo"))
+            .expect("painted expanded Todo heading") as u16
+    }
+
+    fn painted_cells(frame: &[String], y: u16, left: u16, width: u16) -> String {
+        let mut text = String::new();
+        crate::native_view_layout::visit_cells(&frame[usize::from(y)], u16::MAX, |x, glyph, _| {
+            if x >= left && x < left.saturating_add(width) {
+                text.push_str(glyph);
+            }
+        });
+        text
+    }
+
+    #[test]
+    fn todo_hit_uses_painted_origin_display_width_and_one_horizontal_y_shift() {
+        let mut view = todo_view(148, 30);
+        view.set_tab_reservation(TabReservation::for_view(
+            TabOrientation::Horizontal,
+            148,
+            30,
+        ));
+        let frame = view.render("draft", &[], false, &[]);
+        let y = heading_row(&frame);
+        let (left, top, width) = view.todo_toggle_hit().expect("Todo hit");
+        assert_eq!(left, view.presentation().sidebar_offset.unwrap() + 2);
+        assert_eq!(top, y, "horizontal tab Y shift is applied exactly once");
+        assert_eq!(top, view.tab_reservation().y_offset() + 1);
+        assert_eq!(width, crate::native_sidebar::cell_width("▼ Todo") as u16);
+        assert_eq!(painted_cells(&frame, top, left, width), "▼ Todo");
+        assert!(!view.todo_sidebar_toggle_action(left.saturating_sub(1), top));
+        assert!(!view.todo_sidebar_toggle_action(left.saturating_add(width), top));
+        assert!(!view.todo_sidebar_toggle_action(left, top.saturating_sub(1)));
+        assert!(view.todo_sidebar_toggle_action(left, top));
+        assert!(!view.todo_sidebar_open());
+        assert!(view.todo_toggle_hit().is_none(), "real toggle retracts stale geometry");
+    }
+
+    #[test]
+    fn todo_hit_vertical_rail_x_is_not_shifted_twice_and_frame_inset_is_real() {
+        let mut view = todo_view(180, 32);
+        view.set_tab_reservation(TabReservation::for_view(
+            TabOrientation::Vertical,
+            180,
+            32,
+        ));
+        let frame = view.render("draft", &[], false, &[]);
+        let y = heading_row(&frame);
+        let (left, top, width) = view.todo_toggle_hit().expect("Todo hit");
+        assert_eq!(left, view.presentation().sidebar_offset.unwrap() + 2);
+        assert_eq!(top, y);
+        assert_eq!(painted_cells(&frame, top, left, width), "▼ Todo");
+        assert!(view.todo_sidebar_toggle_action(left, top));
+
+        let mut framed = todo_view(148, 30);
+        framed.set_box_appearance(crate::native_box_style::BoxAppearance {
+            preset: crate::native_box_style::RadiusPreset::IosSquircle,
+            ..Default::default()
+        });
+        framed.set_tab_reservation(TabReservation::for_view(
+            TabOrientation::Horizontal,
+            148,
+            30,
+        ));
+        let frame = framed.render("draft", &[], false, &[]);
+        let y = heading_row(&frame);
+        let (left, top, width) = framed.todo_toggle_hit().expect("framed Todo hit");
+        assert_eq!(top, y);
+        assert_eq!(painted_cells(&frame, top, left, width), "▼ Todo");
+        assert_eq!(
+            left,
+            framed.presentation().sidebar_offset.unwrap() + 3,
+            "border plus the two-cell painted sidebar prefix"
+        );
+        assert!(framed.todo_sidebar_toggle_action(left, top));
+    }
+
+    #[test]
+    fn todo_hit_drawer_uses_absolute_pane_origin_after_the_tab_shell() {
+        for (orientation, cols, rail_width) in [
+            (TabOrientation::Horizontal, 120, 42),
+            (TabOrientation::Vertical, 150, 42),
+        ] {
+            let mut view = NativeView::new(cols, 32);
+            view.set_session_route(true);
+            view.set_tab_reservation(TabReservation::for_view_with_width(
+                orientation,
+                cols,
+                32,
+                rail_width,
+            ));
+            view.toggle_sidebar(); // narrow drawer, rather than the auto dock
+            view.apply_todos(&todo_snapshot(3)).unwrap();
+            let frame = view.render("draft", &[], false, &[]);
+            let y = heading_row(&frame);
+            let (left, top, width) = view.todo_toggle_hit().expect("drawer Todo hit");
+            assert_eq!(left, view.presentation().sidebar_offset.unwrap() + 2);
+            assert_eq!(top, y, "final shell translation matches the painted drawer");
+            assert_eq!(painted_cells(&frame, top, left, width), "▼ Todo");
+            assert!(view.todo_sidebar_toggle_action(left, top));
+        }
+    }
+
+    #[test]
+    fn todo_hit_coordinates_survive_cjk_emoji_combining_and_sgr_content() {
+        let mut view = NativeView::new(160, 34);
+        view.set_session_route(true);
+        view.set_session_binding(
+            Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into()),
+            Some("\u{1b}[31m工作 🦀 e\u{301}\u{1b}[0m".into()),
+            Some(0),
+        );
+        view.apply_mcp(&json!({
+            "服务🦀e\u{301}": {"status":"connected"},
+            "beta": {"status":"disabled"},
+            "gamma": {"status":"needs_auth"}
+        }))
+        .unwrap();
+        view.apply_todos(&todo_snapshot(3)).unwrap();
+        let frame = view.render("draft", &[], false, &[]);
+        assert!(frame.iter().all(|line| !line.contains('\u{1b}')));
+        let y = heading_row(&frame);
+        let (left, top, width) = view.todo_toggle_hit().expect("Unicode Todo hit");
+        assert_eq!(top, y);
+        assert_eq!(left, view.presentation().sidebar_offset.unwrap() + 2);
+        assert_eq!(width, 6, "arrow + gap + four ASCII Todo cells");
+        assert_eq!(painted_cells(&frame, top, left, width), "▼ Todo");
+        assert!(view.todo_sidebar_toggle_action(left.saturating_add(5), top));
+    }
+
+    #[test]
+    fn todo_hit_excludes_scrollbar_track_and_diff_panel_authority() {
+        let mut view = todo_view(148, 30);
+        view.set_tab_reservation(TabReservation::for_view(
+            TabOrientation::Horizontal,
+            148,
+            30,
+        ));
+        view.apply_todos(&todo_snapshot(100)).unwrap();
+        let frame = view.render("draft", &[], false, &[]);
+        let (left, top, width) = view.todo_toggle_hit().expect("Todo hit");
+        let bar = view.sidebar_scrollbar().expect("overflowing body scrollbar");
+        assert_eq!(bar.y, top, "the track shares the final horizontal-tab Y shift");
+        assert!(left.saturating_add(width) <= bar.x, "heading bounds stop before the track");
+        assert!(!view.todo_sidebar_toggle_action(bar.x, bar.y));
+
+        view.toggle_diff_panel(Some("diff --git a/x b/x\n".into()), false);
+        assert!(view.todo_toggle_hit().is_none());
+        assert!(!view.todo_sidebar_toggle_action(left, top));
+        let frame = view.render("draft", &[], false, &[]);
+        assert!(view.todo_toggle_hit().is_none(), "diff panel never publishes Sidebar authority");
+        assert!(frame.iter().any(|line| line.contains("diff --git")));
+        view.close_diff_panel();
+        assert!(view.todo_toggle_hit().is_none());
+        view.render("draft", &[], false, &[]);
+        assert!(view.todo_toggle_hit().is_some());
+    }
+
+    #[test]
+    fn todo_hit_is_invalidated_by_every_sidebar_reflow_producer() {
+        let producers: &[(&str, fn(&mut NativeView))] = &[
+            ("resize", |view| view.resize(160, 30)),
+            ("tab reservation", |view| {
+                view.set_tab_reservation(TabReservation::for_view(
+                    TabOrientation::Horizontal,
+                    148,
+                    30,
+                ));
+            }),
+            ("vertical tab width", |view| {
+                view.set_tab_reservation(TabReservation::for_view_with_width(
+                    TabOrientation::Vertical,
+                    148,
+                    30,
+                    64,
+                ));
+            }),
+            ("appearance", |view| {
+                view.set_box_appearance(crate::native_box_style::BoxAppearance {
+                    preset: crate::native_box_style::RadiusPreset::IosSquircle,
+                    ..Default::default()
+                });
+            }),
+            ("route", |view| view.set_session_route(false)),
+            ("session binding", |view| {
+                view.set_session_binding(
+                    Some("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into()),
+                    Some("Other".into()),
+                    Some(0),
+                );
+            }),
+            ("bare session", |view| view.set_session(None)),
+            ("sidebar hidden", |view| view.set_sidebar_hidden(true)),
+            ("sidebar toggle", |view| view.toggle_sidebar()),
+            ("diff visibility", |view| {
+                view.toggle_diff_panel(Some("patch".into()), false);
+            }),
+            ("todo apply", |view| {
+                view.apply_todos(&todo_snapshot(4)).unwrap();
+            }),
+            ("todo apply error", |view| {
+                view.apply_todos(&json!({"todos": null})).unwrap_err();
+            }),
+            ("todo error", |view| view.set_todos_error("refresh failed")),
+            ("mcp apply", |view| {
+                view.apply_mcp(&json!({"a":{"status":"connected"}})).unwrap();
+            }),
+            ("mcp apply error", |view| {
+                view.apply_mcp(&json!([])).unwrap_err();
+            }),
+            ("context", |view| view.set_context_window(Some(100_000))),
+            ("render context", |view| view.set_render_context_window(Some(100_000))),
+            ("usage", |view| view.set_usage(10, 20, None, None)),
+            ("limit", |view| {
+                view.set_limit(Some(
+                    crate::native_view_status::native_sidebar::LimitSection::new(
+                        1.0,
+                        crate::native_view_status::native_sidebar::UsageLevel::Plenty,
+                    ),
+                ));
+            }),
+            ("location", |view| {
+                view.set_sidebar_location(Some("/projects/oc2".into()), Some("main".into()));
+            }),
+            ("onboarding", |view| {
+                view.set_onboarding(Some(
+                    crate::native_view_status::native_sidebar::Onboarding {
+                        dismissed: false,
+                        integrations_known: true,
+                        connected_provider: false,
+                    },
+                ));
+            }),
+            ("cost", |view| view.set_cost(Some(1.25))),
+            ("usage classes", |view| {
+                view.set_usage_classes(Some(
+                    crate::native_view_status::native_sidebar::UsageClasses::default(),
+                ));
+            }),
+            ("session location", |view| view.set_session_location_missing(true)),
+            ("title state", |view| view.set_title_state(true, false)),
+            ("todo seed", |view| view.set_todo_sidebar_open(Some(false))),
+        ];
+        for (name, produce) in producers {
+            let mut view = todo_view(148, 30);
+            view.render("draft", &[], false, &[]);
+            assert!(view.todo_toggle_hit().is_some(), "{name}: setup");
+            produce(&mut view);
+            assert!(view.todo_toggle_hit().is_none(), "{name}: stale hit survived");
+        }
+
+        let mut scrolled = todo_view(148, 30);
+        scrolled.apply_todos(&todo_snapshot(100)).unwrap();
+        scrolled.render("draft", &[], false, &[]);
+        assert!(scrolled.todo_toggle_hit().is_some());
+        let left = scrolled.presentation().sidebar_offset.unwrap() + 3;
+        assert!(scrolled.scroll_sidebar_at(left, 2, 3));
+        assert!(scrolled.todo_toggle_hit().is_none(), "scroll retained stale geometry");
+    }
+
+    #[test]
+    fn todo_hit_small_list_is_negative_and_regrowth_requires_a_real_toggle() {
+        let mut view = todo_view(148, 30);
+        view.apply_todos(&todo_snapshot(2)).unwrap();
+        view.set_todo_sidebar_open(Some(false));
+        let frame = view.render("draft", &[], false, &[]);
+        assert!(frame.iter().any(|line| line.contains("Todo")));
+        assert!(view.todo_toggle_hit().is_none());
+        assert!(!view.todo_sidebar_toggle_action(120, 3));
+        assert!(view.todo_sidebar_open(), "<=2 rows remain visible");
+
+        view.apply_todos(&todo_snapshot(3)).unwrap();
+        view.render("draft", &[], false, &[]);
+        let (left, top, _) = view.todo_toggle_hit().expect("regrown heading authority");
+        assert!(!view.todo_sidebar_open());
+        assert!(view.todo_sidebar_toggle_action(left, top));
+        assert!(view.todo_sidebar_open());
+        assert!(!view.todo_sidebar_toggle_action(left, top), "no second state change");
+    }
+
+    #[test]
+    fn todo_hit_and_current_mcp_dialog_action_remain_independent() {
+        let mut view = todo_view(148, 30);
+        view.apply_mcp(&json!({
+            "status": {
+                "alpha":{"status":"connected"},
+                "beta":{"status":"disabled"},
+                "gamma":{"status":"needs_auth"}
+            },
+            "included": {"alpha":true,"beta":true,"gamma":false}
+        }))
+        .unwrap();
+        let frame = view.render("draft", &[], false, &[]);
+        let mcp_y = frame
+            .iter()
+            .position(|line| line.contains("• alpha"))
+            .unwrap() as u16;
+        let mcp_x = view.presentation().sidebar_offset.unwrap() + 3;
+        let name = view.mcp_sidebar_action(mcp_x, mcp_y).expect("MCP row authority").0;
+        let (left, top, _) = view.todo_toggle_hit().expect("Todo heading authority");
+        view.mcp_dialog_open(&name, false).unwrap();
+        assert_eq!(
+            view.dialogs.open_kind(),
+            Some(crate::native_view_dialogs::DialogKind::Mcp)
+        );
+        assert!(!view.todo_sidebar_toggle_action(left, top), "modal owns the press");
+        assert!(view.todo_sidebar_open(), "MCP dialog does not toggle Todo");
+        view.dialogs.close();
+
+        assert!(view.todo_sidebar_toggle_action(left, top));
+        assert!(!view.todo_sidebar_open());
+        assert!(view.mcp_sidebar_open(), "Todo toggle does not collapse MCP");
+        assert!(!view.dialogs.is_open(), "Todo heading never opens DialogMcp");
+    }
+}
+
+#[cfg(test)]
 mod native_home_feedback_tests {
     use super::*;
     #[test]
@@ -1504,6 +1852,7 @@ impl NativeView {
             frame_busy: false,
             mcp_hit: Vec::new(),
             mcp_toggle_hit: None,
+            todo_toggle_hit: None,
             onboarding_dismiss_hit: None,
             footer_hit: None,
             sidebar_content_height: 0,
@@ -1518,7 +1867,7 @@ impl NativeView {
     pub fn set_tab_reservation(&mut self, reservation: TabReservation) {
         if self.tab_reservation != reservation {
             self.mcp_hit.clear();
-            self.mcp_toggle_hit = None;
+            self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
             self.onboarding_dismiss_hit = None;
             self.footer_hit = None;
             self.context_usage_hit = None;
@@ -1546,7 +1895,7 @@ impl NativeView {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         self.footer_hit = None;
         self.context_usage_hit = None;
@@ -1565,6 +1914,7 @@ impl NativeView {
     }
 
     pub fn set_context_window(&mut self, window: Option<u64>) {
+        self.todo_toggle_hit = None;
         self.context_window = window;
         // The selected model is display state, not usage authority. A late
         // context-window call records the window for the next `set_usage`, but
@@ -1578,11 +1928,13 @@ impl NativeView {
     /// (`packages/tui/src/util/session.ts:46-66` `contextUsage`). The frame's
     /// `selected` model is display state, not usage authority.
     pub fn set_render_context_window(&mut self, window: Option<u64>) {
+        self.todo_toggle_hit = None;
         self.status.set_render_context_window(window);
     }
 
     /// Update the sidebar's selected-model allowance projection.
     pub fn set_limit(&mut self, limit: Option<crate::native_view_status::native_sidebar::LimitSection>) {
+        self.todo_toggle_hit = None;
         self.status.set_limit(limit);
     }
     /// Display-only setter retained for test/legacy callers. New production
@@ -1610,6 +1962,7 @@ impl NativeView {
         reasoning: Option<u64>,
         window: Option<u64>,
     ) {
+        self.todo_toggle_hit = None;
         self.status.set_usage(input, output, cached, reasoning, window);
     }
 
@@ -1635,6 +1988,7 @@ impl NativeView {
     /// when a producer confirmed it. `None` hides the pinned footer instead of
     /// reusing another session's or the Home workspace's path.
     pub fn set_sidebar_location(&mut self, directory: Option<String>, branch: Option<String>) {
+        self.todo_toggle_hit = None;
         self.status.set_working_directory(directory, branch);
     }
 
@@ -1728,6 +2082,7 @@ impl NativeView {
         &mut self,
         onboarding: Option<crate::native_view_status::native_sidebar::Onboarding>,
     ) {
+        self.todo_toggle_hit = None;
         self.status.set_onboarding(onboarding);
     }
 
@@ -2183,6 +2538,7 @@ impl NativeView {
     /// Confirmed session cost in USD, surfaced by the right-footer status list
     /// (`footer.tsx:38-46`). `None`/zero hides the money row.
     pub fn set_cost(&mut self, cost: Option<f64>) {
+        self.todo_toggle_hit = None;
         self.status.set_cost(cost);
     }
 
@@ -2193,6 +2549,7 @@ impl NativeView {
         &mut self,
         classes: Option<crate::native_view_status::native_sidebar::UsageClasses>,
     ) {
+        self.todo_toggle_hit = None;
         self.status.set_usage_classes(classes);
     }
 
@@ -3151,7 +3508,7 @@ impl NativeView {
     pub fn set_box_appearance(&mut self, appearance: crate::native_box_style::BoxAppearance) {
         if self.box_appearance != appearance {
             self.mcp_hit.clear();
-            self.mcp_toggle_hit = None;
+            self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
             self.onboarding_dismiss_hit = None;
             self.footer_hit = None;
         }
@@ -3161,7 +3518,7 @@ impl NativeView {
     pub fn set_session_route(&mut self, session_route: bool) {
         if self.session_route != session_route {
             self.mcp_hit.clear();
-            self.mcp_toggle_hit = None;
+            self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
             self.onboarding_dismiss_hit = None;
             self.footer_hit = None;
             self.context_usage_hit = None;
@@ -3183,7 +3540,7 @@ impl NativeView {
     /// Toggle the optional wide sidebar (`session.sidebar.toggle`).
     pub fn toggle_sidebar(&mut self) {
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         self.footer_hit = None;
         self.live_footer_hit = None;
@@ -3195,7 +3552,7 @@ impl NativeView {
     /// Force the sidebar hidden/shown. Hidden wins over the wide auto rule.
     pub fn set_sidebar_hidden(&mut self, hidden: bool) {
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         self.footer_hit = None;
         self.live_footer_hit = None;
@@ -3243,10 +3600,12 @@ impl NativeView {
 
     /// Toggle the live `/diff` right panel (`diff-viewer.tsx:1326-1336`).
     pub fn toggle_diff_panel(&mut self, patch: Option<String>, fullscreen_requested: bool) -> bool {
+        self.todo_toggle_hit = None;
         self.diff_panel.toggle(patch, fullscreen_requested)
     }
 
     pub fn close_diff_panel(&mut self) {
+        self.todo_toggle_hit = None;
         self.diff_panel.close();
     }
 
@@ -3319,7 +3678,7 @@ impl NativeView {
     pub fn set_parent_session(&mut self, parent_session: bool) {
         if self.parent_session != parent_session {
             self.mcp_hit.clear();
-            self.mcp_toggle_hit = None;
+            self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
             self.onboarding_dismiss_hit = None;
             self.footer_hit = None;
             self.live_footer_hit = None;
@@ -3412,6 +3771,21 @@ impl NativeView {
             && !self.parent_session
             && self.layout.rows >= 2
             && (self.sidebar_open || (!self.sidebar_hidden && self.sidebar_wide()))
+    }
+
+    /// The one right-pane authority shared by geometry, painting and pointer
+    /// publication. A live diff panel always wins over the Sidebar.
+    fn sidebar_right_pane(&self) -> RightPane {
+        if self.diff_panel.open {
+            RightPane::Panel
+        } else {
+            crate::native_view_layout::right_pane(
+                false,
+                self.sidebar_open,
+                self.sidebar_visible(),
+                false,
+            )
+        }
     }
 
     /// LAY-08: the sidebar is shown as a narrow OVERLAY (visible, but the
@@ -3680,6 +4054,7 @@ impl NativeView {
     /// refresh, so a route restored without a fresh bind cannot keep a stale
     /// value. `false` by default keeps Home and the initial frame unchanged.
     pub fn set_session_location_missing(&mut self, missing: bool) {
+        self.todo_toggle_hit = None;
         self.session_location_missing = missing;
     }
 
@@ -3819,6 +4194,7 @@ impl NativeView {
     }
 
     pub fn set_session(&mut self, session: Option<String>) {
+        self.todo_toggle_hit = None;
         self.status.set_session(session);
     }
 
@@ -3843,6 +4219,7 @@ impl NativeView {
         title: Option<String>,
         message_count: Option<usize>,
     ) {
+        self.todo_toggle_hit = None;
         if self.status.session_id() != session.as_deref() {
             self.status.clear_usage();
             self.status.clear_mcp_inclusion();
@@ -3863,6 +4240,7 @@ impl NativeView {
     /// animations off, else BOLD (`routes/session/sidebar.tsx:33-45`). See
     /// [`crate::native_view_status::StatusView::set_title_state`].
     pub fn set_title_state(&mut self, pending: bool, animations: bool) {
+        self.todo_toggle_hit = None;
         self.status.set_title_state(pending, animations);
     }
 
@@ -3938,11 +4316,14 @@ impl NativeView {
 
     /// Backend MCP snapshot (`GET /api/mcp`) projected into the right pane.
     pub fn apply_mcp(&mut self, value: &Value) -> Result<(), String> {
-        self.status.apply_mcp(value)?;
+        // Both accepted and rejected snapshots are reflow producers: a rejected
+        // snapshot marks the section stale, and either path requires fresh
+        // painted pointer geometry before the next click.
         self.mcp_hit.clear();
         self.mcp_toggle_hit = None;
+        self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
-        Ok(())
+        self.status.apply_mcp(value)
     }
 
     /// SIDE-09: seed the MCP sidebar disclosure from the persisted plugin store
@@ -3951,6 +4332,20 @@ impl NativeView {
     /// `set_mcp_sidebar_open`). `None` keeps the upstream `open: true` default.
     pub fn set_mcp_sidebar_open(&mut self, open: Option<bool>) {
         self.status.set_mcp_sidebar_open(open);
+        self.todo_toggle_hit = None;
+    }
+
+    /// Seed the persisted Todo disclosure before the first Todo refresh. The
+    /// raw flag survives <=2 forced expansion and later regrowth.
+    pub fn set_todo_sidebar_open(&mut self, open: Option<bool>) {
+        self.status.set_todo_sidebar_open(open);
+        self.todo_toggle_hit = None;
+    }
+
+    /// Current effective Todo disclosure (<=2 rows are always expanded).
+    #[must_use]
+    pub fn todo_sidebar_open(&self) -> bool {
+        self.status.todo_sidebar_open()
     }
 
     /// SIDE-09: current MCP sidebar disclosure. The mouse toggle handler reads
@@ -3965,7 +4360,7 @@ impl NativeView {
     pub fn apply_todos(&mut self, value: &Value) -> Result<(), String> {
         let result = self.status.apply_todos(value);
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         result
     }
@@ -3973,7 +4368,7 @@ impl NativeView {
     pub fn set_todos_error(&mut self, reason: &str) {
         self.status.set_todos_error(reason);
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
     }
 
@@ -3982,7 +4377,48 @@ impl NativeView {
         let Some((left, top, width)) = self.mcp_toggle_hit else { return false; };
         if x < left || x >= left.saturating_add(width) || y != top { return false; }
         if !self.status.toggle_mcp_sidebar() { return false; }
-        self.mcp_hit.clear(); self.mcp_toggle_hit = None; self.onboarding_dismiss_hit = None; true
+        self.mcp_hit.clear(); self.mcp_toggle_hit = None; self.todo_toggle_hit = None; self.onboarding_dismiss_hit = None; true
+    }
+
+    /// Hit rectangle of the Todo heading from the last painted frame, if any.
+    #[must_use]
+    pub fn todo_toggle_hit(&self) -> Option<(u16, u16, u16)> {
+        self.todo_toggle_hit
+    }
+
+    /// Toggle Todo only on an unmodified press inside the exact painted heading
+    /// bounds and only when the live >2-row state really changes. The caller
+    /// owns event-kind/modifier gating and persistence of the resulting state.
+    pub fn todo_sidebar_toggle_action(&mut self, x: u16, y: u16) -> bool {
+        if self.sidebar_right_pane() != RightPane::Sidebar
+            || self.presentation().sidebar_offset.is_none()
+            || self.dialogs.is_open()
+            || self.command_palette_open()
+        {
+            return false;
+        }
+        let Some((left, top, width)) = self.todo_toggle_hit else {
+            return false;
+        };
+        if width == 0 || x < left || x >= left.saturating_add(width) || y != top {
+            return false;
+        }
+        // The absolute scrollbar is a separate pointer surface. Even a stale
+        // or malformed heading rect must never authorize a press on its track.
+        if self.sidebar_scrollbar.is_some_and(|bar| {
+            x == bar.x && y >= bar.y && y < bar.y.saturating_add(bar.height)
+        }) {
+            return false;
+        }
+        if !self.status.toggle_todo_sidebar() {
+            return false;
+        }
+        self.mcp_hit.clear();
+        self.mcp_toggle_hit = None;
+        self.todo_toggle_hit = None;
+        self.onboarding_dismiss_hit = None;
+        self.footer_hit = None;
+        true
     }
 
     /// SIDE-12: the getting-started `✕` (`footer.tsx:44-49`, the `onMouseUp`
@@ -3997,7 +4433,7 @@ impl NativeView {
         if x < left || x >= left.saturating_add(width) || y != top { return false; }
         let dismissed = self.status.dismiss_onboarding();
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         dismissed
     }
@@ -4256,7 +4692,7 @@ impl NativeView {
         self.status
             .scroll_sidebar(lines, self.sidebar_content_height);
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         self.footer_hit = None;
         true
@@ -4995,6 +5431,7 @@ impl NativeView {
         // never be a stale title or count on a new id (a bind whose
         // listing title is unusable keeps the id and confirmed count with
         // no live claim).
+        self.todo_toggle_hit = None;
         self.status
             .set_session_binding(Some(target.clone()), bound_title, Some(confirmed_count));
         transcript.clear();
@@ -5134,6 +5571,8 @@ impl NativeView {
         self.chat_markdown_spans.clear();
         self.transcript_scrollbar = None;
         self.sidebar_scrollbar = None;
+        self.mcp_toggle_hit = None;
+        self.todo_toggle_hit = None;
         self.chat.set_markdown_mode(self.markdown_mode);
         self.chat.set_terminal_width(self.layout.cols);
         self.chat.set_terminal_height(self.layout.rows);
@@ -5805,14 +6244,18 @@ impl NativeView {
             Vec::new()
         };
         self.mcp_hit.clear();
-        self.mcp_toggle_hit = None;
+        self.mcp_toggle_hit = None; self.todo_toggle_hit = None;
         self.onboarding_dismiss_hit = None;
         self.footer_hit = None;
         let mut sidebar: Vec<String> = sidebar_styled
             .iter()
             .map(|line| padded(&line.text, presentation.sidebar_width))
             .collect();
-        let mut sidebar_inset = 2;
+        // `padded` is also used before a frame is composed, so its left inset
+        // remains part of the painted row. Pointer/region geometry must include
+        // that real prefix rather than assuming the frame starts at the text.
+        let sidebar_padding = (presentation.sidebar_width / 2).min(2);
+        let mut sidebar_inset = sidebar_padding;
         let mut sidebar_top = 0;
         let mut sidebar_text_width = presentation.sidebar_width.saturating_sub(3);
         let mut sidebar_frame_painted = false;
@@ -5862,13 +6305,16 @@ impl NativeView {
                     pad,
                 )
                 .expect("BoxGeometry::framed guarantees minimum TextFrame width");
-                sidebar_inset = geometry.x.saturating_add(1 + pad as u16);
+                sidebar_inset = geometry
+                    .x
+                    .saturating_add(1 + pad as u16)
+                    .saturating_add(sidebar_padding);
                 sidebar_top = geometry.y;
                 let text_width = geometry
                     .text_area()
                     .map(|(_, _, width, _)| width)
                     .unwrap_or(0);
-                sidebar_text_width = text_width;
+                sidebar_text_width = text_width.saturating_sub(sidebar_padding);
                 sidebar_frame_painted = true;
                 let mut framed = vec![frame.edge(false)];
                 // The box owns the full component height, even when the
@@ -5899,16 +6345,7 @@ impl NativeView {
         // the upstream `session.panel`: the real panel (`/diff`) owns its own
         // branch above, so the dock never suppresses sidebar painting. Pass
         // the real panel fact (`false` here), never `dock_open()`.
-        let right_pane = if self.diff_panel.open {
-            RightPane::Panel
-        } else {
-            crate::native_view_layout::right_pane(
-                false,
-                self.sidebar_open,
-                self.sidebar_visible(),
-                false,
-            )
-        };
+        let right_pane = self.sidebar_right_pane();
         let sidebar_painted = right_pane == RightPane::Sidebar;
         if let Some(left) = presentation.sidebar_offset.filter(|_| sidebar_painted) {
             // Do not publish regions for a frame that failed closed. For a
@@ -5973,6 +6410,25 @@ impl NativeView {
                 });
                 if matches!(self.status.mcp_sidebar_row_hit(38, self.sidebar_content_height, index), Some(crate::native_view_status::McpSidebarHit::Toggle)) {
                     self.mcp_toggle_hit = Some((left.saturating_add(sidebar_inset), if sidebar_frame_painted { sidebar_top.saturating_add(1).saturating_add(index as u16) } else { index as u16 }, sidebar_text_width));
+                }
+                if self.status.todo_sidebar_row_hit(38, self.sidebar_content_height, index) == Some(true) {
+                    // Publish the cells the heading actually paints, not the
+                    // whole content box. This keeps the absolute scrollbar track
+                    // outside the hit rect and measures Unicode/SGR through the
+                    // same display-cell scanner as the frame.
+                    let heading_cells = crate::native_sidebar::cell_width(&sidebar_styled[index].text)
+                        .min(usize::from(sidebar_text_width));
+                    if heading_cells > 0 {
+                        self.todo_toggle_hit = Some((
+                            left.saturating_add(sidebar_inset),
+                            if sidebar_frame_painted {
+                                sidebar_top.saturating_add(1).saturating_add(index as u16)
+                            } else {
+                                index as u16
+                            },
+                            heading_cells as u16,
+                        ));
+                    }
                 }
                 // SIDE-12: publish the getting-started `✕` hit rect only while
                 // the box is actually showing, so a press can dismiss it
@@ -6139,8 +6595,20 @@ impl NativeView {
             if let Some((_, ref mut top, _)) = self.mcp_toggle_hit {
                 *top = top.saturating_add(self.tab_reservation.y_offset());
             }
+            if let Some((_, ref mut top, _)) = self.todo_toggle_hit {
+                // Sidebar X is already absolute (including a vertical rail),
+                // but row indices above are pane-local. Apply the final
+                // horizontal-tab Y shift exactly once, never an X shift here.
+                *top = top.saturating_add(self.tab_reservation.y_offset());
+            }
             if let Some(scrollbar) = self.transcript_scrollbar.as_mut() {
                 scrollbar.x = scrollbar.x.saturating_add(self.tab_reservation.x_offset());
+                scrollbar.y = scrollbar.y.saturating_add(self.tab_reservation.y_offset());
+            }
+            if let Some(scrollbar) = self.sidebar_scrollbar.as_mut() {
+                // Like the Todo hit rect, the sidebar bar is pane-local until
+                // this final shell translation. Its X is already absolute; only
+                // the horizontal tab strip moves it down one row.
                 scrollbar.y = scrollbar.y.saturating_add(self.tab_reservation.y_offset());
             }
         }

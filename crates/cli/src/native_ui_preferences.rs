@@ -26,10 +26,14 @@ const MAX_TAB_TITLE_BYTES: usize = 200;
 /// Persisted MCP sidebar disclosure key (SIDE-09). Upstream namespaces every
 /// plugin store as `plugin.${input.id}.${key}` (`plugin/api.tsx:201`) with
 /// `id = "opencode.sidebar.mcp"` (`sidebar/mcp.tsx:96`) and `key = "view"`
-/// (`sidebar/mcp.tsx:6`), and the value shape is `{ open: bool }`. A bare
-/// `"view"` key would collide with `feature-plugins/sidebar/todo.tsx:7`,
-/// which stores `view` on its own `opencode.sidebar.todo` namespace.
+/// (`sidebar/mcp.tsx:6`), and the value shape is `{ open: bool }`. MCP and Todo
+/// both define a local `view` key, so the plugin-id namespace is mandatory to
+/// keep their independent disclosure states from colliding.
 const MCP_SIDEBAR_VIEW_KEY: &str = "plugin.opencode.sidebar.mcp.view";
+/// Persisted Todo sidebar disclosure (`todo.tsx:7/25-31`), namespaced by
+/// `plugin.${input.id}.${key}` with `id = "opencode.sidebar.todo"` and
+/// `key = "view"`. The value shape is exactly `{ open: bool }`.
+const TODO_SIDEBAR_VIEW_KEY: &str = "plugin.opencode.sidebar.todo.view";
 /// THEME-13: state key storing the last usable `system` terminal palette in
 /// the same `kv.json` object as `theme_mode` (foreground/background + up to
 /// 16 indexed slots, alpha preserved).
@@ -407,6 +411,9 @@ pub struct UiPreferences {
     /// means never persisted, so the caller keeps the upstream default
     /// `open: true`; `Some(bool)` seeds the view before the first `apply_mcp`.
     pub mcp_sidebar_open: Option<bool>,
+    /// Persisted Todo disclosure (`plugin.opencode.sidebar.todo.view`). `None`
+    /// means never written, so the view keeps the upstream default `open: true`.
+    pub todo_sidebar_open: Option<bool>,
     pub theme_mode: Option<String>,
     pub theme_mode_lock: Option<String>,
     pub vertical_tabs_width: Option<u16>,
@@ -1108,12 +1115,20 @@ impl UiPreferences {
             .and_then(Value::as_object)
             .and_then(|value| value.get("open"))
             .and_then(Value::as_bool);
+        // Todo owns a distinct plugin namespace. Missing/malformed values stay
+        // unresolved so the caller applies the upstream `open: true` default.
+        let todo_sidebar_open = state
+            .get(TODO_SIDEBAR_VIEW_KEY)
+            .and_then(Value::as_object)
+            .and_then(|value| value.get("open"))
+            .and_then(Value::as_bool);
         Ok(Self {
             prompt_width,
             prompt_paste,
             theme: configured_theme.or(stored_theme),
             sidebar_hidden,
             mcp_sidebar_open,
+            todo_sidebar_open,
             theme_mode: state
                 .get("theme_mode")
                 .and_then(Value::as_str)
@@ -1172,6 +1187,17 @@ impl UiPreferences {
         update_state(
             state_path,
             MCP_SIDEBAR_VIEW_KEY,
+            Some(serde_json::json!({ "open": open })),
+        )
+    }
+
+    /// Persist the Todo disclosure under its own upstream plugin namespace.
+    /// Only this key changes, so MCP disclosure and every unrelated KV entry
+    /// survive byte-for-byte as JSON values.
+    pub fn persist_todo_sidebar_open(state_path: &Path, open: bool) -> Result<(), String> {
+        update_state(
+            state_path,
+            TODO_SIDEBAR_VIEW_KEY,
             Some(serde_json::json!({ "open": open })),
         )
     }
@@ -2593,6 +2619,121 @@ mod tests {
             Some(true)
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+}
+
+/// Todo plugin-store persistence is deliberately separate from MCP's store:
+/// both plugins use the local key `view`, but `plugin/api.tsx` namespaces the
+/// persisted key by plugin id. These tests exercise the exact on-disk shape,
+/// the unresolved default, restart load, and independence from MCP/unrelated
+/// KV entries.
+#[cfg(test)]
+mod todo_sidebar {
+    use super::*;
+
+    fn state_path(root: &Path) -> PathBuf {
+        // `tempdir` already supplies an owned 0700 parent, which is exactly the
+        // anchored-state contract; avoid introducing a default-0755 child.
+        root.join("kv.json")
+    }
+
+    #[test]
+    fn absent_or_malformed_todo_view_stays_unresolved_without_touching_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let path = state_path(root.path());
+        assert_eq!(UiPreferences::load(&[], &path).unwrap().todo_sidebar_open, None);
+
+        fs::write(
+            &path,
+            format!(
+                r#"{{"keep":7,"view":{{"open":false}},"{MCP_SIDEBAR_VIEW_KEY}":{{"open":false}},"{TODO_SIDEBAR_VIEW_KEY}":{{"open":"false"}}}}"#
+            ),
+        )
+        .unwrap();
+        let prefs = UiPreferences::load(&[], &path).unwrap();
+        assert_eq!(prefs.todo_sidebar_open, None, "malformed Todo uses the open default");
+        assert_eq!(prefs.mcp_sidebar_open, Some(false));
+        let saved = read_state(&path).unwrap();
+        assert_eq!(saved[TODO_SIDEBAR_VIEW_KEY]["open"], "false", "load is read-only");
+        assert_eq!(saved["view"]["open"], false);
+        assert_eq!(saved["keep"], 7);
+    }
+
+    #[test]
+    fn todo_view_round_trips_and_restart_load_preserves_mcp_and_unrelated_kv() {
+        let root = tempfile::tempdir().unwrap();
+        let path = state_path(root.path());
+        fs::write(
+            &path,
+            format!(
+                r#"{{"sidebar":"auto","keep":7,"nested":{{"keep":[1,2,3]}},"view":{{"open":false}},"{MCP_SIDEBAR_VIEW_KEY}":{{"open":true}}}}"#
+            ),
+        )
+        .unwrap();
+
+        UiPreferences::persist_todo_sidebar_open(&path, false).unwrap();
+        let collapsed = UiPreferences::load(&[], &path).unwrap();
+        assert_eq!(collapsed.todo_sidebar_open, Some(false));
+        assert_eq!(collapsed.mcp_sidebar_open, Some(true));
+        let saved = read_state(&path).unwrap();
+        assert_eq!(saved[TODO_SIDEBAR_VIEW_KEY], serde_json::json!({"open": false}));
+        assert_eq!(saved[MCP_SIDEBAR_VIEW_KEY], serde_json::json!({"open": true}));
+        assert_eq!(saved["view"], serde_json::json!({"open": false}));
+        assert_eq!(saved["keep"], 7);
+        assert_eq!(saved["sidebar"], "auto");
+        assert_eq!(saved["nested"], serde_json::json!({"keep":[1,2,3]}));
+
+        // The other plugin can change independently without reviving Todo.
+        UiPreferences::persist_mcp_sidebar_open(&path, false).unwrap();
+        let restarted = UiPreferences::load(&[], &path).unwrap();
+        assert_eq!(restarted.todo_sidebar_open, Some(false), "restart restores collapse");
+        assert_eq!(restarted.mcp_sidebar_open, Some(false));
+
+        UiPreferences::persist_todo_sidebar_open(&path, true).unwrap();
+        let expanded = UiPreferences::load(&[], &path).unwrap();
+        assert_eq!(expanded.todo_sidebar_open, Some(true));
+        assert_eq!(expanded.mcp_sidebar_open, Some(false), "Todo write leaves MCP alone");
+        assert_eq!(read_state(&path).unwrap()["keep"], 7);
+    }
+
+    #[test]
+    fn loaded_todo_view_seeds_the_first_ack_and_survives_small_list_regrowth() {
+        let root = tempfile::tempdir().unwrap();
+        let path = state_path(root.path());
+        UiPreferences::persist_todo_sidebar_open(&path, false).unwrap();
+        let prefs = UiPreferences::load(&[], &path).unwrap();
+
+        let mut view = crate::native_view_status::StatusView::default();
+        view.set_todo_sidebar_open(prefs.todo_sidebar_open);
+        for count in [3, 2, 3] {
+            let todos = serde_json::json!({"todos": (0..count).map(|index| {
+                serde_json::json!({
+                    "id": format!("t{index}"),
+                    "content": format!("Task {index}"),
+                    "status": "pending",
+                    "priority": "low"
+                })
+            }).collect::<Vec<_>>()});
+            view.apply_todos(&todos).unwrap();
+            assert_eq!(view.todo_sidebar_open(), count <= 2);
+        }
+        assert!(!view.todo_sidebar_open(), "regrowth restores the loaded collapse");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn todo_write_error_keeps_the_original_state_byte_for_byte() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original.json");
+        let path = root.path().join("kv.json");
+        let bytes = br#"{"keep":7,"plugin.opencode.sidebar.mcp.view":{"open":false}}"#;
+        fs::write(&original, bytes).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+
+        assert!(UiPreferences::persist_todo_sidebar_open(&path, false).is_err());
+        assert_eq!(fs::read(&original).unwrap(), bytes);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
 

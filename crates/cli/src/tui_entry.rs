@@ -1369,6 +1369,208 @@ fn composer_pointer_event(
     event
 }
 
+/// Todo heading pointer input is admitted only when every existing overlay or
+/// captured pointer owner is closed. The live loop and tests share this exact
+/// gate instead of maintaining a second, drifting list.
+#[cfg(feature = "native")]
+#[allow(clippy::too_many_arguments)]
+fn todo_pointer_available(
+    dialog_open: bool,
+    help_open: bool,
+    palette_open: bool,
+    permission_editor_open: bool,
+    appearance_open: bool,
+    children_open: bool,
+    setup_open: bool,
+    import_open: bool,
+    context_menu_open: bool,
+    rename_open: bool,
+    login_open: bool,
+) -> bool {
+    !dialog_open
+        && !help_open
+        && !palette_open
+        && !permission_editor_open
+        && !appearance_open
+        && !children_open
+        && !setup_open
+        && !import_open
+        && !context_menu_open
+        && !rename_open
+        && !login_open
+}
+
+/// Normalize the exact upstream Todo mouse-down gesture. Releases, motion,
+/// wheels and every modified press are inert; the view still requires a real
+/// >2-row state change inside its published painted bounds.
+#[cfg(feature = "native")]
+fn todo_mouse_action(
+    event: &native_input_decoder::InputEvent,
+    view: &mut crate::native_view::NativeView,
+    pointer_available: bool,
+) -> bool {
+    if !pointer_available {
+        return false;
+    }
+    match event {
+        native_input_decoder::InputEvent::Mouse {
+            x,
+            y,
+            kind: 0,
+            modifiers: 0,
+        } => view.todo_sidebar_toggle_action(*x, *y),
+        _ => false,
+    }
+}
+
+/// Persist only after the live dispatcher reports a real Todo toggle. Write
+/// failures are surfaced in the existing bounded transcript, never swallowed.
+#[cfg(feature = "native")]
+fn persist_todo_sidebar_toggle(
+    view: &crate::native_view::NativeView,
+    state_path: &Path,
+    transcript: &mut NativeChatHistory,
+) {
+    if let Err(error) = crate::native_ui_preferences::UiPreferences::persist_todo_sidebar_open(
+        state_path,
+        view.todo_sidebar_open(),
+    ) {
+        append_transcript(
+            transcript,
+            format!("error: todo sidebar persist failed: {error}"),
+        );
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod todo_mouse_tests {
+    use super::*;
+    use native_input_decoder::InputEvent;
+    use serde_json::json;
+
+    fn view() -> crate::native_view::NativeView {
+        let mut view = crate::native_view::NativeView::new(148, 30);
+        view.set_session_route(true);
+        view.apply_todos(&json!({"todos": [
+            {"id":"a","content":"First","status":"pending","priority":"low"},
+            {"id":"b","content":"Second","status":"pending","priority":"low"},
+            {"id":"c","content":"Third","status":"pending","priority":"low"}
+        ]}))
+        .unwrap();
+        view.render("draft", &[], false, &[]);
+        view
+    }
+
+    #[test]
+    fn todo_mouse_dispatch_requires_unmodified_press_and_real_state_change() {
+        let mut view = view();
+        let (x, y, _) = view.todo_toggle_hit().expect("painted Todo heading");
+        assert!(todo_mouse_action(
+            &InputEvent::Mouse {
+                x,
+                y,
+                kind: 0,
+                modifiers: 0,
+            },
+            &mut view,
+            true,
+        ));
+        assert!(!view.todo_sidebar_open());
+        assert!(!todo_mouse_action(
+            &InputEvent::Mouse {
+                x,
+                y,
+                kind: 0,
+                modifiers: 0,
+            },
+            &mut view,
+            true,
+        ));
+
+        let inert = [
+            InputEvent::Mouse { x, y, kind: 1, modifiers: 0 },
+            InputEvent::Mouse { x, y, kind: 2, modifiers: 0 },
+            InputEvent::Mouse { x, y, kind: 7, modifiers: 0 },
+            InputEvent::Mouse { x, y, kind: 3, modifiers: 0 },
+            InputEvent::Mouse { x, y, kind: 0, modifiers: 4 },
+            InputEvent::Mouse { x, y, kind: 0, modifiers: 1 },
+            InputEvent::Mouse { x: x.saturating_add(20), y, kind: 0, modifiers: 0 },
+            InputEvent::Mouse { x, y: y.saturating_add(1), kind: 0, modifiers: 0 },
+            InputEvent::Byte(13),
+        ];
+        for event in inert {
+            let mut view = view();
+            assert!(!todo_mouse_action(&event, &mut view, true), "inert event: {event:?}");
+            assert!(view.todo_sidebar_open(), "inert event changed Todo: {event:?}");
+        }
+
+        let mut small = crate::native_view::NativeView::new(148, 30);
+        small.set_session_route(true);
+        small.apply_todos(&json!({"todos": [
+            {"id":"a","content":"First","status":"pending","priority":"low"},
+            {"id":"b","content":"Second","status":"pending","priority":"low"}
+        ]}))
+        .unwrap();
+        small.render("draft", &[], false, &[]);
+        assert!(!todo_mouse_action(
+            &InputEvent::Mouse { x, y, kind: 0, modifiers: 0 },
+            &mut small,
+            true,
+        ));
+        assert!(small.todo_sidebar_open());
+    }
+
+    #[test]
+    fn todo_mouse_dispatch_is_blocked_by_every_existing_overlay_owner() {
+        let open = todo_pointer_available(false, false, false, false, false, false, false, false, false, false, false);
+        assert!(open);
+        for blocked in 0..11 {
+            let mut gates = [false; 11];
+            gates[blocked] = true;
+            assert!(
+                !todo_pointer_available(
+                    gates[0], gates[1], gates[2], gates[3], gates[4], gates[5], gates[6],
+                    gates[7], gates[8], gates[9], gates[10],
+                ),
+                "overlay gate {blocked} allowed a Todo press"
+            );
+        }
+        let mut view = view();
+        let (x, y, _) = view.todo_toggle_hit().unwrap();
+        assert!(!todo_mouse_action(
+            &InputEvent::Mouse { x, y, kind: 0, modifiers: 0 },
+            &mut view,
+            false,
+        ));
+        assert!(view.todo_sidebar_open());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn todo_mouse_persistence_surfaces_write_errors_after_a_real_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.json");
+        let path = dir.path().join("kv.json");
+        std::fs::write(&original, br#"{"keep":7}"#).unwrap();
+        std::os::unix::fs::symlink(&original, &path).unwrap();
+
+        let mut view = view();
+        let (x, y, _) = view.todo_toggle_hit().unwrap();
+        assert!(todo_mouse_action(
+            &InputEvent::Mouse { x, y, kind: 0, modifiers: 0 },
+            &mut view,
+            true,
+        ));
+        let mut transcript = NativeChatHistory::default();
+        persist_todo_sidebar_toggle(&view, &path, &mut transcript);
+        assert!(transcript
+            .lines
+            .iter()
+            .any(|line| line.contains("todo sidebar persist failed")));
+        assert_eq!(std::fs::read(&original).unwrap(), br#"{"keep":7}"#);
+    }
+}
+
 // ---------- live daemon state ----------
 
 /// Real session state fetched from the daemon. No field is fabricated; every
@@ -12368,6 +12570,9 @@ fn native_loop(
     // `refresh_session_mcp` below, so the first ACK cannot clobber it
     // (`sidebar/mcp.tsx:6/25-31`, `plugin/api.tsx:201`).
     view.set_mcp_sidebar_open(preferences.mcp_sidebar_open);
+    // Seed the independent Todo plugin store before the first `/todo` refresh,
+    // so a persisted collapse survives startup and later <=2/regrowth changes.
+    view.set_todo_sidebar_open(preferences.todo_sidebar_open);
     let (scrollbar_enabled, scrollbar_diagnostics) =
         crate::native_ui_preferences::UiPreferences::session_scrollbar(
             cli_path.as_deref(),
@@ -17639,6 +17844,24 @@ fn native_loop(
                     && matches!(dialog, native_setup::Dialog::None)
                     && import_dialog.as_ref().is_none_or(|import| !import.is_open())
                 {
+                    let todo_pointer_open = todo_pointer_available(
+                        view.dialogs.is_open(),
+                        help_open,
+                        view.command_palette_open(),
+                        permission_editor.open,
+                        appearance.open,
+                        children_panel.open,
+                        !matches!(dialog, native_setup::Dialog::None),
+                        import_dialog.as_ref().is_some_and(|import| import.is_open()),
+                        context_menu.is_some(),
+                        rename_input.is_some(),
+                        login.is_open(),
+                    );
+                    if todo_mouse_action(&event, &mut view, todo_pointer_open) {
+                        persist_todo_sidebar_toggle(&view, &state_path, &mut transcript);
+                        needs_paint = true;
+                        continue;
+                    }
                     if view.mcp_sidebar_toggle_action(x, y) {
                         // SIDE-09: persist the exact upstream `{ open: bool }`
                         // value after a real toggle (`sidebar/mcp.tsx:29-31`
